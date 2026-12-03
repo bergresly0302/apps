@@ -3,6 +3,7 @@ import {
   type RasterKind, type RasterLayer,
 } from '../../lib/rasterLayers'
 import { patchStackState, readState } from './useLayerStack'
+import { requestLayerFocus } from '../../lib/layerFocus'
 
 /**
  * Enabled vs displayed — the two independent layer states.
@@ -189,6 +190,8 @@ export const activateRaster = (layer: RasterLayer, layers: RasterLayer[]): void 
   const merged = layers.some((l) => l.id === layer.id) ? layers : [...layers, layer]
   enableRaster(layer.id)
   const side: DisplaySide = isSidedKind(layer.kind) ? layer.kind : getDisplayedSide(merged)
+  /* Ask the map to fly to the layer's coverage once it is on screen. */
+  requestLayerFocus(layer.id)
   showSide(side, merged, { preferredBase: layer.id })
 }
 

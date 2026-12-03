@@ -899,7 +899,7 @@ const openTilesTable = async (reader: SqliteReader): Promise<OpenedTiles> => {
     }
     return { info, container: 'gpkg', meta }
   }
-  const info = await reader.findTable('tiles')
+  const info = await reader.findTilesTable()
   if (!info) throw new Error('The archive has no tiles table')
   return { info, container: 'mbtiles', meta: await reader.readMetadata() }
 }
@@ -1323,22 +1323,30 @@ interface OpenedArchive {
 }
 /** Per-layer reader cache: schema + index metadata + an 8 MB page LRU are
  *  built once, then every tile is O(depth) page reads. */
-const openedFiles = new Map<string, OpenedArchive>()
-const cacheOpened = async (
+const openedFiles = new Map<string, Promise<OpenedArchive | null>>()
+/* The PROMISE is cached, not the result: the first paint asks for dozens of
+   tiles at once, and every one of them used to build its own reader (schema
+   walk + metadata) before the first finished. Now they all await one. */
+const cacheOpened = (
   id: string,
   load: () => Promise<OpenedArchive | null>,
 ): Promise<OpenedArchive | null> => {
   const hit = openedFiles.get(id)
   if (hit) return hit
-  const built = await load()
-  if (built) {
-    if (openedFiles.size > 6) {
-      const oldest = openedFiles.keys().next().value
-      if (oldest !== undefined) openedFiles.delete(oldest)
-    }
-    openedFiles.set(id, built)
+  const pending = load().then((built) => {
+    /* A failed open (file not reachable yet) must not stick — retry later. */
+    if (!built && openedFiles.get(id) === pending) openedFiles.delete(id)
+    return built
+  }, () => {
+    if (openedFiles.get(id) === pending) openedFiles.delete(id)
+    return null
+  })
+  if (openedFiles.size >= 6) {
+    const oldest = openedFiles.keys().next().value
+    if (oldest !== undefined) openedFiles.delete(oldest)
   }
-  return built
+  openedFiles.set(id, pending)
+  return pending
 }
 const buildOpened = async (blob: Blob, meta: { scheme?: string }): Promise<OpenedArchive | null> => {
   try {
@@ -1389,7 +1397,7 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
       const db = await layerDb(layer)
       const stmt = db.prepare('SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?')
       try {
-        const tmsY = (1 << z) - 1 - y
+        const tmsY = 2 ** z - 1 - y
         stmt.bind([z, x, tmsY])
         if (stmt.step()) return (stmt.getAsObject().tile_data as unknown as Uint8Array).slice()
         return null
@@ -1408,7 +1416,11 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
       }
       /* Legacy offset-indexed pack (imported before single-write): the
          tile's location is in the index — fastest path, keep it. */
-      const loc = await offsetGet(layer.id, z, x, y)
+      /* Only legacy referenced packs carry an offset index in the browser
+         (stored > 0, not durable). Skipping the probe for every other layer
+         saves one IndexedDB transaction PER TILE on the hot path. */
+      const hasOffsetIndex = !layer.durable && (layer.stored ?? 0) > 0
+      const loc = hasOffsetIndex ? await offsetGet(layer.id, z, x, y) : null
       if (loc) {
         const file = await resolveLayerFile(layer)
         if (!file) return null
@@ -1421,7 +1433,7 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
          indexed point query — O(btree depth) page reads, never a scan. */
       const opened = layer.durable ? await durableArchiveFor(layer) : await sessionArchiveFor(layer)
       if (!opened) return null
-      const tmsY = opened.scheme === 'xyz' ? y : (1 << z) - 1 - y
+      const tmsY = opened.scheme === 'xyz' ? y : 2 ** z - 1 - y
       const row = await opened.reader.locateTile(opened.info, z, x, tmsY)
       return row ? await opened.reader.readBlob(row.loc) : null
     }
@@ -1432,7 +1444,7 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
     if (record?.data) {
       const db = await openMbtiles(layer.id, async () => new Uint8Array(await record.data!.arrayBuffer()))
       const scheme = String((record as unknown as { scheme?: string }).scheme ?? 'tms').toLowerCase()
-      const row = scheme === 'xyz' ? y : (1 << z) - 1 - y
+      const row = scheme === 'xyz' ? y : 2 ** z - 1 - y
       const stmt = db.prepare('SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?')
       try {
         stmt.bind([z, x, row])

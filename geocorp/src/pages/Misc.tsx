@@ -29,6 +29,10 @@ import { KindSeg } from '../components/map/KindSeg'
 import { activateRaster, deactivateRaster, isRasterEnabled } from '../components/map/displaySide'
 import { useLayerStack } from '../components/map/useLayerStack'
 import { downloadBlob } from '../lib/dataExchange'
+import {
+  BACKUP_EVENT, BACKUP_RETENTION, backupFileBlob, createBackup, getBackupSettings, importBackupFile, listBackups, restoreBackup, setBackupSettings,
+  type BackupEntry,
+} from '../lib/backup'
 
 /* ------------------------------- Offline maps ------------------------------ */
 
@@ -993,74 +997,146 @@ export function Backup() {
   const t = useT()
   const toast = useToast()
   const guard = useGuardedAction()
-  const [auto, setAuto] = useState(true)
-  const [encrypt, setEncrypt] = useState(true)
-  const [confirmRestore, setConfirmRestore] = useState(false)
+  const [settings, setSettings] = useState(getBackupSettings)
+  const [backups, setBackups] = useState<BackupEntry[] | null>(null)
   const [running, setRunning] = useState(false)
-  const [backups, setBackups] = useState([
-    { id: 'b1', name: 'nightly-2026-11-22.gcb', size: '148 MB', at: '2026-11-22T02:00:00Z', verified: true, kind: 'Automatic' },
-    { id: 'b2', name: 'nightly-2026-11-21.gcb', size: '147 MB', at: '2026-11-21T02:00:00Z', verified: true, kind: 'Automatic' },
-    { id: 'b3', name: 'pre-import-2026-11-20.gcb', size: '145 MB', at: '2026-11-20T16:12:00Z', verified: true, kind: 'Manual' },
-  ])
+  const [restoreId, setRestoreId] = useState<string | null>(null)
+  const [restoring, setRestoring] = useState(false)
+  const fileRef = useRef<HTMLInputElement>(null)
 
-  const runBackup = () => {
+  const reload = useCallback(() => {
+    void listBackups().then(setBackups).catch(() => setBackups([]))
+  }, [])
+  useEffect(() => {
+    reload()
+    window.addEventListener(BACKUP_EVENT, reload)
+    return () => window.removeEventListener(BACKUP_EVENT, reload)
+  }, [reload])
+
+  const fail = (e: unknown) => toast(e instanceof Error ? e.message : String(e), 'error')
+
+  const runBackup = async () => {
+    if (running) return
     setRunning(true)
-    window.setTimeout(() => {
-      setBackups((prev) => [
-        { id: `b${Date.now()}`, name: `manual-${new Date().toISOString().slice(0, 10)}.gcb`, size: '149 MB', at: new Date().toISOString(), verified: true, kind: 'Manual' },
-        ...prev,
-      ])
-      setRunning(false)
+    try {
+      const packs = await listLayers().then((l) => l.filter((x) => !x.builtin).map((x) => x.name)).catch(() => undefined)
+      await createBackup('Manual', packs)
       toast(t('backup.created'))
-    }, 1600)
+    } catch (e) {
+      fail(e)
+    } finally {
+      setRunning(false)
+      reload()
+    }
   }
+
+  const download = (b: BackupEntry) => downloadBlob(backupFileBlob(b), b.name.endsWith('.json') ? b.name : `${b.name}.json`)
+
+  const onImport = async (file: File | undefined) => {
+    if (!file) return
+    try {
+      const entry = await importBackupFile(file)
+      toast(t('backup.imported', { name: entry.name }, 'Backup file verified and added — {name}'))
+    } catch (e) {
+      fail(e)
+    } finally {
+      reload()
+    }
+  }
+
+  const doRestore = async () => {
+    if (!restoreId || restoring) return
+    setRestoring(true)
+    try {
+      const { safety } = await restoreBackup(restoreId)
+      toast(t('backup.restored', { name: safety.name }, 'Backup restored — previous state kept as {name}. Reloading…'))
+      window.setTimeout(() => window.location.reload(), 1200)
+    } catch (e) {
+      fail(e)
+      setRestoring(false)
+    }
+    setRestoreId(null)
+  }
+
+  const latest = backups?.[0]
+  const restoreTarget = backups?.find((b) => b.id === restoreId)
+  const kb = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
 
   return (
     <main className="page">
       <PageHeader
         eyebrow={t('nav.operations')}
         title={t('nav.backup')}
-        description={t('backup.description')}
-        actions={<Button variant="primary" icon="backup" loading={running} onClick={() => guard('backup.create', runBackup)}>{t('backup.create')}</Button>}
+        description={t('backup.descriptionLocal', 'Verified snapshots of records, form fields, categories and preferences, kept on this device. Map packages are listed by name — re-import their files after a restore on a new device.')}
+        actions={
+          <div className="row gap-2">
+            <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => { void onImport(e.target.files?.[0]); e.target.value = '' }} />
+            <Button variant="secondary" icon="upload" onClick={() => guard('backup.restore', () => fileRef.current?.click())}>{t('backup.importFile', 'Import backup file')}</Button>
+            <Button variant="primary" icon="backup" loading={running} onClick={() => guard('backup.create', () => { void runBackup() })}>{t('backup.create')}</Button>
+          </div>
+        }
       />
       <div className="grid-dash-3">
         <Card title={t('backup.schedule')}>
           <div className="stack-2">
-            <ToggleRow title={t('backup.nightly')} description={t('backup.nightlyDesc')} checked={auto} onChange={setAuto} />
-            <ToggleRow title={t('backup.encrypt')} description={t('backup.encryptDesc')} checked={encrypt} onChange={setEncrypt} />
+            <ToggleRow
+              title={t('backup.daily', 'Daily automatic backup')}
+              description={t('backup.dailyDesc', 'Taken when the app starts, at most once a day, only if something changed')}
+              checked={settings.auto}
+              onChange={(auto) => { const next = { ...settings, auto }; setSettings(next); setBackupSettings(next) }}
+            />
           </div>
         </Card>
         <Card title={t('backup.retention')}>
           <div className="stack-3">
-            {[['backup.daily', '7 copies'], ['backup.weekly', '4 copies'], ['backup.monthly', '12 copies']].map(([k, v]) => (
-              <div key={k} className="row-between t-xs"><span className="t-subtle">{t(k)}</span><span className="fw-550">{t('backup.copies', { n: v.split(' ')[0] })}</span></div>
-            ))}
+            <div className="row-between t-xs"><span className="t-subtle">{t('backup.keptOnDevice', 'Kept on this device')}</span><span className="fw-550">{t('backup.copies', { n: BACKUP_RETENTION })}</span></div>
+            <div className="t-xs t-subtle">{t('backup.retentionDesc', 'Older snapshots are removed automatically. Download a copy to keep one permanently.')}</div>
           </div>
         </Card>
         <Card title={t('backup.lastResult')}>
           <div className="stack-3">
-            <div className="row gap-4">
-              <Icon name="check" size={14} style={{ color: 'var(--success)' }} />
-              <span className="t-sm fw-550">{t('backup.verifiedWhen', { when: relative('2026-11-22T02:00:00Z') })}</span>
-            </div>
-            <div className="t-xs t-subtle">{t('backup.checksums')}</div>
+            {latest ? (
+              <>
+                <div className="row gap-4">
+                  <Icon name={latest.verified ? 'check' : 'warning'} size={14} style={{ color: latest.verified ? 'var(--success)' : 'var(--danger)' }} />
+                  <span className="t-sm fw-550">{latest.verified ? t('backup.verifiedWhen', { when: relative(latest.at) }) : t('backup.unverified', 'Not verified')}</span>
+                </div>
+                <div className="t-xs t-subtle">{t('backup.summary', { size: kb(latest.size), n: latest.records }, '{size} · {n} records')}</div>
+              </>
+            ) : (
+              <div className="t-xs t-subtle">{backups ? t('backup.none', 'No backups yet — create one now.') : '…'}</div>
+            )}
           </div>
         </Card>
       </div>
-      <Card title={t('backup.history')} actions={<Button size="sm" variant="ghost" icon="download" onClick={() => toast(t('backup.downloaded'))}>{t('backup.downloadLatest')}</Button>} flush>
+      <Card
+        title={t('backup.history')}
+        actions={<Button size="sm" variant="ghost" icon="download" disabled={!latest} onClick={() => latest && download(latest)}>{t('backup.downloadLatest')}</Button>}
+        flush
+      >
         <div className="table-wrap">
           <table className="table">
-            <thead><tr><th>{t('backup.archive')}</th><th>{t('backup.type')}</th><th>{t('maps.size')}</th><th>{t('backup.created')}</th><th>{t('backup.verified')}</th><th style={{ width: 120 }} /></tr></thead>
+            <thead><tr><th>{t('backup.archive')}</th><th>{t('backup.type')}</th><th>{t('maps.size')}</th><th>{t('backup.createdCol')}</th><th>{t('backup.verified')}</th><th style={{ width: 170 }} /></tr></thead>
             <tbody>
-              {backups.map((b) => (
+              {(backups ?? []).length === 0 && (
+                <tr><td colSpan={6} className="t-xs t-subtle" style={{ textAlign: 'center', padding: 'var(--sp-6)' }}>{backups ? t('backup.none', 'No backups yet — create one now.') : '…'}</td></tr>
+              )}
+              {(backups ?? []).map((b) => (
                 <tr key={b.id}>
                   <td><code className="t-xs">{b.name}</code></td>
-                  <td><Badge tone="neutral">{t(`backup.kind.${b.kind}`, b.kind)}</Badge></td>
-                  <td className="t-xs t-num">{b.size}</td>
+                  <td><Badge tone={b.kind === 'Safety' ? 'warning' : 'neutral'}>{t(`backup.kind.${b.kind}`, b.kind === 'Safety' ? 'Before restore' : b.kind)}</Badge></td>
+                  <td className="t-xs t-num">{kb(b.size)} · {b.records}</td>
                   <td className="t-xs t-muted">{relative(b.at)}</td>
-                  <td><span className="row t-xs c-success"><Icon name="check" size={12} />{t('backup.verified')}</span></td>
                   <td>
-                    <Button size="sm" variant="ghost" onClick={() => guard('backup.restore', () => setConfirmRestore(true))}>{t('archive.restore')}</Button>
+                    {b.verified
+                      ? <span className="row t-xs c-success" title={b.checksum}><Icon name="check" size={12} />{t('backup.verified')}</span>
+                      : <span className="t-xs c-danger">{t('backup.unverified', 'Not verified')}</span>}
+                  </td>
+                  <td>
+                    <div className="row gap-1">
+                      <Button size="sm" variant="ghost" icon="download" onClick={() => download(b)} aria-label={t('backup.download', 'Download')}>{t('backup.download', 'Download')}</Button>
+                      <Button size="sm" variant="ghost" onClick={() => guard('backup.restore', () => setRestoreId(b.id))}>{t('archive.restore')}</Button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -1069,12 +1145,12 @@ export function Backup() {
         </div>
       </Card>
       <ConfirmDialog
-        open={confirmRestore}
+        open={restoreId != null}
         title={t('backup.restoreTitle')}
-        body={t('backup.restoreBody')}
+        body={`${t('backup.restoreBody')}${restoreTarget ? `\n\n${restoreTarget.name} · ${restoreTarget.records} records` : ''}`}
         confirmLabel={t('backup.restoreConfirm')}
-        onConfirm={() => { setConfirmRestore(false); toast(t('backup.restoreQueued'), 'info') }}
-        onCancel={() => setConfirmRestore(false)}
+        onConfirm={() => { void doRestore() }}
+        onCancel={() => setRestoreId(null)}
       />
     </main>
   )

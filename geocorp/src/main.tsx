@@ -49,4 +49,8 @@ void (async () => {
     </BrowserRouter>
   </React.StrictMode>,
   )
+  /* Daily automatic backup — off the critical path, after the first paint. */
+  window.setTimeout(() => {
+    void import('./lib/backup').then((m) => m.maybeAutoBackup()).catch(() => { /* reported in Backup page on next manual run */ })
+  }, 5000)
 })

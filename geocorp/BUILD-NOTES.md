@@ -12636,3 +12636,23 @@ build 7.63 s.
 - **i18n**: `imagery.showSatellite/hideSatellite/showTerrain/hideTerrain` replaced by `imagery.selectSatellite/selectedSatellite/selectTerrain/selectedTerrain` EN+AR (parity 2142/2142).
 - **New test `test-basemap-toggle`** (17 checks, wired into `npm test`): initial unselected state + identity glyphs; click SATELLITE → persisted `satellite`, pressed/lit/title; click TERRAIN → switches; **re-click TERRAIN keeps `terrain` (regression guard against hide-to-vector)**.
 - Gates: tsc 0 · `npm test` 10/10 · build 8.47 s.
+
+## Raster viewer rewrite — smooth zoom, fallback imagery, fast open-without-copying (2026-12)
+
+**Map engine** (`src/lib/tileEngine.ts`, pure + unit-tested; `TileMap.tsx` is the React shell)
+- Missing tiles never paint a dark square: the nearest loaded ancestor is stretched, or loaded children are composited (2 levels).
+- Zoom is animated (wheel/trackpad continuous, buttons/double-click ±1 level eased, pinch 1:1, fling inertia); honours `prefers-reduced-motion`.
+- Pyramid level uses hysteresis (switches at ±0.65, not at x.5) and the previous level stays on screen as the fallback until the new one arrives.
+- Loader: centre-out priority, concurrency cap, queued requests replaced on every camera change (stale tiles never start), parent-level + ring prefetch, holes remembered, one shared in-flight map across viewers.
+- Decode via `createImageBitmap` (off main thread); repaint coalesced to one rAF per frame; device-memory-sized LRU that `close()`s evicted bitmaps.
+- Satellite ⇄ Terrain keeps the camera when the new layer covers it; camera persists per session (`geocorp.map.camera.v1`); activating a pack flies to it (`layerFocus.ts`).
+- Map → *Export image* now produces a real PNG (raster: `exportRef`; vector: `mapExport.ts`).
+
+**MBTiles reader** (`sqliteFile.ts`)
+- FIX: index discovery matched `sqlite_schema.name` instead of `tbl_name`, so no index was ever used and every lookup walked the whole table (1,013 reads → 6 for one tile in a 168 MB file). Identifiers are matched case-insensitively.
+- FIX: rowid btree descent skipped rows equal to an interior separator.
+- mbutil/MapTiler deduplicated schema (`tiles` VIEW over `map` + `images`) supported; binary search in index pages; coalesced overflow reads; in-flight page dedupe; promise-cached archive opens.
+
+**Backup** (`src/lib/backup.ts`) — the Backup page was a mock; it now takes real SHA-256-verified snapshots of all profile keys (IndexedDB, 10 kept), daily automatic snapshot when data changed, download/import file (damaged files refused, re-imports deduplicated), restore with an automatic safety snapshot first, writing both browser stores + profile file and stamping records as fresh edits so sync LWW keeps them. Map packages are listed by name, not copied.
+
+Tests: `test-tile-engine.ts`, `test-tile-map.tsx` (jsdom component), `test-backup.ts`, plus new sections in `test-sqlite-reader.ts` (6–9) and `test-import-pipeline.ts` (7).

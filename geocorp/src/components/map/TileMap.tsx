@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { geoMercator, geoPath } from 'd3-geo'
 import { feature } from 'topojson-client'
@@ -6,68 +6,138 @@ import world50 from 'world-atlas/countries-50m.json'
 import { Icon } from '../ui/Icon'
 import { MapPopup } from './MapPopup'
 import { initialOf, markerColor } from './geo'
-import { getTileBytes, setActiveRasterId, type RasterLayer } from '../../lib/rasterLayers'
+import { RASTER_EVENT, getTileBytes, setActiveRasterId, type RasterLayer } from '../../lib/rasterLayers'
 import { parseOverlayText, hexToRgba, isPolygonType, isLineType, isPointType } from '../../lib/vectorRender'
 import { GcpPins } from './GcpPins'
 import { lngLatToWebMercator, type ControlPoint } from '../../lib/georef'
 import type { Category, Company, StatusDef } from '../../lib/types'
 import { useT } from '../../lib/i18n'
 import { categoryLabel } from '../../lib/categoryLabels'
+import {
+  MAX_TILE_ZOOM, TILE, TileImageCache, TileLoader, approach, boundsTileRange, clamp, defaultCacheCapacity,
+  easeInOutCubic, findAncestor, findChildren, fitBoundsView, latToWorldY, lngToWorldX, pickTileLevel,
+  plannedRequests, tileKey, tileRange, viewAt, wheelZoomDelta, worldXToLng, worldYToLat, zoomAround,
+  type TileRequest, type View,
+} from '../../lib/tileEngine'
+import { LAYER_FOCUS_EVENT, clearLayerFocus, loadCamera, peekLayerFocus, saveCamera } from '../../lib/layerFocus'
 
 /**
  * Google-Maps-style offline raster engine.
  *
  * Reference grid: Web Mercator (EPSG:3857), the same tiling every consumer
  * web map uses — one world pixel = one CSS pixel, tiles addressed by `{z}/{x}/{y}`.
- * Tiles come from MBTiles packs (bundled demos, imported archives, or a region
- * downloaded on this device) — no network is ever needed to *view* the map.
- * Companies are re-projected into the same grid, so markers, clusters, the
- * popup, scale bar and readout all stay in register with the imagery.
+ * Tiles come from MBTiles packs (bundled demos, imported archives, files
+ * opened without copying, or a region downloaded on this device) — no
+ * network is ever needed to *view* the map. Companies are re-projected into
+ * the same grid, so markers, clusters, the popup, scale bar and readout all
+ * stay in register with the imagery.
+ *
+ * Rendering pipeline (see lib/tileEngine.ts for the pure parts):
+ *   • the camera lives in a ref; React state mirrors it only for the DOM
+ *     chrome (markers, readouts), and the canvas repaints in the same commit;
+ *   • tile arrivals never re-render React — they schedule ONE canvas repaint
+ *     per animation frame no matter how many tiles landed;
+ *   • missing tiles are covered by the nearest decoded ancestor (stretched)
+ *     and any decoded descendants (shrunk) — never a flat placeholder square;
+ *   • zoom is animated and eased (wheel, buttons, double-click, keys, focus),
+ *     drag pans keep their momentum, pinch stays 1:1 with the fingers;
+ *   • while a zoom/fly animation runs, tiles are requested for where the
+ *     camera is GOING, centre-out, and the queue is replaced every frame so
+ *     tiles the user already zoomed past are never loaded first;
+ *   • decoding uses createImageBitmap (off the main thread) into an LRU
+ *     shared by every viewer, sized from the device's memory class.
  */
 
-const TILE = 256
-/** ESPG:3857 — latitude is clamped to the projection's valid envelope. */
-const MAX_LAT = 85.05112878
-const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+/** Ceiling for the canvas backing store — 2× covers retina without 3× memory. */
+const MAX_DPR = 2
+const NICE_STEPS = [
+  0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000,
+  10000, 20000, 50000, 100000, 200000, 500000, 1000000, 2000000,
+]
 
-/* Natural Earth 50m country polygons — shared with the vector basemap. */
+/* ---------------- Natural Earth reference data (precomputed) ---------------- */
 interface CountryFeature {
   type: 'Feature'
   geometry: unknown
   properties?: { name?: string }
 }
-const countryFeatures: CountryFeature[] = (() => {
+interface CountryEntry {
+  feature: CountryFeature
+  /** Bounding box + label anchor in zoom-0 world pixels (256-px world). */
+  x0: number; y0: number; x1: number; y1: number
+  cx: number; cy: number
+}
+let countryEntries: CountryEntry[] | null = null
+/** Country polygons with zoom-0 boxes, computed once — per frame the
+ *  boundaries are culled to the viewport and labels placed by scaling,
+ *  instead of re-measuring 240 polygons with d3 on every animation frame. */
+const getCountries = (): CountryEntry[] => {
+  if (countryEntries) return countryEntries
   try {
     const topo = world50 as unknown as { objects: { countries: object } }
-    const fc = feature(topo as never, topo.objects.countries as never) as unknown as {
-      type: 'FeatureCollection'
-      features: CountryFeature[]
-    }
-    return fc.features ?? []
+    const fc = feature(topo as never, topo.objects.countries as never) as unknown as { features: CountryFeature[] }
+    const proj = geoMercator().scale(TILE / (2 * Math.PI)).translate([TILE / 2, TILE / 2]).precision(0)
+    const path = geoPath(proj)
+    countryEntries = (fc.features ?? []).map((f) => {
+      const [[x0, y0], [x1, y1]] = path.bounds(f as never)
+      const [cx, cy] = path.centroid(f as never)
+      return { feature: f, x0, y0, x1, y1, cx, cy }
+    }).filter((e) => [e.x0, e.y0, e.x1, e.y1].every(Number.isFinite))
   } catch {
-    return []
+    countryEntries = []
   }
-})()
-
-const worldSize = (zoom: number) => TILE * Math.pow(2, zoom)
-
-const lngToWorldX = (lng: number, zoom: number) => ((lng + 180) / 360) * worldSize(zoom)
-
-const latToWorldY = (lat: number, zoom: number) => {
-  const s = Math.sin((clamp(lat, -MAX_LAT, MAX_LAT) * Math.PI) / 180)
-  return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * worldSize(zoom)
+  return countryEntries
 }
 
-const worldXToLng = (x: number, zoom: number) => (x / worldSize(zoom)) * 360 - 180
-
-const worldYToLat = (y: number, zoom: number) => {
-  const n = Math.PI - (2 * Math.PI * y) / worldSize(zoom)
-  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)))
+/* ------------------------ Shared decoded-tile store ------------------------ */
+type TileImage = ImageBitmap | HTMLImageElement
+const deviceMemory = typeof navigator !== 'undefined'
+  ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+  : undefined
+/** One LRU for every viewer (main map, dashboard, detail page, pickers) —
+ *  remounting a map or opening a second one reuses decoded tiles. */
+const tileCache = new TileImageCache<TileImage>(defaultCacheCapacity(deviceMemory))
+const baseCacheCapacity = tileCache.limit
+/** Addresses that returned no data. Re-probed after any layer change
+ *  (a reconnected file, a finished download) or when the network returns. */
+const tileHoles = new Set<string>()
+const tileInflight = new Map<string, Promise<TileImage | null>>()
+if (typeof window !== 'undefined') {
+  const resetHoles = () => tileHoles.clear()
+  window.addEventListener(RASTER_EVENT, resetHoles)
+  window.addEventListener('online', resetHoles)
 }
 
-const NICE_STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000]
+const mimeOf = (b: Uint8Array): string => {
+  if (b[0] === 0x89 && b[1] === 0x50) return 'image/png'
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg'
+  if (b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) return 'image/webp'
+  if (b[0] === 0x47 && b[1] === 0x49) return 'image/gif'
+  return 'application/octet-stream'
+}
 
-interface View { camX: number; camY: number; zoom: number }
+/** Bytes → drawable. createImageBitmap decodes off the main thread; the
+ *  <img> path covers engines/formats where it is unavailable or refuses. */
+const decodeTile = async (bytes: Uint8Array): Promise<TileImage | null> => {
+  const blob = new Blob([bytes as BlobPart], { type: mimeOf(bytes) })
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(blob)
+    } catch { /* fall back to <img> */ }
+  }
+  const url = URL.createObjectURL(blob)
+  try {
+    const img = new Image()
+    img.decoding = 'async'
+    img.src = url
+    await img.decode()
+    return img
+  } catch {
+    return null
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
 
 /** A raster pack drawn on top of the base layer, in draw order. */
 export interface RasterOverlayItem {
@@ -83,12 +153,48 @@ export interface VectorOverlayItem {
 }
 export type MapOverlay = RasterOverlayItem | VectorOverlayItem
 
-const viewFor = (layer: RasterLayer): View => {
-  const zoom = clamp(layer.center?.[2] ?? Math.min(5, layer.maxZoom), layer.minZoom, layer.maxZoom)
-  const lng = layer.center?.[0] ?? 10.5
-  const lat = layer.center?.[1] ?? 53.5
-  return { camX: lngToWorldX(lng, zoom), camY: latToWorldY(lat, zoom), zoom }
+/** Renders the current map view (imagery + overlays + markers) to a PNG. */
+export type MapExporter = () => Promise<Blob | null>
+
+/** Usable bounds: four finite numbers that describe a non-empty box. */
+const usableBounds = (b?: [number, number, number, number]): b is [number, number, number, number] =>
+  Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) && b[3] > b[1] && b[2] !== b[0]
+
+/** Camera that shows a whole pack: fit its bounds (spec §1.5 step 6), else its
+ *  declared centre, else a neutral default — clamped to its zoom range. */
+const fitPack = (layer: RasterLayer, w: number, h: number): View => {
+  const lo = Math.max(0, layer.minZoom)
+  const hi = Math.max(lo, layer.maxZoom)
+  const worldWide = usableBounds(layer.bounds) && Math.abs(layer.bounds[2] - layer.bounds[0]) >= 350
+  if (usableBounds(layer.bounds) && !(worldWide && layer.center)) {
+    return fitBoundsView(layer.bounds, w, h, lo, hi)
+  }
+  if (layer.center && layer.center.every(Number.isFinite)) {
+    return viewAt(layer.center[0], layer.center[1], clamp(layer.center[2], lo, hi))
+  }
+  return viewAt(10.5, 53.5, clamp(Math.min(5, hi), lo, hi))
 }
+
+/** Is the camera's centre inside (a margin around) the pack's coverage? */
+const viewInside = (v: View, layer: RasterLayer): boolean => {
+  if (!usableBounds(layer.bounds)) return true
+  const lng = worldXToLng(v.camX, v.zoom)
+  const lat = worldYToLat(v.camY, v.zoom)
+  const [lon0, lat0, lon1, lat1] = layer.bounds
+  const mx = Math.max(0.05, (lon1 - lon0) * 0.1)
+  const my = Math.max(0.05, (lat1 - lat0) * 0.1)
+  const inLon = lon1 >= lon0 ? lng >= lon0 - mx && lng <= lon1 + mx : lng >= lon0 - mx || lng <= lon1 + mx
+  return inLon && lat >= lat0 - my && lat <= lat1 + my
+}
+
+const prefersReducedMotion = () => {
+  try { return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false } catch { return false }
+}
+
+type Anim =
+  | { kind: 'zoom'; target: number; ax: number; ay: number; last: number }
+  | { kind: 'fly'; from: View; to: View; t0: number; dur: number }
+  | { kind: 'inertia'; vx: number; vy: number; last: number }
 
 interface Props {
   layer: RasterLayer
@@ -125,6 +231,8 @@ interface Props {
   vectorBoundaries?: boolean
   /** Draw country name labels over the raster stack. */
   vectorLabels?: boolean
+  /** Receives a function that renders the current view to a PNG («Export image»). */
+  exportRef?: React.MutableRefObject<MapExporter | null>
 }
 
 export function TileMap({
@@ -132,199 +240,444 @@ export function TileMap({
   showMarkers = true, height = 560, variant = 'full', focusToken = 0,
   suppressPopup = false, onDetails, onEdit, canEdit = true,
   controlPoints = [], captureMode = false, onCapture, pin = null, controls,
-  overlays = [], vectorBoundaries = false, vectorLabels = false,
+  overlays = [], vectorBoundaries = false, vectorLabels = false, exportRef,
 }: Props) {
   const t = useT()
   const hostRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const scratchRef = useRef<HTMLCanvasElement | null>(null)
   const [size, setSize] = useState({ w: 800, h: height })
-  const [view, setView] = useState<View>(() => viewFor(layer))
+  const sizeRef = useRef(size)
+  sizeRef.current = size
+
+  /* ------------------------------ Camera ------------------------------- */
+  /* The ref is the source of truth (animations + paint read it every frame);
+     the state mirror re-renders the DOM chrome in step with the canvas. */
+  const [view, setViewState] = useState<View>(() => fitPack(layer, size.w, size.h))
+  const viewRef = useRef(view)
+  const setView = useCallback((next: View | ((v: View) => View)) => {
+    const v = typeof next === 'function' ? next(viewRef.current) : next
+    if (!Number.isFinite(v.camX) || !Number.isFinite(v.camY) || !Number.isFinite(v.zoom)) return
+    viewRef.current = v
+    setViewState(v)
+  }, [])
+
   const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null)
   const [cursor, setCursor] = useState<{ lat: number; lng: number } | null>(null)
-  const [tilesVersion, setTilesVersion] = useState(0)
   const drag = useRef<{ x: number; y: number; camX: number; camY: number; moved: boolean } | null>(null)
+  const dragSamples = useRef<{ x: number; y: number; t: number }[]>([])
   const pointers = useRef(new Map<number, { x: number; y: number }>())
   const pinch = useRef<{ dist: number; mid: { x: number; y: number }; zoom: number; camX: number; camY: number } | null>(null)
-  const tileCache = useRef(new Map<string, HTMLImageElement>())
-  const tileQueue = useRef(new Set<string>())
-  /* Keys already probed that returned no bytes (holes) — each is requested
-     exactly once instead of re-queueing on every paint. Cleared with the
-     layer so a later session/view can legitimately find new tiles. */
-  const missingTiles = useRef(new Set<string>())
-  /* Ids of every pack currently drawn (base + overlays) — the async tile loader
-     checks this before writing into the cache so stale packs are dropped. */
-  const stackIdsRef = useRef<string[]>([layer.id])
-  stackIdsRef.current = [layer.id, ...overlays.map((o) => o.layer.id)]
 
-  /* Fresh camera + caches when the layer *changes* (by id — a mere object-identity
-     refresh from the layer list must not clobber the user's pan/zoom). */
-  /* StrictMode re-invokes effects on mount — apply the default camera only when
-     the layer actually changed, so the re-run can't clobber a focus request. */
-  const appliedLayerRef = useRef<string | null>(null)
+  /* Every pack on screen, by id — the loader resolves requests through it. */
+  const rasterOverlays = useMemo(
+    () => overlays.filter((o): o is RasterOverlayItem => o.kind === 'raster'),
+    [overlays],
+  )
+  const packsRef = useRef(new Map<string, RasterLayer>())
+  packsRef.current = new Map([[layer.id, layer], ...rasterOverlays.map((o) => [o.layer.id, o.layer] as const)])
+
+  /* Zoom range: from two levels above the base's coarsest tiles (whole-pack
+     overview) to four levels of over-zoom past the finest pack on screen. */
+  const zoomBounds = useMemo(() => {
+    const nativeMax = Math.max(layer.maxZoom, ...rasterOverlays.map((o) => o.layer.maxZoom))
+    const min = Math.max(0, Math.min(layer.minZoom - 2, MAX_TILE_ZOOM))
+    return { min, max: Math.max(min + 1, Math.min(MAX_TILE_ZOOM, nativeMax + 4)) }
+  }, [layer.maxZoom, layer.minZoom, rasterOverlays])
+  const zoomBoundsRef = useRef(zoomBounds)
+  zoomBoundsRef.current = zoomBounds
+
+  /* ---------------------------- Repaint loop ---------------------------- */
+  const paintRef = useRef<() => void>(() => {})
+  const paintFrame = useRef(0)
+  const requestPaint = useCallback(() => {
+    if (paintFrame.current) return
+    paintFrame.current = requestAnimationFrame(() => {
+      paintFrame.current = 0
+      paintRef.current()
+    })
+  }, [])
+
+  /* ------------------------------ Loader -------------------------------- */
+  const loaderRef = useRef<TileLoader<TileImage> | null>(null)
   useEffect(() => {
-    tileQueue.current.clear()
-    missingTiles.current.clear()
-    /* The tile cache is NOT cleared: keys are pack-scoped (`${pack.id}:…`),
-       so switching layers keeps each layer's tiles — switching back is
-       instant (per-layer cache), bounded by the shared LRU. */
-    if (appliedLayerRef.current !== layer.id) {
-      appliedLayerRef.current = layer.id
-      setView(viewFor(layer))
+    const loader = new TileLoader<TileImage>({
+      /* Local archives answer in milliseconds — a few parallel lookups hide
+         the per-read latency; streaming layers stay polite to the server. */
+      concurrency: 6,
+      cache: tileCache,
+      holes: tileHoles,
+      inflight: tileInflight,
+      load: async (req: TileRequest) => {
+        const pack = packsRef.current.get(req.packId)
+        if (!pack) return null
+        const bytes = await getTileBytes(pack, req.z, req.x, req.y)
+        return bytes && bytes.length ? decodeTile(bytes) : null
+      },
+      onSettled: () => requestPaint(),
+    })
+    loaderRef.current = loader
+    requestPaint()
+    /* Sources changed (reconnect, download finished, Save map): holes were
+       reset by the shared listener — repaint so they are asked for again. */
+    window.addEventListener(RASTER_EVENT, requestPaint)
+    window.addEventListener('online', requestPaint)
+    return () => {
+      loader.dispose()
+      if (loaderRef.current === loader) loaderRef.current = null
+      window.removeEventListener(RASTER_EVENT, requestPaint)
+      window.removeEventListener('online', requestPaint)
+      if (paintFrame.current) cancelAnimationFrame(paintFrame.current)
+      paintFrame.current = 0
     }
-    /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [layer.id])
+  }, [requestPaint])
 
-  /* Measure */
-  useEffect(() => {
+  /* ---------------------------- Animations ------------------------------ */
+  const animRef = useRef<Anim | null>(null)
+  const animFrame = useRef(0)
+  /** Where the running animation will leave the camera — tiles are fetched for it. */
+  const targetViewRef = useRef<View | null>(null)
+
+  const stopAnim = useCallback(() => {
+    animRef.current = null
+    targetViewRef.current = null
+    if (animFrame.current) cancelAnimationFrame(animFrame.current)
+    animFrame.current = 0
+  }, [])
+
+  const stepRef = useRef<(now: number) => void>(() => {})
+  stepRef.current = (now: number) => {
+    animFrame.current = 0
+    const a = animRef.current
+    if (!a) { targetViewRef.current = null; return }
+    const v = viewRef.current
+    const { w, h } = sizeRef.current
+    let next: View = v
+    let done = false
+    if (a.kind === 'zoom') {
+      const k = approach(now - a.last, 80)
+      a.last = Math.max(a.last, now)
+      let z = v.zoom + (a.target - v.zoom) * k
+      if (Math.abs(a.target - z) < 0.004) { z = a.target; done = true }
+      next = zoomAround(v, z, a.ax, a.ay, w, h)
+    } else if (a.kind === 'fly') {
+      const p = a.dur <= 0 ? 1 : clamp((now - a.t0) / a.dur, 0, 1)
+      const e = easeInOutCubic(p)
+      /* Interpolate the centre in zoom-independent (zoom-0) world units. */
+      const fs = Math.pow(2, a.from.zoom)
+      const ts = Math.pow(2, a.to.zoom)
+      const fx = a.from.camX / fs
+      const fy = a.from.camY / fs
+      const tx = a.to.camX / ts
+      const ty = a.to.camY / ts
+      const z = a.from.zoom + (a.to.zoom - a.from.zoom) * e
+      const s = Math.pow(2, z)
+      next = { camX: (fx + (tx - fx) * e) * s, camY: (fy + (ty - fy) * e) * s, zoom: z }
+      if (p >= 1) { next = a.to; done = true }
+    } else {
+      const dt = Math.min(64, Math.max(0, now - a.last))
+      a.last = Math.max(a.last, now)
+      const decay = Math.exp(-dt / 325)
+      a.vx *= decay
+      a.vy *= decay
+      next = { ...v, camX: v.camX + a.vx * dt, camY: v.camY + a.vy * dt }
+      if (Math.hypot(a.vx, a.vy) < 0.02) done = true
+    }
+    setView(next)
+    if (done) {
+      animRef.current = null
+      targetViewRef.current = null
+      requestPaint() /* settle: full prefetch for the resting view */
+    } else {
+      animFrame.current = requestAnimationFrame((ts) => stepRef.current(ts))
+    }
+  }
+  const startAnim = useCallback((a: Anim, target: View) => {
+    animRef.current = a
+    targetViewRef.current = target
+    if (!animFrame.current) animFrame.current = requestAnimationFrame((ts) => stepRef.current(ts))
+  }, [])
+  useEffect(() => () => stopAnim(), [stopAnim])
+
+  /** Animated zoom by `delta` levels, anchored at screen point (px, py).
+   *  Successive calls (wheel ticks) extend the same eased animation. */
+  const zoomBy = useCallback((delta: number, px?: number, py?: number) => {
+    const { w, h } = sizeRef.current
+    const ax = px ?? w / 2
+    const ay = py ?? h / 2
+    const v = viewRef.current
+    const a = animRef.current
+    const zb = zoomBoundsRef.current
+    const from = a?.kind === 'zoom' ? a.target : v.zoom
+    const target = clamp(from + delta, zb.min, zb.max)
+    if (prefersReducedMotion()) {
+      stopAnim()
+      setView(zoomAround(v, target, ax, ay, w, h))
+      return
+    }
+    const targetView = zoomAround(v, target, ax, ay, w, h)
+    if (a?.kind === 'zoom') {
+      a.target = target
+      a.ax = ax
+      a.ay = ay
+      targetViewRef.current = targetView
+    } else {
+      startAnim({ kind: 'zoom', target, ax, ay, last: performance.now() }, targetView)
+    }
+  }, [setView, startAnim, stopAnim])
+
+  /** Legacy factor API (cluster clicks): ×factor = log2(factor) levels. */
+  const zoomAt = useCallback((factor: number, px?: number, py?: number) => zoomBy(Math.log2(factor), px, py), [zoomBy])
+
+  /** Eased flight to a camera (focus, reset, keyboard pans). */
+  const flyTo = useCallback((to: View, durMs?: number) => {
+    const zb = zoomBoundsRef.current
+    const target = { ...to, zoom: clamp(to.zoom, zb.min, zb.max) }
+    if (target.zoom !== to.zoom) {
+      const s = Math.pow(2, target.zoom - to.zoom)
+      target.camX = to.camX * s
+      target.camY = to.camY * s
+    }
+    const from = viewRef.current
+    const dz = Math.abs(target.zoom - from.zoom)
+    const dur = prefersReducedMotion() ? 0 : durMs ?? clamp(320 + dz * 90, 320, 1100)
+    if (dur <= 0) {
+      stopAnim()
+      setView(target)
+      return
+    }
+    stopAnim()
+    startAnim({ kind: 'fly', from, to: target, t0: performance.now(), dur }, target)
+  }, [setView, startAnim, stopAnim])
+
+  /** Per-pack pyramid level on screen — the hysteresis memory. */
+  const levelMemo = useRef(new Map<string, number>())
+
+  /* ----------------------- Initial camera & focus ----------------------- */
+  /* Consume a pending «Use this map» focus request if its layer is on screen. */
+  const tryFocus = useCallback((animate: boolean): boolean => {
+    if (variant !== 'full') return false
+    const id = peekLayerFocus()
+    if (!id) return false
+    const pack = packsRef.current.get(id)
+    if (!pack) return false
+    clearLayerFocus()
+    const { w, h } = sizeRef.current
+    const target = fitPack(pack, w, h)
+    if (animate) flyTo(target)
+    else { stopAnim(); setView(target) }
+    return true
+  }, [flyTo, setView, stopAnim, variant])
+
+  /* Measure synchronously before the first paint so the first fit is right. */
+  const initialisedRef = useRef(false)
+  useLayoutEffect(() => {
     const el = hostRef.current
     if (!el) return
     const measure = () => {
       const rect = el.getBoundingClientRect()
-      if (rect.width && rect.height) setSize({ w: rect.width, h: rect.height })
+      if (!rect.width || !rect.height) return
+      const prev = sizeRef.current
+      if (prev.w === rect.width && prev.h === rect.height) return
+      const next = { w: rect.width, h: rect.height }
+      sizeRef.current = next
+      setSize(next)
+      requestPaint()
     }
     measure()
+    if (!initialisedRef.current) {
+      initialisedRef.current = true
+      const { w, h } = sizeRef.current
+      const saved = variant === 'full' ? loadCamera() : null
+      if (!tryFocus(false)) {
+        const restored = saved ? viewAt(saved.lng, saved.lat, saved.zoom) : null
+        setView(restored && viewInside(restored, layer) ? restored : fitPack(layer, w, h))
+      }
+    }
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     return () => ro.disconnect()
+    /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, [height])
 
-  const zoomBounds = useMemo(() => ({ min: layer.minZoom, max: Math.min(layer.maxZoom + 3, 14) }), [layer.maxZoom, layer.minZoom])
+  /* Base layer switched (Satellite ⇄ Terrain, another pack): keep the
+     user's camera when the new layer covers it — only fly to the new
+     layer's coverage when the current view would show nothing. */
+  const appliedLayerRef = useRef(layer.id)
+  useEffect(() => {
+    if (appliedLayerRef.current === layer.id) return
+    appliedLayerRef.current = layer.id
+    levelMemo.current.clear()
+    if (tryFocus(true)) return
+    if (!viewInside(viewRef.current, layer)) {
+      const { w, h } = sizeRef.current
+      flyTo(fitPack(layer, w, h))
+    } else {
+      const zb = zoomBoundsRef.current
+      const v = viewRef.current
+      if (v.zoom < zb.min || v.zoom > zb.max) flyTo({ ...v }, 300)
+    }
+    /* eslint-disable-next-line react-hooks/exhaustive-deps */
+  }, [layer.id])
 
-  const toScreen = useCallback(
-    (lng: number, lat: number, v: View = view): [number, number] => {
-      const wx = lngToWorldX(lng, v.zoom)
-      const wy = latToWorldY(lat, v.zoom)
-      return [wx - v.camX + size.w / 2, wy - v.camY + size.h / 2]
-    },
-    [view, size],
-  )
+  /* A focus request for an overlay that just joined the stack, or one raised
+     while the map is already open (layer panel). */
+  const overlayIds = rasterOverlays.map((o) => o.layer.id).join('|')
+  useEffect(() => { tryFocus(true) }, [overlayIds, tryFocus])
+  useEffect(() => {
+    const onFocus = () => { tryFocus(true) }
+    window.addEventListener(LAYER_FOCUS_EVENT, onFocus)
+    return () => window.removeEventListener(LAYER_FOCUS_EVENT, onFocus)
+  }, [tryFocus])
 
-  const screenToLngLat = useCallback(
-    (px: number, py: number) => {
-      const wx = px + view.camX - size.w / 2
-      const wy = py + view.camY - size.h / 2
-      return { lng: worldXToLng(wx, view.zoom), lat: worldYToLat(wy, view.zoom) }
-    },
-    [view, size],
-  )
+  /* Remember the main map's camera for the session (throttled by idle). */
+  useEffect(() => {
+    if (variant !== 'full') return
+    const id = window.setTimeout(() => {
+      saveCamera({ lng: worldXToLng(view.camX, view.zoom), lat: worldYToLat(view.camY, view.zoom), zoom: view.zoom })
+    }, 400)
+    return () => window.clearTimeout(id)
+  }, [view, variant])
 
   /* ------------------------------ Painting ------------------------------ */
-  useEffect(() => {
+
+  paintRef.current = () => {
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
-    const dpr = Math.min(2, window.devicePixelRatio || 1)
-    canvas.width = Math.max(1, Math.round(size.w * dpr))
-    canvas.height = Math.max(1, Math.round(size.h * dpr))
+    const { w, h } = sizeRef.current
+    const v = viewRef.current
+    const dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1)
+    const cw = Math.max(1, Math.round(w * dpr))
+    const ch = Math.max(1, Math.round(h * dpr))
+    /* Resizing the backing store reallocates it — only when it changes. */
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw
+      canvas.height = ch
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.globalAlpha = 1
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
 
     /* Ocean/backdrop — a neutral deep slate behind the imagery */
     ctx.fillStyle = '#0d141d'
-    ctx.fillRect(0, 0, size.w, size.h)
+    ctx.fillRect(0, 0, w, h)
 
-    const left = view.camX - size.w / 2
-    const top = view.camY - size.h / 2
+    const left = v.camX - w / 2
+    const top = v.camY - h / 2
+    const snap = (value: number) => Math.round(value * dpr) / dpr
+    const peek = (key: string) => tileCache.peek(key)
 
-    /* Coverage rectangle (packs carry bounds metadata) */
-    if (layer.bounds) {
-      const [lon0, lat0, lon1, lat1] = layer.bounds
-      const x0 = lngToWorldX(lon0, view.zoom) - left
-      const y0 = latToWorldY(lat1, view.zoom) - top
-      const x1 = lngToWorldX(lon1, view.zoom) - left
-      const y1 = latToWorldY(lat0, view.zoom) - top
-      ctx.fillStyle = '#131c27'
+    /* Where the camera is heading (mid-animation) — tiles are fetched for it. */
+    const goal = targetViewRef.current
+    const animating = Boolean(animRef.current)
+    const requests: TileRequest[] = []
+    let visibleCount = 0
+
+    const coverage = (pack: RasterLayer, fill: string, stroke?: string) => {
+      if (!usableBounds(pack.bounds)) return
+      const [lon0, lat0, lon1, lat1] = pack.bounds
+      const x0 = lngToWorldX(lon0, v.zoom) - left
+      const y0 = latToWorldY(lat1, v.zoom) - top
+      const x1 = lngToWorldX(lon1, v.zoom) - left
+      const y1 = latToWorldY(lat0, v.zoom) - top
+      ctx.fillStyle = fill
       ctx.fillRect(x0, y0, x1 - x0, y1 - y0)
-      ctx.strokeStyle = 'rgba(94, 234, 212, 0.22)'
-      ctx.lineWidth = 1
-      ctx.strokeRect(x0 + 0.5, y0 + 0.5, x1 - x0 - 1, y1 - y0 - 1)
+      if (stroke) {
+        ctx.strokeStyle = stroke
+        ctx.lineWidth = 1
+        ctx.strokeRect(x0 + 0.5, y0 + 0.5, x1 - x0 - 1, y1 - y0 - 1)
+      }
     }
 
-    /* Raster stack — base pack first, then overlays in the user's draw order.
-       Every pack keeps its own Web Mercator grid and tile zoom clamp, so packs
-       remain geographically congruent with each other and with the markers. */
-    const drawPack = (pack: RasterLayer, opacity: number) => {
-      const tileZoom = clamp(Math.round(view.zoom), pack.minZoom, pack.maxZoom)
-      const tileScale = Math.pow(2, view.zoom - tileZoom)
-      const tilePx = TILE * tileScale
-      const n = Math.pow(2, tileZoom)
-      const tx0 = Math.floor(left / tilePx)
-      const tx1 = Math.floor((left + size.w - 1) / tilePx)
-      const ty0 = Math.floor(top / tilePx)
-      const ty1 = Math.floor((top + size.h - 1) / tilePx)
-
-      ctx.globalAlpha = opacity
-      for (let ty = ty0; ty <= ty1; ty++) {
-        for (let tx = tx0; tx <= tx1; tx++) {
-          if (tx < 0 || ty < 0 || tx >= n || ty >= n) continue
-          const key = `${pack.id}:${tileZoom}/${tx}/${ty}`
-          const img = tileCache.current.get(key)
-          const dx = tx * tilePx - left
-          const dy = ty * tilePx - top
+    /* One raster pack: its own Web Mercator grid and zoom clamp, so packs stay
+       congruent with each other and with the markers. Missing tiles show the
+       best decoded ancestor (stretched) under any decoded descendants. */
+    const drawPack = (target: CanvasRenderingContext2D, pack: RasterLayer, stackIndex: number) => {
+      const level = pickTileLevel(v.zoom, pack.minZoom, pack.maxZoom, levelMemo.current.get(pack.id))
+      levelMemo.current.set(pack.id, level)
+      const r = tileRange(left, top, w, h, v.zoom, level)
+      const b = boundsTileRange(usableBounds(pack.bounds) ? pack.bounds : undefined, level)
+      for (let ty = r.ty0; ty <= r.ty1; ty++) {
+        for (let tx = r.tx0; tx <= r.tx1; tx++) {
+          if (b && (tx < b.x0 || tx > b.x1 || ty < b.y0 || ty > b.y1)) continue
+          visibleCount++
+          const x0 = snap(tx * r.tilePx - left)
+          const y0 = snap(ty * r.tilePx - top)
+          const dw = snap((tx + 1) * r.tilePx - left) - x0
+          const dh = snap((ty + 1) * r.tilePx - top) - y0
+          const img = tileCache.get(tileKey(pack.id, level, tx, ty))
           if (img) {
-            tileCache.current.delete(key)
-            tileCache.current.set(key, img) /* LRU touch */
-            ctx.imageSmoothingEnabled = true
-            ctx.imageSmoothingQuality = 'high'
-            ctx.drawImage(img, dx, dy, tilePx, tilePx)
-          } else {
-            /* Shimmer placeholder (base only — overlays stay transparent until loaded) */
-            if (pack.id === layer.id) {
-              ctx.fillStyle = '#16202c'
-              ctx.fillRect(dx, dy, tilePx, tilePx)
-            }
-            if (!tileQueue.current.has(key) && !missingTiles.current.has(key)) {
-              tileQueue.current.add(key)
-              void getTileBytes(pack, tileZoom, tx, ty).then((bytes) => {
-                tileQueue.current.delete(key)
-                if (!stackIdsRef.current.includes(pack.id)) return
-                if (!bytes) {
-                  /* Hole: remember it so this key is probed once, not on
-                     every repaint (stale pan results are already discarded
-                     by the stackIds/visible-window guards above). */
-                  missingTiles.current.add(key)
-                  setTilesVersion((v) => v + 1)
-                  return
-                }
-                const isPng = bytes.length > 3 && bytes[0] === 0x89 && bytes[1] === 0x50
-                const blob = new Blob([bytes.slice().buffer as ArrayBuffer], { type: isPng ? 'image/png' : 'image/jpeg' })
-                const url = URL.createObjectURL(blob)
-                const image = new Image()
-                image.onload = () => {
-                  URL.revokeObjectURL(url)
-                  const cache = tileCache.current
-                  cache.set(key, image)
-                  /* LRU bound — the doc's 420-tile window */
-                  while (cache.size > 420) cache.delete(cache.keys().next().value as string)
-                  setTilesVersion((v) => v + 1)
-                }
-                image.onerror = () => {
-                  URL.revokeObjectURL(url)
-                  missingTiles.current.add(key) /* undecodable bytes = hole */
-                  setTilesVersion((v) => v + 1)
-                }
-                image.src = url
-              })
-            }
+            target.drawImage(img, x0, y0, dw, dh)
+            continue
+          }
+          const anc = findAncestor(peek, pack.id, level, tx, ty, pack.minZoom)
+          if (anc) {
+            tileCache.get(tileKey(pack.id, anc.z, Math.floor(tx / 2 ** (level - anc.z)), Math.floor(ty / 2 ** (level - anc.z))))
+            target.drawImage(anc.img, anc.sx, anc.sy, anc.sSize, anc.sSize, x0, y0, dw, dh)
+          }
+          for (const kid of findChildren(peek, pack.id, level, tx, ty, pack.maxZoom, 2)) {
+            const f = Math.pow(2, kid.z - level)
+            const kp = r.tilePx / f
+            const kx = snap(kid.x * kp - left)
+            const ky = snap(kid.y * kp - top)
+            target.drawImage(kid.img, kx, ky, snap((kid.x + 1) * kp - left) - kx, snap((kid.y + 1) * kp - top) - ky)
           }
         }
       }
-      ctx.globalAlpha = 1
+      /* Wanted set: the goal view while animating (plus what is on screen
+         now, a notch lower), the resting view with prefetch otherwise. */
+      const basePriority = stackIndex * 0.35
+      const zoomRange = { minZoom: pack.minZoom, bounds: usableBounds(pack.bounds) ? pack.bounds : undefined }
+      if (goal && animating) {
+        const gLevel = pickTileLevel(goal.zoom, pack.minZoom, pack.maxZoom)
+        requests.push(...plannedRequests(pack.id, goal.camX - w / 2, goal.camY - h / 2, w, h, goal.zoom, gLevel,
+          { ...zoomRange, basePriority, prefetch: false }))
+        requests.push(...plannedRequests(pack.id, left, top, w, h, v.zoom, level,
+          { ...zoomRange, basePriority: basePriority + 500, prefetch: false }))
+      } else {
+        requests.push(...plannedRequests(pack.id, left, top, w, h, v.zoom, level, { ...zoomRange, basePriority }))
+      }
     }
 
-    drawPack(layer, 1)
+    coverage(layer, '#131c27', 'rgba(94, 234, 212, 0.22)')
+    drawPack(ctx, layer, 0)
+
+    /* Overlays with opacity < 1 are composed on a scratch canvas first, so the
+       ancestor + descendant fallback draws can't double up their alpha. */
+    const scratchCtx = (): CanvasRenderingContext2D | null => {
+      let sc = scratchRef.current
+      if (!sc) {
+        sc = document.createElement('canvas')
+        scratchRef.current = sc
+      }
+      if (sc.width !== cw || sc.height !== ch) {
+        sc.width = cw
+        sc.height = ch
+      }
+      const sctx = sc.getContext('2d')
+      if (!sctx) return null
+      sctx.setTransform(1, 0, 0, 1, 0, 0)
+      sctx.clearRect(0, 0, cw, ch)
+      sctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      sctx.imageSmoothingEnabled = true
+      sctx.imageSmoothingQuality = 'high'
+      return sctx
+    }
 
     /* Vector overlay — GeoJSON-family layer drawn with the same calibrated
        Web Mercator grid, so it stays perfectly registered with the imagery. */
     const drawVectorOverlay = (item: VectorOverlayItem) => {
       const fc = parseOverlayText(item.layer.id, item.layer.text)
       if (!fc || !fc.features.length) return
-      const worldSize = TILE * Math.pow(2, view.zoom)
+      const ws = TILE * Math.pow(2, v.zoom)
       const projection = geoMercator()
-        .scale(worldSize / (2 * Math.PI))
-        .translate([worldSize / 2 - left, worldSize / 2 - top])
-        .precision(0.5)
-        .clipExtent([[0, 0], [size.w, size.h]])
+        .scale(ws / (2 * Math.PI))
+        .translate([ws / 2 - left, ws / 2 - top])
+        .precision(0)
+        .clipExtent([[-4, -4], [w + 4, h + 4]])
       const path = geoPath(projection, ctx)
       const color = item.layer.color || '#f97316'
 
@@ -373,7 +726,7 @@ export function TileMap({
             const p = projection([c[0], c[1]])
             if (!p) continue
             const [x, y] = p
-            if (x < -20 || y < -20 || x > size.w + 20 || y > size.h + 20) continue
+            if (x < -20 || y < -20 || x > w + 20 || y > h + 20) continue
             ctx.beginPath()
             ctx.arc(x, y, 4.2, 0, 2 * Math.PI)
             ctx.fillStyle = color
@@ -385,38 +738,48 @@ export function TileMap({
       ctx.globalAlpha = 1
     }
 
-    for (const overlay of overlays) {
-      if (overlay.opacity <= 0) continue
+    overlays.forEach((overlay, i) => {
+      if (overlay.opacity <= 0) return
       if (overlay.kind === 'raster') {
-        /* Coverage rectangle (packs carry bounds metadata) — drawn translucently
-           so the imagery underneath shows through the overlay's empty margins */
-        if (overlay.layer.bounds) {
-          const [lon0, lat0, lon1, lat1] = overlay.layer.bounds
-          const x0 = lngToWorldX(lon0, view.zoom) - left
-          const y0 = latToWorldY(lat1, view.zoom) - top
-          const x1 = lngToWorldX(lon1, view.zoom) - left
-          const y1 = latToWorldY(lat0, view.zoom) - top
-          ctx.fillStyle = 'rgba(19, 28, 39, 0.45)'
-          ctx.fillRect(x0, y0, x1 - x0, y1 - y0)
+        /* Coverage rectangle — translucent so the imagery underneath shows
+           through the overlay's empty margins */
+        coverage(overlay.layer, 'rgba(19, 28, 39, 0.45)')
+        if (overlay.opacity >= 0.999) {
+          drawPack(ctx, overlay.layer, i + 1)
+        } else {
+          const sctx = scratchCtx()
+          if (!sctx) return
+          drawPack(sctx, overlay.layer, i + 1)
+          ctx.save()
+          ctx.setTransform(1, 0, 0, 1, 0, 0)
+          ctx.globalAlpha = overlay.opacity
+          ctx.drawImage(scratchRef.current!, 0, 0)
+          ctx.restore()
         }
-        drawPack(overlay.layer, overlay.opacity)
       } else {
         drawVectorOverlay(overlay)
       }
-    }
+    })
 
     /* ----------------- Vector reference overlays (d3) ------------------- */
-    if ((vectorBoundaries || vectorLabels) && countryFeatures.length) {
-      const worldSize = TILE * Math.pow(2, view.zoom)
-      const projection = geoMercator()
-        .scale(worldSize / (2 * Math.PI))
-        .translate([worldSize / 2 - left, worldSize / 2 - top])
-        .precision(0.5)
-        .clipExtent([[0, 0], [size.w, size.h]])
-      const path = geoPath(projection, ctx)
-      const fc = { type: 'FeatureCollection', features: countryFeatures } as never
-
-      if (vectorBoundaries) {
+    if (vectorBoundaries || vectorLabels) {
+      const countries = getCountries()
+      const s = Math.pow(2, v.zoom)
+      /* Viewport in zoom-0 world pixels, for culling. */
+      const vx0 = left / s
+      const vy0 = top / s
+      const vx1 = (left + w) / s
+      const vy1 = (top + h) / s
+      const inView = countries.filter((c) => c.x1 >= vx0 && c.x0 <= vx1 && c.y1 >= vy0 && c.y0 <= vy1)
+      if (vectorBoundaries && inView.length) {
+        const ws = TILE * s
+        const projection = geoMercator()
+          .scale(ws / (2 * Math.PI))
+          .translate([ws / 2 - left, ws / 2 - top])
+          .precision(0)
+          .clipExtent([[-4, -4], [w + 4, h + 4]])
+        const path = geoPath(projection, ctx)
+        const fc = { type: 'FeatureCollection', features: inView.map((c) => c.feature) } as never
         /* Dark casing first, light line on top — legible on any imagery */
         ctx.beginPath()
         path(fc)
@@ -424,8 +787,6 @@ export function TileMap({
         ctx.lineJoin = 'round'
         ctx.strokeStyle = 'rgba(13, 20, 29, 0.85)'
         ctx.stroke()
-        ctx.beginPath()
-        path(fc)
         ctx.lineWidth = 0.7
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
         ctx.stroke()
@@ -433,17 +794,17 @@ export function TileMap({
       if (vectorLabels) {
         /* Atlas-style hierarchy: only countries wide enough to read are named */
         const candidates: { name: string; x: number; y: number; w: number }[] = []
-        for (const f of countryFeatures) {
-          const name = f.properties?.name
+        for (const c of inView) {
+          const name = c.feature.properties?.name
           if (!name) continue
-          const bounds = path.bounds(f as never)
-          const w = bounds[1][0] - bounds[0][0]
-          const h = bounds[1][1] - bounds[0][1]
-          if (!Number.isFinite(w) || !Number.isFinite(h) || w < 64 || h < 18) continue
-          const [x, y] = path.centroid(f as never)
+          const bw = (c.x1 - c.x0) * s
+          const bh = (c.y1 - c.y0) * s
+          if (bw < 64 || bh < 18) continue
+          const x = c.cx * s - left
+          const y = c.cy * s - top
           if (!Number.isFinite(x) || !Number.isFinite(y)) continue
-          if (x < -80 || x > size.w + 80 || y < -40 || y > size.h + 40) continue
-          candidates.push({ name, x, y, w })
+          if (x < -80 || x > w + 80 || y < -40 || y > h + 40) continue
+          candidates.push({ name, x, y, w: bw })
         }
         candidates.sort((a, b) => b.w - a.w)
         ctx.font = '600 10.5px "IBM Plex Sans", system-ui, sans-serif'
@@ -458,10 +819,40 @@ export function TileMap({
         }
       }
     }
-    /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [size, view, layer, overlays, vectorBoundaries, vectorLabels, tilesVersion])
+
+    /* Keep a few screens of decoded tiles for the current viewport size. */
+    const wantCapacity = Math.min(baseCacheCapacity * 2, Math.max(baseCacheCapacity, visibleCount * 6))
+    if (wantCapacity > tileCache.limit) tileCache.setCapacity(wantCapacity)
+
+    loaderRef.current?.want(requests)
+  }
+
+  /* Repaint in the same commit as the DOM chrome (markers move with the map). */
+  useLayoutEffect(() => {
+    paintRef.current()
+  }, [size, view, layer, overlays, vectorBoundaries, vectorLabels])
 
   /* ------------------------------ Markers ------------------------------- */
+  const toScreen = useCallback(
+    (lng: number, lat: number, v: View = view): [number, number] => {
+      const wx = lngToWorldX(lng, v.zoom)
+      const wy = latToWorldY(lat, v.zoom)
+      return [wx - v.camX + size.w / 2, wy - v.camY + size.h / 2]
+    },
+    [view, size],
+  )
+
+  const screenToLngLat = useCallback(
+    (px: number, py: number) => {
+      const v = viewRef.current
+      const { w, h } = sizeRef.current
+      const wx = px + v.camX - w / 2
+      const wy = py + v.camY - h / 2
+      return { lng: worldXToLng(wx, v.zoom), lat: worldYToLat(wy, v.zoom) }
+    },
+    [],
+  )
+
   const located = useMemo(
     () => companies.filter((c): c is Company & { lat: number; lng: number } => c.lat !== null && c.lng !== null),
     [companies],
@@ -497,25 +888,72 @@ export function TileMap({
     ? toScreen(selected.lng, selected.lat)
     : null
 
-  /* ---------------------------- Interaction ----------------------------- */
-  const zoomAt = useCallback((factor: number, px = size.w / 2, py = size.h / 2) => {
-    setView((v) => {
-      const zoom = clamp(v.zoom + Math.log2(factor), zoomBounds.min, zoomBounds.max)
-      const s = Math.pow(2, zoom - v.zoom)
-      /* Keep the world point under the cursor fixed on screen */
-      const camX = (px + v.camX - size.w / 2) * s - px + size.w / 2
-      const camY = (py + v.camY - size.h / 2) * s - py + size.h / 2
-      return { camX, camY, zoom }
-    })
-  }, [size, zoomBounds])
+  /* ------------------------------- Export ------------------------------- */
+  /* «Export image»: imagery + overlays (the canvas) plus markers and the
+     attribution, composited at the canvas's device resolution. */
+  const nodesRef = useRef(nodes)
+  nodesRef.current = nodes
+  useEffect(() => {
+    if (!exportRef) return
+    exportRef.current = async () => {
+      const canvas = canvasRef.current
+      if (!canvas) return null
+      paintRef.current()
+      const out = document.createElement('canvas')
+      out.width = canvas.width
+      out.height = canvas.height
+      const ctx = out.getContext('2d')
+      if (!ctx) return null
+      ctx.drawImage(canvas, 0, 0)
+      const { w, h } = sizeRef.current
+      const scale = canvas.width / Math.max(1, w)
+      ctx.setTransform(scale, 0, 0, scale, 0, 0)
+      if (showMarkers) {
+        for (const node of nodesRef.current) {
+          if (node.x < -20 || node.y < -20 || node.x > w + 20 || node.y > h + 20) continue
+          const single = node.members.length === 1
+          const member = single ? byId.get(node.members[0].id) : undefined
+          ctx.beginPath()
+          ctx.arc(node.x, node.y, single ? 9 : 13, 0, Math.PI * 2)
+          ctx.fillStyle = single && member ? markerColor(member.categoryId) : '#14b8a6'
+          ctx.fill()
+          ctx.lineWidth = 2
+          ctx.strokeStyle = 'rgba(255,255,255,0.95)'
+          ctx.stroke()
+          ctx.fillStyle = '#ffffff'
+          ctx.font = '700 10px "IBM Plex Sans", system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText(single ? (member ? initialOf(member.name) : '') : String(node.members.length), node.x, node.y + 0.5)
+        }
+      }
+      const attribution = [layer.attribution, ...overlays.map((o) => o.layer.attribution)]
+        .filter((val, i, arr) => val && arr.indexOf(val) === i).join('  ·  ')
+      if (attribution) {
+        ctx.font = '500 10px "IBM Plex Sans", system-ui, sans-serif'
+        const tw = Math.min(w - 8, ctx.measureText(attribution).width + 12)
+        ctx.fillStyle = 'rgba(13, 20, 29, 0.72)'
+        ctx.fillRect(w - tw - 4, h - 20, tw, 16)
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)'
+        ctx.textAlign = 'right'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(attribution, w - 10, h - 12, tw - 12)
+      }
+      return new Promise<Blob | null>((resolve) => out.toBlob((b) => resolve(b), 'image/png'))
+    }
+    return () => { if (exportRef) exportRef.current = null }
+  }, [exportRef, showMarkers, byId, layer.attribution, overlays])
 
-  const reset = () => setView(viewFor(layer))
+  /* ---------------------------- Interaction ----------------------------- */
+  const reset = () => {
+    const { w, h } = sizeRef.current
+    flyTo(fitPack(layer, w, h))
+  }
   const centerOn = useCallback((lng: number, lat: number, zoom?: number) => {
-    setView((v) => {
-      const z = clamp(zoom ?? Math.max(v.zoom, Math.min(5, layer.maxZoom)), zoomBounds.min, zoomBounds.max)
-      return { camX: lngToWorldX(lng, z), camY: latToWorldY(lat, z), zoom: z }
-    })
-  }, [layer.maxZoom, zoomBounds])
+    const zb = zoomBoundsRef.current
+    const z = clamp(zoom ?? Math.max(viewRef.current.zoom, Math.min(5, layer.maxZoom)), zb.min, zb.max)
+    flyTo(viewAt(lng, lat, z))
+  }, [layer.maxZoom, flyTo])
 
   /* useRef(0): a mount-time focusToken must not be swallowed */
   const lastFocus = useRef(0)
@@ -534,40 +972,45 @@ export function TileMap({
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return
     if (variant === 'preview') return
+    stopAnim() /* grabbing the map stops any glide/zoom in progress */
     const p = localPoint(e)
     pointers.current.set(e.pointerId, p)
+    const v = viewRef.current
     if (pointers.current.size === 2) {
       const [a, b] = [...pointers.current.values()]
       pinch.current = {
         dist: Math.hypot(a.x - b.x, a.y - b.y),
         mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
-        zoom: view.zoom,
-        camX: view.camX,
-        camY: view.camY,
+        zoom: v.zoom,
+        camX: v.camX,
+        camY: v.camY,
       }
       drag.current = null
       return
     }
-    drag.current = { x: p.x, y: p.y, camX: view.camX, camY: view.camY, moved: false }
+    drag.current = { x: p.x, y: p.y, camX: v.camX, camY: v.camY, moved: false }
+    dragSamples.current = [{ x: p.x, y: p.y, t: performance.now() }]
   }
 
   const onPointerMove = (e: React.PointerEvent) => {
     const p = localPoint(e)
-    setCursor(screenToLngLat(p.x, p.y))
+    if (variant !== 'preview' && e.pointerType === 'mouse') setCursor(screenToLngLat(p.x, p.y))
     if (pointers.current.has(e.pointerId)) pointers.current.set(e.pointerId, p)
 
-    /* Pinch zoom + pan */
+    /* Pinch zoom + pan — 1:1 with the fingers, no easing */
     if (pinch.current && pointers.current.size === 2) {
       const [a, b] = [...pointers.current.values()]
       const dist = Math.hypot(a.x - b.x, a.y - b.y)
       const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
       const p0 = pinch.current
+      const { w, h } = sizeRef.current
+      const zb = zoomBoundsRef.current
       const factor = dist / Math.max(1, p0.dist)
-      const zoom = clamp(p0.zoom + Math.log2(factor), zoomBounds.min, zoomBounds.max)
+      const zoom = clamp(p0.zoom + Math.log2(factor), zb.min, zb.max)
       const s = Math.pow(2, zoom - p0.zoom)
       /* Zoom about the initial midpoint, then translate by the mid drift */
-      const camX = (p0.mid.x + p0.camX - size.w / 2) * s - mid.x + size.w / 2
-      const camY = (p0.mid.y + p0.camY - size.h / 2) * s - mid.y + size.h / 2
+      const camX = (p0.mid.x + p0.camX - w / 2) * s - mid.x + w / 2
+      const camY = (p0.mid.y + p0.camY - h / 2) * s - mid.y + h / 2
       setView({ camX, camY, zoom })
       return
     }
@@ -581,6 +1024,10 @@ export function TileMap({
       d.moved = true
       ;(e.currentTarget as Element).setPointerCapture(e.pointerId)
     }
+    const now = performance.now()
+    const samples = dragSamples.current
+    samples.push({ x: p.x, y: p.y, t: now })
+    while (samples.length > 2 && now - samples[0].t > 100) samples.shift()
     setView((v) => ({ ...v, camX: d.camX - dx, camY: d.camY - dy }))
   }
 
@@ -588,6 +1035,27 @@ export function TileMap({
     pointers.current.delete(e.pointerId)
     if (pointers.current.size < 2) pinch.current = null
     if (pointers.current.size === 0) {
+      /* Fling: keep the drag's momentum and let it glide to rest. */
+      const d = drag.current
+      const samples = dragSamples.current
+      if (d?.moved && samples.length >= 2 && e.type === 'pointerup' && !prefersReducedMotion()) {
+        const first = samples[0]
+        const last = samples[samples.length - 1]
+        const dt = last.t - first.t
+        if (dt > 0 && performance.now() - last.t < 60) {
+          let vx = -(last.x - first.x) / dt
+          let vy = -(last.y - first.y) / dt
+          const speed = Math.hypot(vx, vy)
+          const cap = 3.2
+          if (speed > cap) { vx *= cap / speed; vy *= cap / speed }
+          if (speed > 0.25) {
+            const v = viewRef.current
+            startAnim({ kind: 'inertia', vx, vy, last: performance.now() },
+              { ...v, camX: v.camX + vx * 325, camY: v.camY + vy * 325 })
+          }
+        }
+      }
+      dragSamples.current = []
       window.setTimeout(() => { drag.current = null }, 0)
     }
   }
@@ -600,16 +1068,19 @@ export function TileMap({
     const onWheel = (e: WheelEvent) => {
       if (variant === 'preview') return /* inert previews let the page scroll */
       e.preventDefault()
+      const delta = wheelZoomDelta(e)
+      if (!delta) return
       const rect = el.getBoundingClientRect()
-      zoomAt(e.deltaY < 0 ? 1.25 : 1 / 1.25, e.clientX - rect.left, e.clientY - rect.top)
+      zoomBy(delta, e.clientX - rect.left, e.clientY - rect.top)
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
-  }, [variant, zoomAt])
+  }, [variant, zoomBy])
 
   const onDoubleClick = (e: React.MouseEvent) => {
+    if (variant === 'preview') return
     const p = localPoint(e)
-    zoomAt(1.7, p.x, p.y)
+    zoomBy(e.shiftKey ? -1 : 1, p.x, p.y)
   }
 
   const onCanvasClick = (e: React.MouseEvent) => {
@@ -624,14 +1095,17 @@ export function TileMap({
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    const pan = 80
+    const pan = Math.round(Math.min(sizeRef.current.w, sizeRef.current.h) * 0.25)
+    const v = viewRef.current
+    const panBy = (dx: number, dy: number) => flyTo({ ...v, camX: v.camX + dx, camY: v.camY + dy }, 200)
     switch (e.key) {
-      case '+': case '=': e.preventDefault(); zoomAt(1.3); break
-      case '-': e.preventDefault(); zoomAt(1 / 1.3); break
-      case 'ArrowLeft': e.preventDefault(); setView((v) => ({ ...v, camX: v.camX - pan })); break
-      case 'ArrowRight': e.preventDefault(); setView((v) => ({ ...v, camX: v.camX + pan })); break
-      case 'ArrowUp': e.preventDefault(); setView((v) => ({ ...v, camY: v.camY - pan })); break
-      case 'ArrowDown': e.preventDefault(); setView((v) => ({ ...v, camY: v.camY + pan })); break
+      case '+': case '=': e.preventDefault(); zoomBy(1); break
+      case '-': case '_': e.preventDefault(); zoomBy(-1); break
+      case 'ArrowLeft': e.preventDefault(); panBy(-pan, 0); break
+      case 'ArrowRight': e.preventDefault(); panBy(pan, 0); break
+      case 'ArrowUp': e.preventDefault(); panBy(0, -pan); break
+      case 'ArrowDown': e.preventDefault(); panBy(0, pan); break
+      case '0': case 'Home': e.preventDefault(); reset(); break
       default: break
     }
   }
@@ -652,7 +1126,8 @@ export function TileMap({
     for (const step of NICE_STEPS) {
       if (step >= metres) { chosen = step; break }
     }
-    return { width: Math.max(28, Math.min(220, chosen / mpp)), label: chosen >= 1000 ? `${chosen / 1000} km` : `${chosen} m` }
+    const label = chosen >= 1000 ? `${chosen / 1000} km` : chosen >= 1 ? `${chosen} m` : `${Math.round(chosen * 100)} cm`
+    return { width: Math.max(28, Math.min(220, chosen / mpp)), label }
   }, [mpp])
 
   return (
@@ -780,10 +1255,10 @@ export function TileMap({
       {variant !== 'preview' && (
         <>
           <div className="map-controls" role="group" aria-label={t('map.navigation')}>
-            <button className="map-ctrl" onClick={() => zoomAt(1.45)} aria-label={t('map.zoomIn')} title={t('map.zoomIn')}>
+            <button className="map-ctrl" onClick={() => zoomBy(1)} aria-label={t('map.zoomIn')} title={t('map.zoomIn')}>
               <Icon name="plus" size={15} />
             </button>
-            <button className="map-ctrl" onClick={() => zoomAt(1 / 1.45)} aria-label={t('map.zoomOut')} title={t('map.zoomOut')}>
+            <button className="map-ctrl" onClick={() => zoomBy(-1)} aria-label={t('map.zoomOut')} title={t('map.zoomOut')}>
               <Icon name="minus" size={15} />
             </button>
             {variant === 'full' && (

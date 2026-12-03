@@ -81,6 +81,14 @@ const idbGet = async (db: IDBDatabase, key: string): Promise<unknown> =>
     }
   })
 
+/** Read one key from the expanded store. Undefined when absent/unavailable. */
+export const browserStoreGet = async (key: string): Promise<string | undefined> => {
+  const db = await openDb()
+  if (!db) return undefined
+  const value = await idbGet(db, key)
+  return typeof value === 'string' ? value : undefined
+}
+
 /**
  * Boot migration: apply every key the expanded store holds to the
  * localStorage cache. Returns true when at least one key was found — i.e.
