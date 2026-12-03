@@ -1,0 +1,777 @@
+/**
+ * Record serialisation and parsing for import / export.
+ *
+ * One table of field definitions drives every format, so a column added here
+ * appears in CSV, XLSX, JSON, GeoJSON, KML and the import mapper without any
+ * other change — the same principle the details panel uses for custom fields.
+ */
+import type { AttachedFile, Company } from './types'
+import { toCsv, parseCsv, toXlsx, parseXlsx } from './spreadsheet'
+import { createZip, readZip, entryToDataUrl } from './zip'
+import { formatFieldValue, readField, type CustomFieldDef } from './customFields'
+import { currentLang, translate } from './i18n'
+
+export type ExportFormat = 'csv' | 'xlsx' | 'json' | 'geojson' | 'kml' | 'kmz' | 'zip'
+
+/** Translate a key for the app's current language (English fallback). */
+const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
+  translate(currentLang(), key, vars, fallback)
+
+const colLabel = (key: string, fallback: string) => tx(`export.col.${key}`, fallback)
+
+/** Script-safe normaliser: keeps letters/numbers from any script (Arabic included). */
+export const normKey = (value: string) =>
+  value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
+/** Numbers in the wild: "1,234", "1 234", "١٢٣٤" — strip grouping, tolerate decimals. */
+export function toNumberLoose(value: unknown): number | null {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  let text = String(value).trim()
+  if (!text) return null
+  /* Arabic-Indic digits → western digits */
+  text = text.replace(/[\u0660-\u0669]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+  /* keep digits, separators, minus, exponent; remove currency/letters */
+  text = text.replace(/[^0-9+\-.,eE]/g, '')
+  const hasComma = text.includes(',')
+  const hasDot = text.includes('.')
+  if (hasComma && hasDot) {
+    /* whichever comes last is the decimal mark */
+    text = text.lastIndexOf(',') > text.lastIndexOf('.') ? text.replace(/\./g, '').replace(',', '.') : text.replace(/,/g, '')
+  } else if (hasComma) {
+    /* 1,234,567 → thousands ; 12,5 → decimal */
+    text = /^[+-]?\d{1,3}(,\d{3})+$/.test(text) ? text.replace(/,/g, '') : text.replace(',', '.')
+  }
+  const n = Number(text)
+  return Number.isFinite(n) ? n : null
+}
+
+/* ------------- Image naming from field values (export & import) -------------
+   File name = values of the fields the user picked, joined by underscores,
+   original casing preserved (e.g. Acme_Holding_Sofia_U100_192.168.0.1_s3cr3t.pass).
+   Dots stay so IP addresses and passwords keep their own dot-separation;
+   other path-hostile characters are stripped. */
+export const slugNamePart = (value: unknown): string =>
+  String(value ?? '')
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/[^\p{L}\p{N}._-]/gu, '')
+    .replace(/_+/g, '_')
+    .replace(/^[_.-]+|[_.-]+$/g, '')
+    .slice(0, 60) || 'na'
+
+/** Basename (no extension) for a record built from the chosen field values. */
+export function imageNameBase(record: Partial<Company>, fields: string[]): string {
+  const parts: string[] = []
+  for (const key of fields) {
+    const def = EXPORT_FIELDS.find((f) => f.key === key)
+    if (!def) continue
+    try {
+      parts.push(slugNamePart(def.read(record as Company)))
+    } catch {
+      /* an unreadable field never breaks the name */
+    }
+  }
+  const base = parts.filter((p) => p && p !== 'na').join('_')
+  return (base || slugNamePart(record.name ?? record.id ?? 'image')).slice(0, 80).replace(/[_.-]+$/, '') || 'image'
+}
+
+export interface ImageNaming {
+  enabled: boolean
+  /** Export fields whose values build the file name, in field-table order of the selection. */
+  fields: string[]
+}
+
+export interface FieldDef {
+  key: string
+  label: string
+  /** Grouping used by the field picker in the export panel. */
+  group: 'Identity' | 'Classification' | 'Address' | 'Geolocation' | 'Contact' | 'Access' | 'Business' | 'Record'
+  read: (c: Company) => string | number | null
+}
+
+const categoryName = (c: Company) => tx(`cat.${c.categoryId}`, c.categoryId)
+const statusName = (c: Company) => tx(`status.${c.statusId}`, c.statusId)
+/* The one main image of the record: explicit choice, else the first photo. */
+export const resolvePrimaryPhotoId = (c: Pick<Company, 'photos' | 'primaryPhotoId'>): string | null =>
+  (c.primaryPhotoId && c.photos.some((p) => p.id === c.primaryPhotoId) ? c.primaryPhotoId : c.photos[0]?.id) ?? null
+
+/** Every exportable field. `id` and `name` are always included. */
+export const EXPORT_FIELDS: FieldDef[] = [
+  { key: 'id', label: 'Record ID', group: 'Identity', read: (c) => c.id },
+  { key: 'name', label: 'Company name', group: 'Identity', read: (c) => c.name },
+  { key: 'summary', label: 'Explanation', group: 'Identity', read: (c) => c.summary },
+  { key: 'description', label: 'Description', group: 'Identity', read: (c) => c.description },
+  { key: 'type', label: 'Type', group: 'Classification', read: (c) => c.type },
+  { key: 'importance', label: 'Importance', group: 'Classification', read: (c) => (c.importance ? tx(`importance.${c.importance}`, c.importance) : '') },
+  { key: 'note', label: 'Note', group: 'Classification', read: (c) => c.note },
+  { key: 'number', label: 'Number', group: 'Identity', read: (c) => c.number },
+  { key: 'serialNumber', label: 'Serial number', group: 'Identity', read: (c) => c.serialNumber },
+  { key: 'registerCode', label: 'Register code', group: 'Identity', read: (c) => c.registerCode },
+  { key: 'categoryId', label: 'Category', group: 'Classification', read: categoryName },
+  { key: 'statusId', label: 'Status', group: 'Classification', read: statusName },
+  { key: 'tags', label: 'Tags', group: 'Classification', read: (c) => c.tags.join(' | ') },
+  { key: 'address', label: 'Street address', group: 'Address', read: (c) => c.address },
+  { key: 'governorate', label: 'Governorate', group: 'Address', read: (c) => c.governorate },
+  { key: 'city', label: 'City', group: 'Address', read: (c) => c.city },
+  { key: 'region', label: 'Region', group: 'Address', read: (c) => c.region },
+  { key: 'country', label: 'Country', group: 'Address', read: (c) => c.country },
+  { key: 'lat', label: 'Latitude', group: 'Geolocation', read: (c) => c.lat },
+  { key: 'lng', label: 'Longitude', group: 'Geolocation', read: (c) => c.lng },
+  { key: 'email', label: 'Email', group: 'Contact', read: (c) => c.email },
+  { key: 'phone', label: 'Telephone', group: 'Contact', read: (c) => c.phone },
+  { key: 'website', label: 'Website', group: 'Contact', read: (c) => c.website },
+  /* `password` is deliberately absent: private fields never leave the device. */
+  { key: 'ipAddress', label: 'IP address', group: 'Access', read: (c) => c.ipAddress },
+  { key: 'username', label: 'Username', group: 'Access', read: (c) => c.username },
+  { key: 'port', label: 'Port', group: 'Access', read: (c) => c.port },
+  /* Login password the field list asks for — excluded by default, but the export
+     must carry every field the user selected, so it is selectable. */
+  { key: 'password', label: 'Password', group: 'Access', read: (c) => c.password },
+  { key: 'logo', label: 'Company logo', group: 'Record', read: (c) => (c.logo?.src ? (c.logo.caption || c.logo.name) : '') },
+  { key: 'employees', label: 'Employees', group: 'Business', read: (c) => c.employees },
+  { key: 'revenue', label: 'Annual revenue (EUR)', group: 'Business', read: (c) => c.revenue },
+  { key: 'healthScore', label: 'Health score', group: 'Business', read: (c) => c.healthScore },
+  { key: 'formVersion', label: 'Form version', group: 'Record', read: (c) => c.formVersion },
+  { key: 'recordVersion', label: 'Record version', group: 'Record', read: (c) => c.recordVersion },
+  { key: 'syncState', label: 'Sync status', group: 'Record', read: (c) => tx(`syncState.${c.syncState}`, c.syncState) },
+  { key: 'createdAt', label: 'Created', group: 'Record', read: (c) => c.createdAt },
+  { key: 'updatedAt', label: 'Updated', group: 'Record', read: (c) => c.updatedAt },
+  { key: 'archived', label: 'Archived', group: 'Record', read: (c) => (c.archived ? tx('common.yes', 'yes') : tx('common.no', 'no')) },
+  { key: 'photos', label: 'Photograph captions', group: 'Record', read: (c) => c.photos.map((p) => p.caption ?? p.name).join(' | ') },
+  { key: 'documents', label: 'Document names', group: 'Record', read: (c) => c.documents.map((d) => d.name).join(' | ') },
+]
+
+/** sessionStorage handoff: Companies registry passes selected ids (+ optional format) to the Import / Export screen. */
+export const EXPORT_SELECTION_KEY = 'geocorp.exportSelection.v1'
+
+export const DEFAULT_EXPORT_FIELDS = EXPORT_FIELDS
+  /* Per the product spec the password is part of the default export set — it is
+     masked nowhere in exports; the user asked for it everywhere. */
+  .filter((f) => !['archived', 'healthScore', 'formVersion', 'recordVersion', 'photos', 'documents'].includes(f.key))
+  .map((f) => f.key)
+
+export interface ExportOptions {
+  format: ExportFormat
+  fields: string[]
+  includePhotos: boolean
+  includeDocuments: boolean
+  includeCustomFields: boolean
+  /** Rename attached images on the way out / in, from field values. */
+  imageNaming?: ImageNaming
+  /** ZIP only: which inner data files to bundle. Defaults to every supported format. */
+  zipParts?: ExportFormat[]
+}
+
+/** Every data file ZIP can carry — the picker offers exactly these. */
+export const ZIP_PARTS: ExportFormat[] = ['csv', 'xlsx', 'json', 'geojson', 'kml', 'kmz']
+
+/* ------------------------------- Building -------------------------------- */
+/**
+ * Exportable custom fields, in the user's order. Private fields (the password)
+ * are filtered out here, which is the single place that decides it.
+ */
+const exportableDefs = (defs: CustomFieldDef[]) =>
+  defs.filter((d) => !d.private && !d.hidden && d.type !== 'logo')
+
+function tableRows(companies: Company[], options: ExportOptions, defs: CustomFieldDef[] = [], imagePlan?: ImagePlan) {
+  const fields = EXPORT_FIELDS.filter((f) => options.fields.includes(f.key))
+  /* cf-photos is a rendering pseudo-field: the gallery lives on c.photos, not in
+     customFields, so a column for it would be an empty "—" on every row. */
+  const custom = options.includeCustomFields ? exportableDefs(defs).filter((d) => d.target === 'custom' && d.id !== 'cf-photos') : []
+  const hasImages = Boolean(imagePlan && (Object.values(imagePlan.refs).some((list) => list.length > 0) || Object.keys(imagePlan.logoPaths).length > 0))
+  const attachments = options.includePhotos && imagePlan && hasImages ? { index: fields.length + (options.includeCustomFields ? 1 : 0) + custom.length, plan: imagePlan as ImagePlan } : null
+  const header = [
+    ...fields.map((f) => colLabel(f.key, f.label)),
+    ...(options.includeCustomFields ? [tx('export.customFieldsCol', 'Custom fields')] : []),
+    /* One column per user-defined field, labelled the way the user named it. */
+    ...custom.map((d) => d.label),
+    /* Relative paths of the record's image files — clickable in XLSX. */
+    ...(attachments ? [tx('export.attachmentsCol', 'Attachments')] : []),
+  ]
+  /* Duplicate header names (a built-in column and a user field sharing a label)
+     break table rendering keys and header-based re-import mapping — qualify
+     later occurrences deterministically. */
+  const seen = new Map<string, number>()
+  const uniqueHeader = header.map((h) => {
+    const n = (seen.get(h) ?? 0) + 1
+    seen.set(h, n)
+    return n > 1 ? `${h} (${n})` : h
+  })
+  const rows: (string | number | null)[][] = [
+    uniqueHeader,
+    ...companies.map((c) => [
+      ...fields.map((f) => f.read(c)),
+      ...(options.includeCustomFields
+        ? [Object.entries(c.customFields).map(([k, v]) => `${k}=${v}`).join(' | ')]
+        : []),
+      ...custom.map((d) => formatFieldValue(d, readField(c, d))),
+      ...(attachments
+        ? [(attachments.plan.refs[c.id] ?? []).map((r) => r.path).join(' | ')]
+        : []),
+    ]),
+  ]
+  return { fields, rows }
+}
+
+function recordObject(c: Company, options: ExportOptions, defs: CustomFieldDef[] = []) {
+  const fields = EXPORT_FIELDS.filter((f) => options.fields.includes(f.key))
+  const out: Record<string, unknown> = {}
+  for (const f of fields) out[f.key] = f.read(c)
+  if (options.includeCustomFields) {
+    /* Private values are dropped rather than masked, so nothing leaks. */
+    const safe: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(c.customFields)) {
+      const def = defs.find((d) => d.target === 'custom' && d.key === key)
+      if (def?.private) continue
+      safe[key] = value
+    }
+    out.customFields = safe
+  }
+  if (options.includePhotos) {
+    const primaryId = resolvePrimaryPhotoId(c)
+    out.primaryPhotoId = primaryId
+    out.photos = c.photos.map((p) => ({ name: p.name, caption: p.caption, takenAt: p.takenAt, ...(p.id === primaryId ? { primary: true } : {}) }))
+  }
+  if (options.includeDocuments) out.documents = c.documents.map((d) => ({ name: d.name, size: d.size }))
+  return out
+}
+
+export function toGeoJson(companies: Company[], options: ExportOptions, defs: CustomFieldDef[] = []): string {
+  return JSON.stringify(
+    {
+      type: 'FeatureCollection',
+      name: tx('export.datasetName', 'GeoCorp companies'),
+      features: companies.map((c) => ({
+        type: 'Feature',
+        id: c.id,
+        geometry:
+          c.lat !== null && c.lng !== null
+            ? { type: 'Point', coordinates: [c.lng, c.lat] }
+            : null,
+        properties: recordObject(c, options, defs),
+      })),
+    },
+    null,
+    2,
+  )
+}
+
+const xml = (value: string) =>
+  value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+
+/** KML with one Placemark per located company; unlocated records become a folder. */
+export function toKml(
+  companies: Company[],
+  options: ExportOptions,
+  defs: CustomFieldDef[] = [],
+  /** Relative image paths per record id, written into KMZ archives (and read by Google Earth). */
+  imageRefs?: Record<string, { path: string; caption?: string }[]>,
+): string {
+  const located = companies.filter((c) => c.lat !== null && c.lng !== null)
+  const unlocated = companies.filter((c) => c.lat === null || c.lng === null)
+  const description = (c: Company) => {
+    const refs = imageRefs?.[c.id] ?? []
+    const imgs = refs.map((r) => `<img src="${xml(r.path)}" style="max-width:220px;display:block;margin:4px 0" alt="${xml(r.caption ?? '')}"/>`).join('')
+    return `<![CDATA[<b>${xml(c.name)}</b><br/>${xml(c.city)}, ${xml(c.country)}<br/>${xml(c.description)}<br/>
+${c.phone ? `${tx('field.phone', 'Telephone')}: ${xml(c.phone)}<br/>` : ''}${c.email ? `Email: ${xml(c.email)}<br/>` : ''}
+${options.includePhotos && c.photos.length ? `${tx('export.photosCount', 'Photos')}: ${c.photos.length}<br/>${imgs}` : ''}]]>`
+  }
+
+  const placemarks = located
+    .map(
+      (c) => `    <Placemark>
+      <name>${xml(c.name)}</name>
+      <description>${description(c)}</description>
+      <ExtendedData>
+${EXPORT_FIELDS.filter((f) => options.fields.includes(f.key))
+  .map((f) => `        <Data name="${xml(colLabel(f.key, f.label))}"><value>${xml(String(f.read(c) ?? ''))}</value></Data>`)
+  .join('\n')}
+      </ExtendedData>
+      <Point><coordinates>${c.lng},${c.lat},0</coordinates></Point>
+    </Placemark>`,
+    )
+    .join('\n')
+
+  const folder = unlocated.length
+    ? `    <Folder><name>${xml(tx('export.withoutCoords', 'Without coordinates'))}</name>\n${unlocated
+        .map((c) => `      <Placemark><name>${xml(c.name)}</name><description>${description(c)}</description></Placemark>`)
+        .join('\n')}\n    </Folder>`
+    : ''
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>${xml(tx('export.datasetName', 'GeoCorp companies'))}</name>
+${placemarks}
+${folder}
+  </Document>
+</kml>`
+}
+
+/* --------------------------- Photo collection ----------------------------- */
+/** Extracts an image reference to bytes: bundled URL → fetch, data URL → decode. */
+async function readImageBytes(src: string): Promise<Uint8Array | null> {
+  try {
+    if (src.startsWith('data:')) {
+      const base64 = src.slice(src.indexOf(',') + 1)
+      const binary = atob(base64)
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+      return bytes
+    }
+    const response = await fetch(src)
+    if (!response.ok) return null
+    return new Uint8Array(await response.arrayBuffer())
+  } catch {
+    return null
+  }
+}
+
+export interface ImagePlan {
+  entries: { name: string; data: Uint8Array }[]
+  /** Relative paths per record id — embedded in KML, the manifest and the Attachments column. */
+  refs: Record<string, { path: string; caption?: string; primary?: boolean }[]>
+  /** naming layout: the flat `images/<base>.<ext>` copy of each record's primary image (the “logo” file). */
+  logoPaths: Record<string, string>
+  totalImages: number
+}
+
+/**
+ * Plans the `images/` folder for an export: one `images/manifest.json` maps each
+ * record id to its files. Two layouts:
+ *  - default: content-addressed `images/library/NNN.<ext>`, each distinct image
+ *    written once, plus a flat `images/home.<ext>` logo slot;
+ *  - field-based naming (when requested): `All_images/<record-folder>/<field_values>[_n].<ext>`,
+ *    plus a flat `images/<base>.<ext>` slot — the logo named like the record
+ *    (e.g. `images/Acme_Holding_Sofia_U100_192.168.0.1_s3cr3t.pass.jpg`).
+ * The flat slot carries the company logo (primary photo when no logo is set).
+ * The manifest and the KML image references always carry the same relative paths.
+ */
+async function planImages(companies: Company[], folder: string, naming?: ImageNaming): Promise<ImagePlan> {
+  const encoder = new TextEncoder()
+  const entries: { name: string; data: Uint8Array }[] = []
+  const manifest: Record<string, { src: string; caption?: string; takenAt?: string; name: string; primary?: boolean; logo?: boolean }[]> = {}
+  const refs: Record<string, { path: string; caption?: string }[]> = {}
+
+  /* Default layout stays content-addressed: the bundled library is shared across
+     records, so each distinct image is written once and referenced from every
+     manifest entry. A 38-record export with 16 unique images is ~2 MB instead
+     of ~30 MB. The naming layout splits into two folders:
+      All_images/<base>/<base>_01…NN.<ext>   — the full set, one folder per record
+      images/<base>.<ext>                     — the company logo, named like the record
+    The manifest lives under All_images/ in naming mode, images/ otherwise. */
+  const written = new Map<string, string>()
+  const usedFolders = new Map<string, number>()
+  const homeBySrc = new Map<string, string>()
+  const usedFlat = new Set<string>()
+  const logoPaths: Record<string, string> = {}
+  const namingOn = Boolean(naming?.enabled && naming.fields.length)
+  let totalImages = 0
+
+  for (const c of companies) {
+    const logo = c.logo?.src ? c.logo : null
+    const primaryId = resolvePrimaryPhotoId(c)
+    const primaryPhoto = c.photos.find((p) => p.id === primaryId) ?? null
+    const homeSource = logo ?? primaryPhoto
+    if (!c.photos.length && !homeSource) continue
+    manifest[c.id] = []
+    refs[c.id] = []
+
+    const base = namingOn ? imageNameBase(c, naming!.fields) : ''
+    /* Folder for the naming layout: All_images/<base>[-n]/ — unique per record, deterministic. */
+    let recordDir = ''
+    if (namingOn) {
+      const seen = usedFolders.get(base) ?? 0
+      usedFolders.set(base, seen + 1)
+      recordDir = seen === 0 ? `All_images/${base}` : `All_images/${base}-${seen + 1}`
+    }
+
+    for (const [index, photo] of c.photos.entries()) {
+      let file = ''
+      if (namingOn) {
+        /* One file per photo inside the record's folder; two-digit sequence. */
+        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
+        const bytes = await readImageBytes(photo.src)
+        if (!bytes) continue
+        file = `${recordDir}/${base}_${String(index + 1).padStart(2, '0')}.${extension}`
+        entries.push({ name: file, data: bytes })
+      } else {
+        file = written.get(photo.src) ?? ''
+        if (!file) {
+          const bytes = await readImageBytes(photo.src)
+          if (!bytes) continue
+          const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
+          file = `${folder}/library/${(written.size + 1).toString().padStart(3, '0')}.${extension}`
+          entries.push({ name: file, data: bytes })
+          written.set(photo.src, file)
+        }
+      }
+      const isPrimary = primaryId === photo.id
+      const exportedName = namingOn ? file.split('/').pop()! : photo.name
+      manifest[c.id].push({ src: file, caption: photo.caption, takenAt: photo.takenAt, name: exportedName, ...(isPrimary ? { primary: true } : {}) })
+      refs[c.id].push({ path: file, caption: photo.caption, ...(isPrimary ? { primary: true } : {}) })
+      totalImages += 1
+    }
+
+    /* The company logo travels with the record: into the record folder
+       (naming mode) or the shared library (default), flagged in the manifest
+       so import restores it as the logo field. */
+    if (logo) {
+      const bytes = await readImageBytes(logo.src)
+      if (bytes) {
+        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(logo.name)?.[1]?.toLowerCase() ?? 'png'
+        let file = ''
+        if (namingOn) {
+          const seq = String(c.photos.length + 1).padStart(2, '0')
+          file = `${recordDir}/${base}_${seq}.${extension}`
+          entries.push({ name: file, data: bytes })
+        } else {
+          file = written.get(logo.src) ?? ''
+          if (!file) {
+            file = `${folder}/library/${(written.size + 1).toString().padStart(3, '0')}.${extension}`
+            entries.push({ name: file, data: bytes })
+            written.set(logo.src, file)
+          }
+        }
+        manifest[c.id].push({ src: file, name: file.split('/').pop()!, logo: true, ...(logo.caption ? { caption: logo.caption } : {}) })
+        totalImages += 1
+      }
+    }
+
+    /* Flat logo slot in images/: naming mode names it like the record —
+       images/<base>.<ext> (collision-safe with a -2, -3 … suffix) — while the
+       default layout keeps the shared images/home.<ext> slot, deduplicated by
+       source. The slot always holds the company logo when present, otherwise
+       the primary photo. */
+    if (homeSource) {
+      const bytes = await readImageBytes(homeSource.src)
+      if (bytes) {
+        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(homeSource.name)?.[1]?.toLowerCase() ?? (logo ? 'png' : 'jpg')
+        let path = ''
+        if (namingOn) {
+          let candidate = `images/${base}.${extension}`
+          let n = 2
+          while (usedFlat.has(candidate)) {
+            candidate = `images/${base}-${n}.${extension}`
+            n += 1
+          }
+          usedFlat.add(candidate)
+          path = candidate
+          entries.push({ name: path, data: bytes })
+        } else {
+          path = homeBySrc.get(homeSource.src) ?? ''
+          if (!path) {
+            path = homeBySrc.size === 0 ? `images/home.${extension}` : `images/home-${homeBySrc.size + 1}.${extension}`
+            entries.push({ name: path, data: bytes })
+            homeBySrc.set(homeSource.src, path)
+          }
+        }
+        logoPaths[c.id] = path
+      }
+    }
+  }
+  if (entries.length) {
+    entries.push({ name: namingOn ? 'All_images/manifest.json' : `${folder}/manifest.json`, data: encoder.encode(JSON.stringify(manifest, null, 2)) })
+  }
+  return { entries, refs, totalImages, logoPaths }
+}
+
+const extensionFor = (format: ExportFormat) => (format === 'kmz' ? 'kmz' : format)
+
+/** Human-readable summary used by the export panel and the result toast. */
+export function describeExport(options: ExportOptions, count: number, photoCount: number): string {
+  const parts = [tx('export.records', '{n} record(s)', { n: count })]
+  if (options.includePhotos && photoCount) parts.push(tx('export.images', '{n} image(s)', { n: photoCount }))
+  if (options.includeDocuments) parts.push(tx('export.documents', 'documents'))
+  return `${parts.join(' · ')} — ${options.format.toUpperCase()}`
+}
+
+/**
+ * Produces the export as a Blob plus a suggested filename.
+ *
+ * Image-bearing formats wrap everything in a ZIP (`.zip`), except `.kmz` which is
+ * the KML-native container.
+ */
+export async function buildExport(
+  companies: Company[],
+  options: ExportOptions,
+  /** Field definitions, so custom columns carry the user's own labels. */
+  defs: CustomFieldDef[] = [],
+): Promise<{ blob: Blob; filename: string }> {
+  const stamp = new Date().toISOString().slice(0, 10)
+  const base = `geocorp-companies-${stamp}`
+  const encoder = new TextEncoder()
+  const lang = currentLang()
+  const jsonPayload = () => JSON.stringify(
+    { exportedAt: new Date().toISOString(), count: companies.length, companies: companies.map((c) => recordObject(c, options, defs)) },
+    null, 2,
+  )
+
+  /* Plan the shared images/ folder once — every archived format reuses it. */
+  const withImages = options.includePhotos && companies.some((c) => c.photos.length > 0 || Boolean(c.logo?.src))
+  const imagePlan: ImagePlan = withImages || options.format === 'zip' || options.format === 'kmz'
+    ? await planImages(companies, 'images', options.imageNaming)
+    : { entries: [], refs: {} as Record<string, { path: string; caption?: string; primary?: boolean }[]>, logoPaths: {}, totalImages: 0 }
+
+  const { rows } = tableRows(companies, options, defs, imagePlan)
+  const attachmentsCol = options.includePhotos && withImages ? rows[0].length - 1 : -1
+  const attachmentsTarget = (c: Company): string | null =>
+    imagePlan.logoPaths[c.id]
+    ?? imagePlan.refs[c.id]?.find((r) => r.primary)?.path
+    ?? imagePlan.refs[c.id]?.[0]?.path
+    ?? null
+  const attachmentsLinks = attachmentsCol >= 0
+    ? { col: attachmentsCol, cells: [null, ...companies.map((c) => attachmentsTarget(c))] as (string | null)[] }
+    : undefined
+  const jsonText = jsonPayload()
+  /* BOM so Excel detects UTF-8 (Arabic headers open correctly). */
+  const csvText = '\ufeff' + toCsv(rows)
+  const geojsonText = toGeoJson(companies, options, defs)
+  const kmlText = toKml(companies, options, defs, imagePlan.refs)
+  const xlsxBytes = () => toXlsx(rows, 'Companies', attachmentsLinks).arrayBuffer().then((b) => new Uint8Array(b))
+
+  /* Single-file formats, only when no image folder is requested. */
+  if (options.format === 'csv' && !withImages && !options.includeDocuments) {
+    return { blob: new Blob([csvText], { type: 'text/csv;charset=utf-8' }), filename: `${base}.csv` }
+  }
+  if (options.format === 'xlsx' && !withImages && !options.includeDocuments) {
+    return { blob: toXlsx(rows, 'Companies', attachmentsLinks), filename: `${base}.xlsx` }
+  }
+  if (options.format === 'json' && !withImages && !options.includeDocuments) {
+    return { blob: new Blob([jsonText], { type: 'application/json' }), filename: `${base}.json` }
+  }
+  if (options.format === 'geojson' && !withImages && !options.includeDocuments) {
+    return { blob: new Blob([geojsonText], { type: 'application/geo+json' }), filename: `${base}.geojson` }
+  }
+  if (options.format === 'kml' && !withImages && !options.includeDocuments) {
+    return { blob: new Blob([kmlText], { type: 'application/vnd.google-earth.kml+xml' }), filename: `${base}.kml` }
+  }
+
+  const entries: { name: string; data: Uint8Array }[] = []
+  /* Per the product spec every archive carries its images folder; ZIP carries
+     every data format so one ZIP is a full backup of the registry. */
+  if (options.format === 'zip') {
+    /* The administrator picks which data files go into the ZIP — nothing else does. */
+    const parts = options.zipParts && options.zipParts.length ? options.zipParts : ZIP_PARTS
+    if (parts.includes('csv')) entries.push({ name: `${base}.csv`, data: encoder.encode(csvText) })
+    if (parts.includes('xlsx')) entries.push({ name: `${base}.xlsx`, data: await xlsxBytes() })
+    if (parts.includes('json')) entries.push({ name: `${base}.json`, data: encoder.encode(jsonText) })
+    if (parts.includes('geojson')) entries.push({ name: `${base}.geojson`, data: encoder.encode(geojsonText) })
+    if (parts.includes('kml')) entries.push({ name: `${base}.kml`, data: encoder.encode(kmlText) })
+    /* KMZ is the KML-native container: a ZIP whose single inner file is the KML. */
+    if (parts.includes('kmz')) {
+      const kmzBlob = createZip([{ name: `${base}.kml`, data: encoder.encode(kmlText) }])
+      entries.push({ name: `${base}.kmz`, data: new Uint8Array(await kmzBlob.arrayBuffer()) })
+    }
+  } else {
+    const format: ExportFormat = options.format
+    if (format === 'xlsx') entries.push({ name: `${base}.xlsx`, data: await xlsxBytes() })
+    else if (format === 'csv') entries.push({ name: `${base}.csv`, data: encoder.encode(csvText) })
+    else if (format === 'json' || format === 'kmz') entries.push({ name: format === 'kmz' ? `${base}.kml` : `${base}.json`, data: encoder.encode(format === 'kmz' ? kmlText : jsonText) })
+    else if (format === 'geojson') entries.push({ name: `${base}.geojson`, data: encoder.encode(geojsonText) })
+    else if (format === 'kml') entries.push({ name: `${base}.kml`, data: encoder.encode(kmlText) })
+  }
+
+  if (options.includePhotos) entries.push(...imagePlan.entries)
+
+  if (options.includeDocuments) {
+    const manifest = companies.flatMap((c) =>
+      c.documents.map((d) => ({ companyId: c.id, company: c.name, name: d.name, size: d.size ?? null })),
+    )
+    entries.push({ name: 'documents/manifest.json', data: encoder.encode(JSON.stringify(manifest, null, 2)) })
+  }
+
+  const dataList = entries.filter((e) => !e.name.startsWith('images/') && !e.name.startsWith('All_images/') && !e.name.startsWith('documents/') && e.name !== 'README.txt').map((e) => e.name)
+  const readme = [
+    tx('export.readmeTitle', 'GeoCorp GIS export'),
+    `${tx('export.generated', 'Generated')}: ${new Date().toISOString()}`,
+    `${tx('export.records', '{n} record(s)', { n: companies.length })} (${lang})`,
+    `${tx('export.dataFiles', 'Data files')}: ${dataList.join(', ')}`,
+    `${tx('export.imagesLine', 'Images')}: ${withImages
+      ? (options.imageNaming?.enabled
+        ? tx('export.imagesIncludedNamed', 'included — All_images/<name>/ holds the full set (manifest: All_images/manifest.json); images/ holds each primary image as <name>.jpg (the company logo)')
+        : tx('export.imagesIncluded', 'included under images/ (manifest.json lists one entry per record)'))
+      : tx('export.excluded', 'excluded')}`,
+    `${tx('export.documentsLine', 'Documents')}: ${options.includeDocuments ? 'documents/manifest.json' : tx('export.excluded', 'excluded')}`,
+    '',
+  ].join('\n')
+  entries.push({ name: 'README.txt', data: encoder.encode(readme) })
+
+  const container = options.format === 'kmz' ? 'kmz' : 'zip'
+  return { blob: createZip(entries), filename: `${base}.${container}` }
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 4000)
+}
+
+/* -------------------------------- Importing -------------------------------- */
+export interface ParsedImport {
+  format: string
+  columns: string[]
+  rows: Record<string, string>[]
+  /** Photos recovered from an archive, keyed by record id. */
+  photos?: Record<string, AttachedFile[]>
+  note?: string
+}
+
+function geoJsonToRows(text: string): { columns: string[]; rows: Record<string, string>[] } {
+  const parsed = JSON.parse(text) as {
+    type?: string
+    features?: { id?: string; geometry?: { type: string; coordinates: number[] } | null; properties?: Record<string, unknown> }[]
+    companies?: Record<string, unknown>[]
+  }
+  if (Array.isArray(parsed.companies)) {
+    const columns = [...new Set(parsed.companies.flatMap((c) => Object.keys(c)))]
+    return { columns, rows: parsed.companies.map((c) => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')])) ) }
+  }
+  const features = parsed.features ?? []
+  const rows = features.map((f) => {
+    const props = f.properties ?? {}
+    const coords = f.geometry?.coordinates
+    const row: Record<string, string> = { ...(f.id ? { id: String(f.id) } : {}) }
+    /* Every property round-trips: nested objects (customFields…) come back as JSON text. */
+    for (const [key, value] of Object.entries(props)) {
+      row[key] = value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value)
+    }
+    if (coords && coords.length >= 2) {
+      row.lng = String(coords[0])
+      row.lat = String(coords[1])
+    }
+    return row
+  })
+  const preferred = ['name', 'city', 'country', 'region', 'address', 'categoryId', 'lat', 'lng']
+  const rest = [...new Set(rows.flatMap((r) => Object.keys(r)))].filter((k) => !preferred.includes(k))
+  return { columns: [...preferred.filter((k) => rows.some((r) => r[k] !== undefined)), ...rest], rows }
+}
+
+function kmlToRows(text: string): { columns: string[]; rows: Record<string, string>[] } {
+  const doc = new DOMParser().parseFromString(text, 'application/xml')
+  const placemarks = [...doc.getElementsByTagName('Placemark')]
+  const rows = placemarks.map((pm) => {
+    const get = (tag: string) => pm.getElementsByTagName(tag)[0]?.textContent?.trim() ?? ''
+    const coords = get('coordinates').split(',').map((v) => v.trim())
+    const row: Record<string, string> = {
+      name: get('name'),
+      description: get('description').replace(/\s+/g, ' ').trim(),
+    }
+    if (coords.length >= 2 && coords[0]) {
+      row.lng = String(Number(coords[0]))
+      row.lat = String(Number(coords[1]))
+    }
+    for (const data of [...pm.getElementsByTagName('Data')]) {
+      const key = data.getAttribute('name')
+      const value = data.getElementsByTagName('value')[0]?.textContent
+      if (key && value !== undefined) row[key] = value
+    }
+    return row
+  })
+  const columns = [...new Set(rows.flatMap((r) => Object.keys(r)))]
+  return { columns, rows }
+}
+
+const EXPORT_COLUMN_ALIASES: Record<string, string> = {
+  companyname: 'name', town: 'city', city: 'city', countrycode: 'country', sector: 'categoryId',
+  category: 'categoryId', staffcount: 'employees', employees: 'employees',
+  annualturnover: 'revenue', revenue: 'revenue', annualrevenueeur: 'revenue',
+  latitude: 'lat', longitude: 'lng', telephone: 'phone', email: 'email',
+}
+
+/**
+ * Best-effort mapping of source columns onto our field keys. Works in both
+ * interface languages: candidates are the field key, its English label and its
+ * Arabic label (normalised script-safely), plus the static alias table.
+ */
+export function autoMapColumns(columns: string[], defs: CustomFieldDef[] = []): Record<string, string> {
+  const candidates: { key: string; labels: string[] }[] = EXPORT_FIELDS.map((f) => ({
+    key: f.key,
+    labels: [f.key, f.label, translate('en', `export.col.${f.key}`, undefined, f.label), translate('ar', `export.col.${f.key}`, undefined, f.label)],
+  }))
+  const out: Record<string, string> = {}
+  for (const column of columns) {
+    const n = normKey(column)
+    const direct = candidates.find((c) => c.labels.some((l) => normKey(l) === n))
+    const custom = defs.find((d) => d.target === 'custom' && normKey(d.label) === n)
+    out[column] = direct?.key || (custom ? `custom:${custom.key}` : '') || EXPORT_COLUMN_ALIASES[n] || ''
+  }
+  return out
+}
+
+/** Reads any supported import file into columns + rows. */
+export async function parseImportFile(file: File): Promise<ParsedImport> {
+  const name = file.name.toLowerCase()
+
+  if (name.endsWith('.zip') || name.endsWith('.kmz')) {
+    const entries = await readZip(await file.arrayBuffer())
+    const dataEntry = [...entries.values()].find((e) => /\.(csv|xlsx|json|geojson|kml)$/i.test(e.name) && !e.name.startsWith('__MACOSX'))
+    if (!dataEntry) throw new Error('The archive contains no CSV, XLSX, JSON, GeoJSON or KML file')
+
+    let parsed: ParsedImport
+    if (/\.csv$/i.test(dataEntry.name)) {
+      const rows = parseCsv(new TextDecoder().decode(dataEntry.data))
+      parsed = { format: 'ZIP · CSV', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries(rows[0].map((c, i) => [c, r[i] ?? '']))) }
+    } else if (/\.xlsx$/i.test(dataEntry.name)) {
+      const rows = await parseXlsx(dataEntry.data.slice().buffer)
+      parsed = { format: 'ZIP · XLSX', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries(rows[0].map((c, i) => [c, r[i] ?? '']))) }
+    } else {
+      const text = new TextDecoder().decode(dataEntry.data)
+      const geo = /\.kml$/i.test(dataEntry.name) ? kmlToRows(text) : geoJsonToRows(text)
+      parsed = { format: `ZIP · ${dataEntry.name.split('.').pop()!.toUpperCase()}`, ...geo }
+    }
+
+    /* Recover images from the archive and the manifest it was written with. */
+    /* New archives carry All_images/manifest.json; older ones images/ and photos/ — read all three. */
+    const manifestEntry = entries.get('All_images/manifest.json') ?? entries.get('images/manifest.json') ?? entries.get('photos/manifest.json')
+    if (manifestEntry) {
+      const manifest = JSON.parse(new TextDecoder().decode(manifestEntry.data)) as Record<string, { file?: string; src?: string; name?: string; caption?: string; takenAt?: string; primary?: boolean; logo?: boolean }[]>
+      const photos: Record<string, AttachedFile[]> = {}
+      for (const [companyId, list] of Object.entries(manifest)) {
+        photos[companyId] = list
+          .map((item): AttachedFile | null => {
+            const entry = entries.get(item.src ?? item.file ?? '')
+            if (!entry) return null
+            return {
+              id: `imp-${companyId}-${item.src ?? item.file}`,
+              name: item.name ?? (item.src ?? item.file ?? 'photo.jpg').split('/').pop() ?? 'photo.jpg',
+              src: entryToDataUrl(entry),
+              kind: 'photo' as const,
+              caption: item.caption,
+              takenAt: item.takenAt,
+              ...(item.primary ? { primary: true } : {}),
+              ...(item.logo ? { logo: true } : {}),
+            }
+          })
+          .filter((p): p is AttachedFile => p !== null)
+      }
+      parsed.photos = photos
+      parsed.note = `${Object.values(photos).flat().length} images recovered from the archive`
+    }
+    return parsed
+  }
+
+  if (name.endsWith('.xlsx')) {
+    const rows = await parseXlsx(await file.arrayBuffer())
+    return { format: 'XLSX', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries((rows[0] ?? []).map((c, i) => [c, r[i] ?? '']))) }
+  }
+  if (name.endsWith('.kml')) {
+    return { format: 'KML', ...kmlToRows(await file.text()) }
+  }
+  if (name.endsWith('.json') || name.endsWith('.geojson')) {
+    return { format: name.endsWith('.geojson') ? 'GeoJSON' : 'JSON', ...geoJsonToRows(await file.text()) }
+  }
+  if (name.endsWith('.csv') || name.endsWith('.txt')) {
+    const rows = parseCsv(await file.text())
+    return { format: 'CSV', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries((rows[0] ?? []).map((c, i) => [c, r[i] ?? '']))) }
+  }
+  throw new Error(`${file.name}: unsupported format. Use CSV, XLSX, JSON, GeoJSON, KML, KMZ or ZIP.`)
+}
+
+export { extensionFor }

@@ -1,0 +1,46 @@
+{
+  "name": "geocorp-gis",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "GeoCorp GIS — offline-first company mapping and management (desktop + PWA)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "typecheck": "tsc --noEmit",
+    "test:large-map-import": "tsx scripts/test-large-map-import.ts",
+    "test": "node scripts/test-sqlite-reader.ts && tsx scripts/test-import-pipeline.ts && npx esbuild scripts/test-basemap-toggle.tsx --bundle --platform=node --format=cjs --packages=external --outfile=scripts/.test-basemap-toggle.cjs --log-level=error && node scripts/.test-basemap-toggle.cjs && tsx scripts/test-profile-store.ts && tsx scripts/test-server-sync.ts && tsx scripts/test-browser-store.ts && tsx scripts/test-field-defaults.ts && npx esbuild scripts/test-password-flows.ts --bundle --platform=node --format=cjs --packages=external --loader:.jpg=dataurl --loader:.png=dataurl --loader:.svg=dataurl --outfile=scripts/.test-password-flows.cjs --log-level=error && node scripts/.test-password-flows.cjs && npx esbuild scripts/test-company-form.tsx --bundle --platform=node --format=cjs --packages=external --loader:.jpg=dataurl --loader:.png=dataurl --loader:.svg=dataurl --loader:.css=empty --outfile=scripts/.test-company-form.cjs --log-level=error && node scripts/.test-company-form.cjs && npx esbuild scripts/test-image-roundtrip.ts --bundle --platform=node --format=cjs --packages=external --loader:.jpg=dataurl --loader:.png=dataurl --loader:.svg=dataurl --outfile=scripts/.test-image-roundtrip.cjs --log-level=error && node scripts/.test-image-roundtrip.cjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/ibm-plex-sans": "^5.3.0",
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/ibm-plex-sans-arabic": "^5.3.0",
+    "@tmcw/togeojson": "^7.1.4",
+    "@types/sql.js": "^1.16.1",
+    "clsx": "^2.1.1",
+    "d3-geo": "^3.1.1",
+    "proj4": "^2.23.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.28.0",
+    "shpjs": "^6.2.0",
+    "sql.js": "^1.17.0",
+    "topojson-client": "^3.1.0",
+    "world-atlas": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/d3-geo": "^3.1.0",
+    "@types/geojson": "^7946.0.14",
+    "@types/proj4": "^2.5.6",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@types/topojson-client": "^3.1.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "fake-indexeddb": "^6.2.8",
+    "jsdom": "^31.0.1",
+    "tsx": "^4.23.15",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}

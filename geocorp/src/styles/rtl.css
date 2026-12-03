@@ -1,0 +1,165 @@
+/**
+ * Right-to-left support.
+ *
+ * The layout is mirrored from the document direction (`html[dir="rtl"]`) rather
+ * than from per-component conditionals: a handful of logical-property overrides
+ * here, plus `dir`-aware icons where direction is meaningful (chevrons, arrows).
+ *
+ * Everything below is scoped to RTL, so the English layout is untouched.
+ */
+
+/* Arabic needs a slightly larger, script-appropriate sans stack. Fonts are
+   system-provided so the app still renders offline. */
+[dir='rtl'] body {
+  --font-sans: 'Noto Sans Arabic', 'Noto Naskh Arabic', 'Geeza Pro', 'Segoe UI', Tahoma,
+    ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-sans);
+  line-height: 1.62;
+}
+
+[dir='rtl'] .t-num,
+[dir='rtl'] .dp-coords,
+[dir='rtl'] code,
+[dir='rtl'] .kbd {
+  /* Numerals and coordinates stay LTR inside Arabic prose. */
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-variant-numeric: tabular-nums;
+  text-align: start;
+}
+
+/* ---- Shell ------------------------------------------------------------- */
+/* The shell is a logical two-column grid: the sidebar column stays first in the
+   DOM but is painted on the right, because RTL reverses the inline axis. */
+[dir='rtl'] .app-shell { direction: rtl; }
+[dir='rtl'] .main-col { direction: rtl; }
+
+[dir='rtl'] .sidebar { border-inline-end: 0; border-inline-start: 1px solid var(--line); }
+
+/* The active-marker bar sits at the reading edge: right edge in RTL. */
+[dir='rtl'] .nav-item[data-active="true"],
+[dir='rtl'] .nav a[data-active="true"] { box-shadow: inset -2px 0 0 var(--accent); }
+
+[dir='rtl'] .header__search { margin-inline-start: var(--sp-4); }
+[dir='rtl'] .search-field .kbd { inset-inline-end: auto; inset-inline-start: var(--sp-2); }
+
+/* ---- Directional icons ------------------------------------------------- */
+[dir='rtl'] .icon--directional { transform: scaleX(-1); }
+
+/* Chevrons that convey "forward/back" flip; up/down do not. */
+[dir='rtl'] .btn .icon--chevronRight,
+[dir='rtl'] .btn .icon--chevronLeft,
+[dir='rtl'] .icon--arrowRight,
+[dir='rtl'] .icon--arrowLeft { transform: scaleX(-1); }
+
+/* ---- Text alignment ---------------------------------------------------- */
+[dir='rtl'] .map-popup__title,
+[dir='rtl'] .dp-section__title,
+[dir='rtl'] .page-head h1,
+[dir='rtl'] .card__title { text-align: right; }
+
+[dir='rtl'] .dp-field__value { text-align: left; }
+[dir='rtl'] .dp-field--edit .dp-field__value { text-align: right; }
+
+[dir='rtl'] .t-xs,
+[dir='rtl'] .t-sm { letter-spacing: 0; }
+
+/* Two-line cells stack their lines correctly in RTL. */
+[dir='rtl'] .t-truncate { text-align: right; }
+[dir='rtl'] .map-list__name { text-align: right; }
+[dir='rtl'] .user-chip__meta,
+[dir='rtl'] .user-chip__meta * { text-align: right; }
+[dir='rtl'] .crumbs,
+[dir='rtl'] .crumbs__link { direction: rtl; }
+
+/* Horizontal scrollers start at the reading edge in RTL. */
+[dir='rtl'] .settings-nav,
+[dir='rtl'] .role-grid__lead { direction: rtl; }
+[dir='rtl'] .builder__canvas-head .row { flex-direction: row-reverse; }
+/* The library control group (filter chips) keeps the English order in Arabic. */
+
+/* Letter-spaced uppercase labels look wrong in Arabic: drop the trick. */
+[dir='rtl'] .form-section-label,
+[dir='rtl'] .dp-section__title,
+[dir='rtl'] .eyebrow,
+[dir='rtl'] .field__label {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 700;
+}
+
+/* ---- Forms ------------------------------------------------------------- */
+[dir='rtl'] input,
+[dir='rtl'] select,
+[dir='rtl'] textarea { text-align: right; }
+
+[dir='rtl'] input[type='email'],
+[dir='rtl'] input[type='url'],
+[dir='rtl'] input[type='password'],
+[dir='rtl'] input[type='tel'],
+[dir='rtl'] input[inputmode='decimal'],
+[dir='rtl'] input[type='number'],
+[dir='rtl'] .input[data-ltr='true'] {
+  /* Addresses, coordinates and passwords read left-to-right even in Arabic. */
+  direction: ltr;
+  text-align: left;
+}
+[dir='rtl'] input::placeholder { text-align: right; }
+[dir='rtl'] input[type='email']::placeholder,
+[dir='rtl'] input[type='url']::placeholder,
+[dir='rtl'] input[type='tel']::placeholder,
+[dir='rtl'] input[inputmode='decimal']::placeholder { text-align: left; }
+
+[dir='rtl'] .select {
+  background-position: left var(--sp-3) center;
+  padding-inline-start: var(--sp-3);
+  padding-inline-end: var(--sp-8);
+}
+
+[dir='rtl'] .field__error,
+[dir='rtl'] .field__hint { text-align: right; }
+
+/* ---- Tables ------------------------------------------------------------ */
+[dir='rtl'] .table th,
+[dir='rtl'] .table td { text-align: right; }
+[dir='rtl'] .table .t-num { text-align: left; }
+
+/* ---- Map --------------------------------------------------------------- */
+[dir='rtl'] .map-toolbar { flex-direction: row-reverse; }
+[dir='rtl'] .map-hint { direction: rtl; }
+[dir='rtl'] .map-hint kbd { direction: ltr; }
+
+/* The zoom / reset / fullscreen control stack stays pinned to the PHYSICAL
+   top-right in Arabic too (spec: right offset 8px — never mirrored to the
+   left; the compass keeps the top-left corner to itself). Only the cross
+   axis flips: in RTL the inline axis runs right-to-left, so flex-start is
+   the side that hugs the right edge of the shrink-to-fit column. */
+[dir='rtl'] .map-controls {
+  align-items: flex-start;
+}
+
+/* Map labels are SVG text: keep the script correct and alignment centred. */
+[dir='rtl'] .marker-label { text-anchor: middle; }
+
+/* ---- Overlays ---------------------------------------------------------- */
+/* The footer keeps its DOM order — primary action last — which in RTL is the
+   left-hand side, matching the reading direction of the dialog. */
+[dir='rtl'] .modal__foot .t-xs { margin-right: 0; margin-inline-end: auto; }
+
+[dir='rtl'] .modal__foot > .btn:last-child { margin-inline-start: 0; }
+[dir='rtl'] .menu { text-align: right; }
+[dir='rtl'] .menu__item { flex-direction: row-reverse; }
+[dir='rtl'] .toast { flex-direction: row-reverse; text-align: right; }
+
+/* ---- Gallery ----------------------------------------------------------- */
+[dir='rtl'] .gallery__nav--prev { order: 2; }
+[dir='rtl'] .gallery__nav--next { order: 0; }
+[dir='rtl'] .gallery__counter { direction: ltr; }
+
+/* ---- Charts ------------------------------------------------------------ */
+[dir='rtl'] .chart__axis text { text-anchor: end; }
+
+/* ---- Input groups (leading icon / trailing suffix) ---------------------- */
+[dir='rtl'] .input-group__icon { left: auto; right: var(--sp-4); }
+[dir='rtl'] .input-group .input { padding-left: var(--sp-5); padding-right: var(--sp-10); }
+[dir='rtl'] .input-group__suffix { right: auto; left: var(--sp-2); }

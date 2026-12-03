@@ -1,0 +1,33 @@
+/* ============================================================================
+   Utility classes — Phase 1 (UI/UX roadmap).
+   One home for the static patterns that used to live in scattered inline
+   `style={{…}}` attributes, so spacing/typography stay token-driven and
+   auditable. Loaded LAST: equal-specificity utilities win over component
+   rules of the same specificity (matching the inline-style precedence they
+   replace). Token values only.
+   ========================================================================= */
+
+/* Layout */
+.flex-1 { flex: 1; }
+.grow { flex: 1; min-width: 0; }          /* flex child that may shrink below content */
+.flex-wrap { flex-wrap: wrap; }
+.nowrap { white-space: nowrap; }
+.w-auto { width: auto; }
+
+/* Gaps (token scale: sp-2=4px · sp-3=6px · sp-4=8px) */
+.gap-2 { gap: var(--sp-2); }
+.gap-3 { gap: var(--sp-3); }
+.gap-4 { gap: var(--sp-4); }
+
+/* Rhythm */
+.mt-1 { margin-top: var(--sp-1); }
+.mt-3 { margin-top: var(--sp-3); }
+.p-5 { padding: var(--sp-5); }
+
+/* Weight scale companions: 550 = medium-strong · 600 = semibold */
+.fw-550 { font-weight: 550; }
+.fw-600 { font-weight: 600; }
+
+/* Color helpers (muted/subtle already exist as .t-muted / .t-subtle) */
+.c-accent { color: var(--accent); }
+.c-success { color: var(--success); }

@@ -1,0 +1,205 @@
+/* ============================================================================
+   GeoCorp GIS — Design tokens
+   Themes are driven by [data-theme] on <html>; components never hard-code color.
+   ========================================================================= */
+:root {
+  --font-sans: "IBM Plex Sans Variable", "IBM Plex Sans", "IBM Plex Sans Arabic", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --fs-2xs: 0.6875rem; --fs-xs: 0.75rem; --fs-sm: 0.8125rem; --fs-md: 0.875rem;
+  --fs-base: 0.9375rem; --fs-lg: 1.0625rem; --fs-xl: 1.25rem; --fs-2xl: 1.5rem;
+  --fs-3xl: 1.875rem; --fs-4xl: 2.25rem;
+
+  --lh-tight: 1.15; --lh-snug: 1.35; --lh-normal: 1.55;
+  --tracking-tight: -0.018em; --tracking-caps: 0.09em;
+
+  --sp-1: 2px; --sp-2: 4px; --sp-3: 6px; --sp-4: 8px; --sp-5: 12px; --sp-6: 16px;
+  --sp-7: 20px; --sp-8: 24px; --sp-9: 32px; --sp-10: 40px; --sp-11: 48px;
+  --sp-12: 56px; --sp-13: 72px; --sp-14: 96px;
+
+  --r-xs: 4px; --r-sm: 6px; --r-md: 9px; --r-lg: 14px; --r-xl: 18px;
+  --r-2xl: 26px; --r-pill: 999px;
+
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-1: 120ms; --dur-2: 180ms; --dur-3: 260ms; --dur-4: 420ms;
+
+  /* Canonical @media breakpoints (media queries cannot read custom
+     properties — use these exact values): 560 phone · 640 large phone ·
+     768 tablet · 1024 laptop · 1280 desktop · 1440 wide.
+     Sub-560 values (190–460) are component micro-breakpoints only. */
+
+  --shell-sidebar: 256px; --shell-sidebar-collapsed: 68px; --shell-header: 60px;
+  --shell-max: 1560px;
+  --z-sticky: 10; --z-header: 40; --z-drawer: 60; --z-overlay: 70; --z-pop: 80; --z-toast: 90;
+
+  /* Semantic — dark (default) */
+  --bg-app: #080c12;
+  --bg-sunken: #0a0f16;
+  --bg-surface: #0e141c;
+  --bg-raised: #131b25;
+  --bg-inset: #0b1118;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(255, 255, 255, 0.075);
+  --bg-selected: color-mix(in oklab, var(--accent) 16%, transparent);
+
+  --line-subtle: rgba(255, 255, 255, 0.055);
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.16);
+
+  --fg: #e8eef6;
+  --fg-muted: #97a6b8;
+  --fg-subtle: #6b7b8f;
+  --fg-on-accent: #241a05;
+
+  --accent: #caa25a;
+  --accent-hover: #dcc07f;
+  --accent-press: #a37f3c;
+  --accent-soft: rgba(202, 162, 90, 0.14);
+  --accent-line: rgba(202, 162, 90, 0.36);
+  /* Brand gradients (single source — no re-definition in later layers) */
+  --gradient-brand: linear-gradient(135deg, #e3c878 0%, #caa25a 52%, #8f6f2e 100%);
+  --gradient-brand-soft: linear-gradient(135deg, rgba(202, 162, 90, .18), rgba(143, 111, 46, .15));
+
+  --info: #60a5fa; --info-soft: rgba(96, 165, 250, 0.14);
+  --success: #34d399; --success-soft: rgba(52, 211, 153, 0.14);
+  --warning: #fbbf24; --warning-soft: rgba(251, 191, 36, 0.14);
+  --danger: #f87171; --danger-soft: rgba(248, 113, 113, 0.14);
+  --violet: #a78bfa; --violet-soft: rgba(167, 139, 250, 0.14);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 2px 8px -2px rgba(0, 0, 0, 0.5);
+  --shadow-md: 0 10px 24px -12px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 24px 48px -20px rgba(0, 0, 0, 0.8), 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-pop: 0 16px 40px -16px rgba(0, 0, 0, 0.75);
+  --glow-accent: 0 0 0 1px var(--accent-line), 0 8px 28px -12px color-mix(in oklab, var(--accent) 55%, transparent);
+  --focus-ring: 0 0 0 2px var(--bg-app), 0 0 0 4px var(--accent-line);
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --bg-app: #f6f8fb;
+  --bg-sunken: #eef2f7;
+  --bg-surface: #ffffff;
+  --bg-raised: #ffffff;
+  --bg-inset: #f4f7fa;
+  --bg-hover: rgba(9, 30, 48, 0.045);
+  --bg-active: rgba(9, 30, 48, 0.075);
+  --bg-selected: color-mix(in oklab, var(--accent) 14%, transparent);
+
+  --line-subtle: rgba(9, 30, 48, 0.07);
+  --line: rgba(9, 30, 48, 0.12);
+  --line-strong: rgba(9, 30, 48, 0.2);
+
+  --fg: #10222f;
+  --fg-muted: #52667a;
+  --fg-subtle: #7c8fa2;
+  --fg-on-accent: #ffffff;
+
+  --accent: #7d5f16;
+  --accent-hover: #6a4f10;
+  --accent-press: #553f0c;
+  --accent-soft: rgba(125, 95, 22, 0.12);
+  --accent-line: rgba(125, 95, 22, 0.34);
+
+  --info: #2563eb; --success: #059669; --warning: #b45309;
+  --danger: #dc2626; --violet: #7c3aed;
+
+  --shadow-xs: 0 1px 2px rgba(16, 34, 47, 0.06);
+  --shadow-sm: 0 2px 8px -2px rgba(16, 34, 47, 0.1);
+  --shadow-md: 0 12px 28px -14px rgba(16, 34, 47, 0.22), 0 2px 6px rgba(16, 34, 47, 0.06);
+  --shadow-lg: 0 28px 56px -24px rgba(16, 34, 47, 0.28), 0 4px 12px rgba(16, 34, 47, 0.08);
+  --shadow-pop: 0 18px 44px -18px rgba(16, 34, 47, 0.25);
+  --glow-accent: 0 0 0 1px var(--accent-line), 0 8px 24px -14px color-mix(in oklab, var(--accent) 45%, transparent);
+  --focus-ring: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--accent-line);
+  color-scheme: light;
+}
+
+/* ============================================================================
+   User customization — data attributes on <html>, set by the Appearance
+   settings page. Components never hard-code these values; they only override
+   tokens, so every element in the app picks the change up.
+   ========================================================================= */
+
+/* ---- Accent presets (dark) — teal is the default; others opt in by name -- */
+:root[data-accent="ocean"]   { --accent: #38bdf8; --accent-hover: #6ed0fb; --accent-press: #0284c7; }
+:root[data-accent="violet"]  { --accent: #a78bfa; --accent-hover: #bca3fc; --accent-press: #8b5cf6; }
+:root[data-accent="amber"]   { --accent: #fbbf24; --accent-hover: #fcd34d; --accent-press: #d97706; }
+:root[data-accent="rose"]    { --accent: #fb7185; --accent-hover: #fd8fa0; --accent-press: #f43f5e; }
+:root[data-accent="emerald"] { --accent: #34d399; --accent-hover: #5ee2ab; --accent-press: #10b981; }
+:root[data-accent="brass"]   { --accent: #caa25a; --accent-hover: #dcc07f; --accent-press: #a37f3c; }
+:root[data-accent]:not([data-accent="teal"]) {
+  --accent-soft: color-mix(in oklab, var(--accent) 14%, transparent);
+  --accent-line: color-mix(in oklab, var(--accent) 36%, transparent);
+  --bg-selected: color-mix(in oklab, var(--accent) 16%, transparent);
+}
+
+/* ---- Accent presets (light) — deeper accents for AA on white ------------- */
+:root[data-theme="light"][data-accent="ocean"]   { --accent: #0284c7; --accent-hover: #0369a1; --accent-press: #075985; --accent-soft: rgba(2,132,199,0.12); --accent-line: rgba(2,132,199,0.34); }
+:root[data-theme="light"][data-accent="violet"]  { --accent: #7c3aed; --accent-hover: #6d28d9; --accent-press: #5b21b6; --accent-soft: rgba(124,58,237,0.10); --accent-line: rgba(124,58,237,0.32); }
+:root[data-theme="light"][data-accent="amber"]   { --accent: #b45309; --accent-hover: #92400e; --accent-press: #78350f; --accent-soft: rgba(180,83,9,0.12); --accent-line: rgba(180,83,9,0.32); }
+:root[data-theme="light"][data-accent="rose"]    { --accent: #e11d48; --accent-hover: #be123d; --accent-press: #9f1239; --accent-soft: rgba(225,29,72,0.10); --accent-line: rgba(225,29,72,0.32); }
+:root[data-theme="light"][data-accent="emerald"] { --accent: #059669; --accent-hover: #047857; --accent-press: #065f46; --accent-soft: rgba(5,150,105,0.12); --accent-line: rgba(5,150,105,0.32); }
+:root[data-theme="light"][data-accent="brass"]   { --accent: #7d5f16; --accent-hover: #6a4f10; --accent-press: #553f0c; --accent-soft: rgba(125,95,22,0.12); --accent-line: rgba(125,95,22,0.34); }
+
+/* ---- Corner radius scale -------------------------------------------------- */
+:root[data-radius="sharp"] { --r-xs: 2px; --r-sm: 3px; --r-md: 5px; --r-lg: 7px; --r-xl: 10px; --r-2xl: 14px; }
+:root[data-radius="round"] { --r-xs: 6px; --r-sm: 9px; --r-md: 13px; --r-lg: 17px; --r-xl: 23px; --r-2xl: 30px; }
+
+/* ---- UI scale — rem tokens scale with the root font size ----------------- */
+:root[data-uiscale="sm"] { font-size: 14px; }
+:root[data-uiscale="lg"] { font-size: 18px; }
+
+/* ---- Motion ---------------------------------------------------------------- */
+:root[data-motion="reduced"] { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --dur-4: 0ms; }
+:root[data-motion="reduced"] *,
+:root[data-motion="reduced"] *::before,
+:root[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* ---- Elevation ------------------------------------------------------------- */
+:root[data-elevation="flat"] {
+  --shadow-xs: none; --shadow-sm: none; --shadow-md: none;
+  --shadow-lg: none; --shadow-pop: none;
+  --glow-accent: 0 0 0 1px var(--accent-line);
+}
+:root[data-elevation="deep"] {
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-sm: 0 4px 14px -2px rgba(0, 0, 0, 0.55);
+  --shadow-md: 0 18px 36px -14px rgba(0, 0, 0, 0.75), 0 3px 8px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 32px 64px -22px rgba(0, 0, 0, 0.85), 0 6px 16px rgba(0, 0, 0, 0.45);
+  --shadow-pop: 0 24px 52px -18px rgba(0, 0, 0, 0.8);
+}
+
+/* ---- High contrast lines + secondary text --------------------------------- */
+:root[data-contrast="high"] {
+  --line-subtle: rgba(255, 255, 255, 0.11);
+  --line: rgba(255, 255, 255, 0.2);
+  --line-strong: rgba(255, 255, 255, 0.32);
+  --fg-muted: #bccadb;
+  --fg-subtle: #96a8bd;
+}
+:root[data-theme="light"][data-contrast="high"] {
+  --line-subtle: rgba(9, 30, 48, 0.14);
+  --line: rgba(9, 30, 48, 0.24);
+  --line-strong: rgba(9, 30, 48, 0.36);
+  --fg-muted: #31445a;
+  --fg-subtle: #46596f;
+}
+
+/* ---- Large touch targets --------------------------------------------------- */
+:root[data-touch="on"] .btn,
+:root[data-touch="on"] .nav-item,
+:root[data-touch="on"] .menu__item,
+:root[data-touch="on"] .chip,
+:root[data-touch="on"] .section-tab,
+:root[data-touch="on"] .settings-nav__item,
+:root[data-touch="on"] .map-hud__pill { min-height: 42px; }
+:root[data-touch="on"] .icon-btn,
+:root[data-touch="on"] .map-ctrl,
+:root[data-touch="on"] .menu__item { min-width: 42px; }

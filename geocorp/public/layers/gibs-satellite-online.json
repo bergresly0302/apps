@@ -1,0 +1,8 @@
+{
+  "id": "stream-gibs-satellite",
+  "name": "GIBS Satellite (online)",
+  "kind": "satellite",
+  "template": "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_SNPP_CorrectedReflectance_TrueColor/default/default/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg",
+  "maxZoom": 9,
+  "attribution": "NASA GIBS · VIIRS SNPP CorrectedReflectance TrueColor (public domain)"
+}

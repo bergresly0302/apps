@@ -1,0 +1,14 @@
+{
+  "name": "GeoCorp GIS",
+  "short_name": "GeoCorp",
+  "description": "Offline-first company mapping and management for multi-organization groups.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080c12",
+  "theme_color": "#0a0f16",
+  "orientation": "any",
+  "categories": ["business", "productivity", "navigation"],
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

@@ -1,0 +1,7 @@
+node_modules
+dist
+*.tsbuildinfo
+.DS_Store
+data/
+scripts/.test-*.cjs
+scripts/.tmp-*

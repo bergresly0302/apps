@@ -1,0 +1,1152 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Badge, Button, Card, Field, Modal, PageHeader, Segmented, ToggleRow, Toggle, useToast } from '../components/ui/primitives'
+import { Icon } from '../components/ui/Icon'
+import { useGuardedAction } from '../components/ui/PermissionGate'
+import type { Company } from '../lib/types'
+import { useStore } from '../lib/store'
+import { useT } from '../lib/i18n'
+import { isCategoryCustomized } from '../lib/categoryLabels'
+import {
+  DEFAULT_EXPORT_FIELDS,
+  EXPORT_FIELDS,
+  ZIP_PARTS,
+  autoMapColumns,
+  buildExport,
+  describeExport,
+  downloadBlob,
+  imageNameBase,
+  normKey,
+  parseImportFile,
+  toNumberLoose,
+  type ExportFormat,
+  type ExportOptions,
+  EXPORT_SELECTION_KEY,
+  type ParsedImport,
+} from '../lib/dataExchange'
+import { categoryLabel } from '../lib/categoryLabels'
+import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
+import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
+import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
+import { statusChoices, selectOptionsFor } from '../lib/customFields'
+
+type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
+
+const ZIP_PARTS_KEY = 'geocorp.zipParts.v1'
+
+/** Built-in import targets; user-defined fields are appended at runtime. */
+const BASE_TARGET_FIELDS = [
+  { key: 'name', label: 'Company name', required: true },
+  { key: 'city', label: 'City', required: true },
+  { key: 'country', label: 'Country', required: false },
+  { key: 'region', label: 'Region', required: false },
+  { key: 'address', label: 'Street address', required: false },
+  { key: 'categoryId', label: 'Category', required: true },
+  { key: 'statusId', label: 'Status', required: false },
+  { key: 'employees', label: 'Employees', required: false },
+  { key: 'revenue', label: 'Annual revenue', required: false },
+  { key: 'email', label: 'Email', required: false },
+  { key: 'phone', label: 'Telephone', required: false },
+  { key: 'website', label: 'Website', required: false },
+  { key: 'description', label: 'Description', required: false },
+  { key: 'lat', label: 'Latitude', required: false },
+  { key: 'lng', label: 'Longitude', required: false },
+  { key: 'summary', label: 'Explanation', required: false },
+  { key: 'governorate', label: 'Governorate', required: false },
+  { key: 'ipAddress', label: 'IP address', required: false },
+  { key: 'username', label: 'Username', required: false },
+  { key: 'port', label: 'Port', required: false },
+  { key: 'password', label: 'Password', required: false },
+  { key: 'importance', label: 'Importance', required: false },
+  { key: 'type', label: 'Type', required: false },
+  { key: 'note', label: 'Note', required: false },
+  { key: 'number', label: 'Number', required: false },
+  { key: 'serialNumber', label: 'Serial number', required: false },
+  { key: 'registerCode', label: 'Register code', required: false },
+  { key: 'id', label: 'Record ID', required: false },
+  { key: 'tags', label: 'Tags', required: false },
+]
+
+/** The bundled sample, used when the user has no file to hand. */
+const SAMPLE_CSV = `company_name,town,country_code,sector,staff_count,annual_turnover,lat,lng
+Danube Packaging,Ruse,BG,Manufacturing,320,18400000,43.8564,25.9708
+Carpathia Timber,Cluj-Napoca,RO,Manufacturing,210,11200000,46.7712,23.6236
+Adriatic Lines,Split,HR,Logistics,145,9800000,43.5081,16.4402
+Vltava Systems,Brno,CZ,Technology,88,6400000,49.1951,16.6068
+Pannonia Agro,Szeged,HU,Retail,260,15300000,,
+Baltic Freight,Gdansk,PL,Logistics,410,22600000,54.352,18.6466`
+
+const SAMPLE_MAPPING: Record<string, string> = {
+  company_name: 'name', town: 'city', country_code: 'country', sector: 'categoryId',
+  staff_count: 'employees', annual_turnover: 'revenue', lat: 'lat', lng: 'lng',
+}
+
+type FormatIcon = 'file' | 'list' | 'formula' | 'map' | 'compass' | 'layers' | 'archive'
+
+const FORMATS: { id: ExportFormat; label: string; icon: FormatIcon }[] = [
+  { id: 'csv', label: 'CSV', icon: 'file' },
+  { id: 'xlsx', label: 'XLSX', icon: 'list' },
+  { id: 'json', label: 'JSON', icon: 'formula' },
+  { id: 'geojson', label: 'GeoJSON', icon: 'map' },
+  { id: 'kml', label: 'KML', icon: 'compass' },
+  { id: 'kmz', label: 'KMZ', icon: 'layers' },
+  { id: 'zip', label: 'ZIP', icon: 'archive' },
+]
+
+/** Resolve a category reference (id, English name or localized name) to a known category id. */
+const makeCategoryResolver = (categories: { id: string; name: string }[]) => (raw: string) => {
+  const n = normKey(raw || '')
+  if (!n) return 'technology'
+  const direct = categories.find((c) => normKey(c.id) === n)
+  if (direct) return direct.id
+  const byName = categories.find((c) =>
+    normKey(c.name) === n
+    || (!isCategoryCustomized(c.id) && LANGS.some((l) => normKey(translate(l.id as Lang, `cat.${c.id}`, undefined, c.name)) === n)),
+  )
+  return byName?.id ?? 'technology'
+}
+
+const makeStatusResolver = (statuses: { id: string; name: string }[]) => (raw: string) => {
+  const n = normKey(raw || '')
+  if (!n) return 'active'
+  const direct = statuses.find((s) => normKey(s.id) === n)
+  if (direct) return direct.id
+  const byName = statuses.find((s) =>
+    normKey(s.name) === n
+    || LANGS.some((l) => normKey(translate(l.id as Lang, `status.${s.id}`, undefined, s.name)) === n),
+  )
+  return byName?.id ?? 'active'
+}
+
+interface ValidationIssue { row: number; field: string; message: string; tone: 'warning' | 'danger' }
+
+/** One attribute group inside the export filter — toggle chips, wrap on small screens. */
+function ChipGroup({
+  label, options, selected, onToggle,
+}: {
+  label: string
+  options: { value: string; label: string }[]
+  selected: string[]
+  onToggle: (value: string) => void
+}) {
+  return (
+    <div className="row" style={{ gap: 'var(--sp-2)', alignItems: 'flex-start' }}>
+      <span className="t-xs t-subtle" style={{ flex: '0 0 96px', paddingTop: 5 }}>{label}</span>
+      <div className="chip-scroll" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', flex: 1 }}>
+        {options.length === 0 && <span className="t-2xs t-subtle" style={{ paddingTop: 5 }}>—</span>}
+        {options.map((o) => {
+          const on = selected.includes(o.value)
+          return (
+            <button key={o.value} type="button" className="chip" data-active={on || undefined} aria-pressed={on} onClick={() => onToggle(o.value)}>
+              {o.label}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+const toggleValue = (list: string[], value: string) =>
+  list.includes(value) ? list.filter((v) => v !== value) : [...list, value]
+
+export function ImportExport() {
+  const toast = useToast()
+  const guard = useGuardedAction()
+  const { createCompany, updateCompany, restoreCompanies, companies, fieldDefs, categories } = useStore()
+  const t = useT()
+
+  /* Custom fields are import targets too: `custom:<key>` in the mapping. */
+  /* Targets are labelled in the interface language, the same as export columns. */
+  const TARGET_FIELDS = [
+    ...BASE_TARGET_FIELDS.map((f) => ({ ...f, label: t(`export.col.${f.key}`, f.label) })),
+    ...fieldDefs
+      .filter((d) => d.target === 'custom' && !d.private)
+      .map((d) => ({ key: `custom:${d.key}`, label: `${d.label} (${t('export.customSuffix', 'custom')})`, required: false })),
+  ]
+
+  const [tab, setTab] = useState<'import' | 'export'>('import')
+
+  /* ------------------------------- Import state ------------------------------ */
+  const [stage, setStage] = useState<Stage>('idle')
+  /** Counts frozen at the moment of commit — the issues memo re-derives against the
+      post-import registry (imported rows then match themselves), which would read 0. */
+  const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number } | null>(null)
+  const [source, setSource] = useState<ParsedImport | null>(null)
+  const [fileName, setFileName] = useState('')
+  const [mapping, setMapping] = useState<Record<string, string>>({})
+  const [dedupe, setDedupe] = useState(true)
+  const [updateExisting, setUpdateExisting] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [mappingOpen, setMappingOpen] = useState(false)
+  const [parseError, setParseError] = useState<string | null>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  /* ------------------------------- Export state ------------------------------ */
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('xlsx')
+  const [exportScope, setExportScope] = useState<'all' | 'selected'>('all')
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => companies.map((c) => c.id))
+  const [fields, setFields] = useState<string[]>(DEFAULT_EXPORT_FIELDS)
+  const [includePhotos, setIncludePhotos] = useState(true)
+  const [includeDocuments, setIncludeDocuments] = useState(false)
+  const [includeCustomFields, setIncludeCustomFields] = useState(true)
+  const [zipParts, setZipParts] = useState<ExportFormat[]>(() => {
+    try {
+      const raw = localStorage.getItem(ZIP_PARTS_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as ExportFormat[]
+        const valid = Array.isArray(parsed) ? parsed.filter((f) => (ZIP_PARTS as ExportFormat[]).includes(f)) : []
+        if (valid.length) return valid
+      }
+    } catch { /* private mode */ }
+    return [...ZIP_PARTS]
+  })
+  useEffect(() => {
+    try { localStorage.setItem(ZIP_PARTS_KEY, JSON.stringify(zipParts)) } catch { /* private mode */ }
+  }, [zipParts])
+  const [naming, setNaming] = useImageNaming()
+  const [exporting, setExporting] = useState(false)
+  const [recent, setRecent] = useState<{ name: string; format: string; records: number; at: string; size: string }[]>([])
+
+  /* Registry → export handoff: Companies bulk bar lands here with a preselected
+     record set and (optionally) a format chosen. All formats stay selectable. */
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(EXPORT_SELECTION_KEY)
+      if (!raw) return
+      sessionStorage.removeItem(EXPORT_SELECTION_KEY)
+      const parsed = JSON.parse(raw) as { ids?: unknown; format?: unknown }
+      const ids = Array.isArray(parsed.ids) ? parsed.ids.filter((id): id is string => typeof id === 'string') : []
+      const validIds = ids.filter((id) => companies.some((c) => c.id === id))
+      if (!validIds.length) return
+      setExportScope('selected')
+      setSelectedIds(validIds)
+      setTab('export')
+      if (typeof parsed.format === 'string' && FORMATS.some((f) => f.id === parsed.format)) {
+        setExportFormat(parsed.format as ExportFormat)
+      }
+      toast(t('io.exportPrepared', '{n} selected companies ready to export — pick a format above').replace('{n}', String(validIds.length)), 'info')
+    } catch {
+      /* malformed handoff — fall back to the default view */
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  /* ----- Export filters: time of addition + attributes (Category/Importance/Type/Status) ----- */
+  const [timeFilter, setTimeFilter] = useState<'all' | 'day' | 'week' | 'month'>('all')
+  const [fromDate, setFromDate] = useState('')
+  const [toDate, setToDate] = useState('')
+  const [attrCategories, setAttrCategories] = useState<string[]>([])
+  const [attrImportance, setAttrImportance] = useState<string[]>([])
+  const [attrTypes, setAttrTypes] = useState<string[]>([])
+  const [attrStatuses, setAttrStatuses] = useState<string[]>([])
+
+  /* Property filters follow the live field definitions (order included). */
+  const importanceOptions = useMemo(
+    () => selectOptionsFor(fieldDefs, 'importance')
+      ?? [...new Set(companies.map((c) => c.importance).filter(Boolean))].sort(),
+    [fieldDefs, companies],
+  )
+  const typeOptions = useMemo(
+    () => selectOptionsFor(fieldDefs, 'type')
+      ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
+    [fieldDefs, companies],
+  )
+  const filtersActive =
+    timeFilter !== 'all' || fromDate !== '' || toDate !== ''
+    || attrCategories.length > 0 || attrImportance.length > 0 || attrTypes.length > 0 || attrStatuses.length > 0
+  const clearExportFilters = () => {
+    setTimeFilter('all'); setFromDate(''); setToDate('')
+    setAttrCategories([]); setAttrImportance([]); setAttrTypes([]); setAttrStatuses([])
+  }
+  const filteredRows = useMemo(() => {
+    const now = Date.now()
+    const windowMs = timeFilter === 'day'
+      ? 24 * 3600_000
+      : timeFilter === 'week'
+        ? 7 * 24 * 3600_000
+        : timeFilter === 'month'
+          ? 30 * 24 * 3600_000
+          : null
+    const from = fromDate ? new Date(`${fromDate}T00:00:00`) : null
+    const to = toDate ? new Date(`${toDate}T23:59:59.999`) : null
+    const base = exportScope === 'selected' ? companies.filter((c) => selectedIds.includes(c.id)) : companies
+    return base.filter((c) => {
+      const created = new Date(c.createdAt).getTime()
+      if (windowMs !== null && now - created > windowMs) return false
+      if (from && created < from.getTime()) return false
+      if (to && created > to.getTime()) return false
+      if (attrCategories.length && !attrCategories.includes(c.categoryId)) return false
+      if (attrImportance.length && !attrImportance.includes(c.importance)) return false
+      if (attrTypes.length && !attrTypes.includes(c.type)) return false
+      if (attrStatuses.length && !attrStatuses.includes(c.statusId)) return false
+      return true
+    })
+  }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses])
+
+  /* ------------------------------ Import pipeline --------------------------- */
+  const loadFile = async (file: File) => {
+    setParseError(null)
+    try {
+      const parsed = await parseImportFile(file)
+      if (!parsed.rows.length) throw new Error(t('io.noDataRows', 'The file has a header but no data rows'))
+      setSource(parsed)
+      setFileName(file.name)
+      /* Auto-map by header name across both interface languages. */
+      setMapping(autoMapColumns(parsed.columns, fieldDefs))
+      setStage('mapping')
+      toast(t('io.rowsParsed', '{file} — {n} rows parsed on this device').replace('{file}', file.name).replace('{n}', String(parsed.rows.length)), 'info')
+    } catch (error) {
+      setParseError(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'))
+      setStage('idle')
+    }
+  }
+
+  const loadSample = async () => {
+    const file = new File([SAMPLE_CSV], 'companies_q4_sample.csv', { type: 'text/csv' })
+    await loadFile(file)
+    setMapping(SAMPLE_MAPPING)
+  }
+
+  const rows = source?.rows ?? []
+  const columns = source?.columns ?? []
+
+  const mapped = useMemo(() => {
+    return rows.map((row, index) => {
+      const record: Record<string, string> = {}
+      for (const [column, target] of Object.entries(mapping)) {
+        if (target) record[target] = (row[column] ?? '').trim()
+      }
+      return { index: index + 2, record }
+    })
+  }, [rows, mapping])
+
+  const issues = useMemo<ValidationIssue[]>(() => {
+    const out: ValidationIssue[] = []
+    const nameEmpty = t('io.issueNameEmpty', 'Company name is empty — row will be skipped')
+    const cityEmpty = t('io.issueCityEmpty', 'City is empty — row will be skipped')
+    const noCoords = t('io.issueNoCoords', 'No coordinates — record will be created unlocated')
+    const badCoords = t('io.issueCoordsRange', 'Coordinates are out of WGS84 range — treated as unlocated')
+    /* Rows that repeat an earlier row's name+city inside the same file would
+       both be created — flag them too, even though neither matches the database. */
+    const fileSeen = new Map<string, number>()
+    for (const { index, record } of mapped) {
+      if (!record.name) out.push({ row: index, field: 'name', message: nameEmpty, tone: 'danger' })
+      else if (!record.city) out.push({ row: index, field: 'city', message: cityEmpty, tone: 'danger' })
+      if (record.name && record.city) {
+        const fileKey = `${record.name.trim().toLowerCase()}|${record.city.trim().toLowerCase()}`
+        const first = fileSeen.get(fileKey)
+        if (first !== undefined) {
+          out.push({
+            row: index,
+            field: 'name',
+            message: dedupe
+              ? t('io.issueFileDuplicateSkip', 'Duplicates row {first} in this file — will be skipped').replace('{first}', String(first))
+              : t('io.issueFileDuplicateAllowed', 'Duplicates row {first} in this file — allowed by your settings').replace('{first}', String(first)),
+            tone: dedupe ? 'danger' : 'warning',
+          })
+        } else {
+          fileSeen.set(fileKey, index)
+        }
+      }
+      const latNum = toNumberLoose(record.lat)
+      const lngNum = toNumberLoose(record.lng)
+      const hasLat = record.lat !== undefined && record.lat !== '' && latNum !== null
+      const hasLng = record.lng !== undefined && record.lng !== '' && lngNum !== null
+      if (!hasLat || !hasLng) out.push({ row: index, field: 'lat', message: noCoords, tone: 'warning' })
+      else if (Math.abs(latNum!) > 90 || Math.abs(lngNum!) > 180) {
+        out.push({ row: index, field: 'lat', message: badCoords, tone: 'warning' })
+      }
+      const refId = (record.id ?? '').trim()
+      const match = (refId ? companies.find((c) => c.id === refId) : undefined)
+        ?? companies.find((c) => c.name.trim().toLowerCase() === (record.name ?? '').toLowerCase()
+          && c.city.trim().toLowerCase() === (record.city ?? '').toLowerCase())
+      if (match) {
+        out.push({
+          row: index,
+          field: 'name',
+          message: updateExisting
+            ? t('io.issueWillUpdate', 'Matches “{name}” — will be updated').replace('{name}', match.name)
+            : dedupe
+              ? t('io.issueDuplicateSkip', 'Duplicates “{name}” — will be skipped').replace('{name}', match.name)
+              : t('io.issueDuplicateAllowed', 'Duplicates “{name}” — allowed by your settings').replace('{name}', match.name),
+          /* Only a duplicate that will actually be skipped blocks the row. */
+          tone: dedupe && !updateExisting ? 'danger' : 'warning',
+        })
+      }
+    }
+    return out
+  }, [mapped, companies, dedupe, updateExisting, t])
+
+  const blockedRows = new Set(issues.filter((i) => i.tone === 'danger' && i.field !== 'lat').map((i) => i.row))
+  const validRows = mapped.filter((m) => !blockedRows.has(m.index))
+  const skipped = mapped.length - validRows.length
+  const unlocated = validRows.filter((m) => !m.record.lat || !m.record.lng).length
+
+  const runValidation = () => {
+    setStage('validating')
+    setProgress(0)
+    const timer = window.setInterval(() => {
+      setProgress((p) => {
+        if (p >= 100) {
+          window.clearInterval(timer)
+          setStage('review')
+          return 100
+        }
+        return p + 14
+      })
+    }, 80)
+  }
+
+  const commit = () => {
+    /* Snapshot first: a failure mid-loop must leave the registry exactly as it
+       was, not half-applied. `restoreCompanies` reverts via a single state set. */
+    const snapshot = companies
+    const frozen = { valid: validRows.length, skipped, unlocated }
+    let created = 0
+    let updated = 0
+    try {
+    const resolveCategory = makeCategoryResolver(categories.length ? categories : seedCategories)
+    const resolveStatus = makeStatusResolver(seedStatuses)
+    for (const { record } of validRows) {
+      const refId = (record.id ?? '').trim()
+      const existing = (refId ? companies.find((c) => c.id === refId) : undefined)
+        ?? companies.find((c) => c.name.trim().toLowerCase() === (record.name ?? '').toLowerCase()
+          && c.city.trim().toLowerCase() === (record.city ?? '').toLowerCase())
+      /* Values destined for user-defined fields are collected separately so
+         they land in `customFields` rather than on an unknown column. A JSON
+         export stores them as one object — merge that too. */
+      const custom: Record<string, unknown> = {}
+      if (record.customFields) {
+        try {
+          const parsed = JSON.parse(record.customFields) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) Object.assign(custom, parsed as Record<string, unknown>)
+        } catch { /* not JSON — ignore the blob */ }
+      }
+      for (const [key, value] of Object.entries(record)) {
+        if (key.startsWith('custom:') && value !== '') custom[key.slice('custom:'.length)] = value
+      }
+      /* Images travel in the archive manifest keyed by the exported record id. */
+      let photos = refId && source?.photos?.[refId] ? source.photos[refId] : []
+      /* The manifest flags the company logo (images/home.*) — it restores as
+         the logo field, not as a gallery photo. */
+      const logoFromArchive = photos.find((p) => p.logo) ?? null
+      if (logoFromArchive) photos = photos.filter((p) => p !== logoFromArchive)
+      const latNum = toNumberLoose(record.lat)
+      const lngNum = toNumberLoose(record.lng)
+      const tags = (record.tags ?? '')
+        .split(/[|,]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      /* Rename the incoming attachments from the chosen field values once the
+         values are known — before anything is created or merged. */
+      const renaming = naming
+      if (renaming.enabled && renaming.fields.length && photos.length) {
+        const pseudo = {
+          id: refId || 'import',
+          name: record.name ?? '',
+          city: record.city ?? '',
+          country: record.country ?? '',
+          region: record.region ?? '',
+          address: record.address ?? '',
+          governorate: record.governorate ?? '',
+          summary: record.summary ?? '',
+          description: record.description ?? '',
+          website: record.website ?? '',
+          email: record.email ?? '',
+          phone: record.phone ?? '',
+          ipAddress: record.ipAddress ?? '',
+          username: record.username ?? '',
+          port: record.port ?? '',
+          password: record.password ?? '',
+          importance: record.importance ?? '',
+          type: record.type ?? '',
+          note: record.note ?? '',
+          number: record.number ?? '',
+          serialNumber: record.serialNumber ?? '',
+          registerCode: record.registerCode ?? '',
+          employees: toNumberLoose(record.employees) ?? 0,
+          revenue: toNumberLoose(record.revenue) ?? 0,
+          healthScore: 50,
+          lat: toNumberLoose(record.lat),
+          lng: toNumberLoose(record.lng),
+          tags,
+          photos,
+          customFields: custom as unknown as Company['customFields'],
+        } as unknown as Partial<Company>
+        const base = imageNameBase(pseudo, renaming.fields)
+        const multi = photos.length > 1
+        photos = photos.map((photo, index) => {
+          const ext = /\.([a-z0-9]+)$/i.exec(photo.name)?.[1] ?? 'jpg'
+          return { ...photo, name: `${base}${multi ? `_${index + 1}` : ''}.${ext}` }
+        })
+      }
+      const primaryFromArchive = photos.find((photo) => photo.primary)?.id ?? photos[0]?.id ?? null
+
+      const payload = {
+        ...(photos.length && primaryFromArchive ? { primaryPhotoId: primaryFromArchive } : {}),
+        ...(logoFromArchive ? {
+          logo: {
+            id: logoFromArchive.id,
+            name: logoFromArchive.name,
+            src: logoFromArchive.src,
+            kind: 'photo' as const,
+            ...(logoFromArchive.caption ? { caption: logoFromArchive.caption } : {}),
+          },
+        } : {}),
+        name: record.name,
+        summary: record.summary ?? '',
+        governorate: record.governorate ?? '',
+        ipAddress: record.ipAddress ?? '',
+        username: record.username ?? '',
+        port: record.port ?? '',
+        password: record.password ?? '',
+        importance: record.importance ?? '',
+        type: record.type ?? '',
+        note: record.note ?? '',
+        number: record.number ?? '',
+        serialNumber: record.serialNumber ?? '',
+        registerCode: record.registerCode ?? '',
+        ...(Object.keys(custom).length ? { customFields: custom as Company['customFields'] } : {}),
+        city: record.city,
+        country: record.country ?? '',
+        region: record.region ?? '',
+        address: record.address ?? '',
+        categoryId: resolveCategory(record.categoryId ?? ''),
+        statusId: resolveStatus(record.statusId ?? ''),
+        employees: toNumberLoose(record.employees) ?? 0,
+        revenue: toNumberLoose(record.revenue) ?? 0,
+        ...(record.tags ? { tags } : {}),
+        email: record.email ?? '',
+        phone: record.phone ?? '',
+        website: record.website ?? '',
+        description: record.description ?? '',
+        lat: latNum !== null && Math.abs(latNum) <= 90 ? latNum : null,
+        lng: lngNum !== null && Math.abs(lngNum) <= 180 ? lngNum : null,
+      }
+      if (existing && updateExisting) {
+        /* Merging photos only when the archive actually carries them avoids wiping
+           imagery already attached to the matched record. */
+        updateCompany(existing.id, photos.length ? { ...payload, photos: [...existing.photos, ...photos] } : payload)
+        updated += 1
+      } else {
+        createCompany({ ...payload, photos }, { silent: true })
+        created += 1
+      }
+    }
+    } catch {
+      restoreCompanies(snapshot)
+      setStage('review')
+      toast(t('io.importRolledBack', 'Import failed — every change was rolled back, nothing was saved'), 'error')
+      return
+    }
+    setLastCommit(frozen)
+    setStage('done')
+    toast(t('io.importSummary', '{created} companies imported, {updated} updated')
+      .replace('{created}', String(created)).replace('{updated}', String(updated)))
+  }
+
+  const reset = () => {
+    setStage('idle')
+    setLastCommit(null)
+    setProgress(0)
+    setSource(null)
+    setFileName('')
+    setParseError(null)
+  }
+
+  /* ------------------------------ Export pipeline --------------------------- */
+  const scopeRows = filteredRows
+  const photoCount = scopeRows.reduce((sum, c) => sum + c.photos.length, 0)
+  const options: ExportOptions = {
+    format: exportFormat,
+    fields,
+    includePhotos,
+    includeDocuments,
+    includeCustomFields,
+    imageNaming: naming.enabled ? { enabled: true, fields: naming.fields } : { enabled: false, fields: [] },
+    zipParts,
+  }
+
+  const runExport = async () => {
+    if (!scopeRows.length) {
+      toast(t('io.nothingToExport'), 'warning')
+      return
+    }
+    if (exportFormat === 'zip' && zipParts.length === 0) {
+      toast(t('io.zipPartsEmpty', 'Select at least one data file to bundle in the ZIP.'), 'warning')
+      return
+    }
+    setExporting(true)
+    try {
+      const { blob, filename } = await buildExport(scopeRows, options, fieldDefs)
+      downloadBlob(blob, filename)
+      setRecent((prev) => [
+        {
+          name: filename,
+          format: exportFormat.toUpperCase(),
+          records: scopeRows.length,
+          at: new Date().toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }),
+          size: `${Math.max(1, Math.round(blob.size / 1024))} KB`,
+        },
+        ...prev,
+      ].slice(0, 5))
+      toast(t('io.exported', { summary: describeExport(options, scopeRows.length, photoCount) }), 'info')
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('io.exportFailed', 'The export failed'), 'error')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const toggleField = (key: string) =>
+    setFields((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]))
+
+  const fieldGroups = ['Identity', 'Classification', 'Address', 'Geolocation', 'Contact', 'Access', 'Business', 'Record'] as const
+
+  return (
+    <main className="page">
+      <PageHeader
+        eyebrow={t('io.tabImport')}
+        title={t('io.titleFull')}
+        description={t('io.descriptionFull')}
+        actions={
+          <Segmented
+            ariaLabel={t('io.mode')}
+            value={tab}
+            onChange={setTab}
+            options={[{ value: 'import', label: t('io.tabImport'), icon: 'upload' }, { value: 'export', label: t('io.tabExport'), icon: 'download' }]}
+          />
+        }
+      />
+
+      {tab === 'import' ? (
+        <div className="detail-layout">
+          <div className="stack-5">
+            <Card title={t('io.step1')}>
+              <div className="stack-4">
+                <div
+                  className="dropzone dropzone--lg"
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    const file = e.dataTransfer.files?.[0]
+                    if (file) void loadFile(file)
+                  }}
+                >
+                  <Icon name="upload" size={22} />
+                  <div className="t-sm" style={{ fontWeight: 550, color: 'var(--fg)' }}>{t('io.dropHere')}</div>
+                  <div className="t-xs t-subtle">{t('io.parseOnDevice')}</div>
+                  <Button size="sm" variant="secondary" onClick={() => fileRef.current?.click()}>
+                    {t('io.browse')}
+                  </Button>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    hidden
+                    accept=".csv,.txt,.xlsx,.json,.geojson,.kml,.kmz,.zip"
+                    aria-label={t('io.importFile', 'Import file')}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0]
+                      if (file) void loadFile(file)
+                      e.target.value = ''
+                    }}
+                  />
+                </div>
+                {parseError && (
+                  <p className="banner" data-tone="danger">
+                    <Icon name="warning" size={14} /> {parseError}
+                  </p>
+                )}
+                <div className="row-between">
+                  <span className="t-xs t-subtle">{t('io.loadSampleHint')}</span>
+                  <Button size="sm" variant="ghost" icon="file" onClick={() => void loadSample()}>{t('io.loadSample')}</Button>
+                </div>
+                {source?.note && <p className="t-xs t-muted">{source.note}</p>}
+              </div>
+            </Card>
+
+            {stage !== 'idle' && source && (
+              <Card
+                title={t('io.step2')}
+                actions={
+                  <>
+                    <Badge tone="neutral">{source.format}</Badge>
+                    <Button size="sm" variant="secondary" icon="settings" onClick={() => setMappingOpen(true)}>{t('io.fieldMapping')}</Button>
+                  </>
+                }
+                flush
+              >
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead><tr><th>{t('io.sourceColumn')}</th><th>{t('io.mapsTo')}</th><th>{t('io.sampleValue')}</th><th>{t('common.status')}</th></tr></thead>
+                    <tbody>
+                      {columns.map((column) => {
+                        const target = mapping[column]
+                        return (
+                          <tr key={column}>
+                            <td><code className="t-xs">{column}</code></td>
+                            <td>
+                              <select
+                                className="select select--sm"
+                                value={target ?? ''}
+                                onChange={(e) => setMapping({ ...mapping, [column]: e.target.value })}
+                                aria-label={t('io.mapTo', 'Map {column} to').replace('{column}', column)}
+                                style={{ width: 170 }}
+                              >
+                                <option value="">{t('io.ignore')}</option>
+                                {TARGET_FIELDS.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
+                              </select>
+                            </td>
+                            <td className="t-xs t-muted t-truncate" style={{ maxWidth: 130 }}>{rows[0]?.[column] || '—'}</td>
+                            <td>{target ? <Badge tone="success" dot>{t('io.mapped')}</Badge> : <Badge tone="neutral">{t('io.ignored')}</Badge>}</td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="card__foot" style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-4)', flexWrap: 'wrap' }}>
+                  <ToggleRow title={t('io.skipDuplicates')} description={t('io.skipDuplicatesDesc')} checked={dedupe} onChange={setDedupe} />
+                  <ToggleRow title={t('io.updateExisting')} description={t('io.updateExistingDesc')} checked={updateExisting} onChange={setUpdateExisting} />
+                  <div style={{ flex: '1 1 100%', minWidth: 0 }}>
+                    <ImageNamingControl value={naming} onChange={setNaming} />
+                  </div>
+                  <span className="spacer" />
+                  <Button variant="primary" icon="check" onClick={() => guard('data.import', runValidation)} disabled={stage === 'validating'}>
+                    {t('io.validateRows', 'Validate {n} rows').replace('{n}', String(mapped.length))}
+                  </Button>
+                </div>
+              </Card>
+            )}
+
+            {stage === 'validating' && (
+              <Card title={t('io.step3validate')}>
+                <div className="stack-3">
+                  <div className="row-between">
+                    <span className="t-xs t-subtle">{t('io.checkingRows', 'Checking {n} rows against the form definition…').replace('{n}', String(mapped.length))}</span>
+                    <span className="t-xs t-num">{progress}%</span>
+                  </div>
+                  <div className="form-progress"><span style={{ width: `${progress}%` }} /></div>
+                </div>
+              </Card>
+            )}
+
+            {stage === 'review' && (
+              <Card
+                title={t('io.step3review')}
+                actions={
+                  <>
+                    <Badge tone="success">{validRows.length} {t('io.valid')}</Badge>
+                    <Badge tone="danger">{skipped} {t('io.skipped')}</Badge>
+                    {unlocated > 0 && <Badge tone="warning">{unlocated} {t('io.withoutCoordsShort', 'unlocated')}</Badge>}
+                  </>
+                }
+                flush
+              >
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead><tr><th>{t('io.row')}</th><th>{t('list.columnCompany')}</th><th>{t('common.city')}</th><th>{t('io.locatable')}</th><th>{t('io.result')}</th></tr></thead>
+                    <tbody>
+                      {mapped.map(({ index, record }) => {
+                        const bad = blockedRows.has(index)
+                        const noCoords = !record.lat || !record.lng
+                        return (
+                          <tr key={index}>
+                            <td className="t-num t-subtle">{index}</td>
+                            <td className="fw-550">{record.name || <span className="t-subtle">{t('io.emptyName', '— empty —')}</span>}</td>
+                            <td className="t-muted">{record.city || '—'}</td>
+                            <td>{noCoords ? <Badge tone="warning">{t('common.unlocated')}</Badge> : <Badge tone="success">{t('common.yes')}</Badge>}</td>
+                            <td>
+                              {bad
+                                ? <span className="row t-xs" style={{ color: 'var(--danger)' }}><Icon name="warning" size={12} />{t('io.skipped', { n: '' })}</span>
+                                : <span className="row t-xs c-success"><Icon name="check" size={12} />{t('io.ready')}</span>}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="card__foot">
+                  <div className="row gap-3 flex-wrap">
+                    <Button variant="primary" icon="check" onClick={() => guard('data.import', commit)}>{t('io.commit', { n: validRows.length })}</Button>
+                    <Button variant="secondary" icon="download" onClick={() => {
+                      const report = issues.map((i) => `${t('io.row')} ${i.row}: ${i.field} — ${i.message}`).join('\n') || t('io.noIssues', 'No issues found')
+                      downloadBlob(new Blob([report], { type: 'text/plain;charset=utf-8' }), 'import-validation-report.txt')
+                      toast(t('io.reportDownloaded'))
+                    }}>{t('io.downloadReport')}</Button>
+                    <Button variant="ghost" onClick={reset}>{t('io.startOver')}</Button>
+                  </div>
+                </div>
+              </Card>
+            )}
+
+            {stage === 'done' && (
+              <Card title={t('io.complete')}>
+                <div className="stack-4">
+                  <div className="row gap-4">
+                    <span className="action-row__icon" data-tone="info" style={{ width: 38, height: 38 }}>
+                      <Icon name="check" size={17} />
+                    </span>
+                    <div>
+                      <div className="t-sm fw-600">{(lastCommit?.valid ?? validRows.length) === 1 ? t('io.importedFromOne', { file: fileName }) : t('io.importedFrom', { n: lastCommit?.valid ?? validRows.length, file: fileName })}</div>
+                      <div className="t-xs t-subtle">
+                        {(lastCommit?.skipped ?? skipped) === 1 ? t('io.rowsSkippedOne') : t('io.rowsSkipped', { n: lastCommit?.skipped ?? skipped })}{(lastCommit?.unlocated ?? unlocated) ? ` · ${t('io.withoutCoordsCount', '{n} created without coordinates').replace('{n}', String(lastCommit?.unlocated ?? unlocated))}` : ''}
+                        {source?.photos ? ` · ${t('io.imagesAttached', { n: Object.values(source.photos).flat().length })}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="row gap-3">
+                    {/* Reset the whole flow, including the duplicate rule, so the next
+                        file starts from the same state as the first one. */}
+                    <Button variant="primary" onClick={() => { setDedupe(true); setUpdateExisting(false); reset() }}>{t('io.importAnother')}</Button>
+                    <Button variant="secondary" icon="download" onClick={() => setTab('export')}>{t('io.goToExport')}</Button>
+                  </div>
+                </div>
+              </Card>
+            )}
+          </div>
+
+          <aside className="detail-aside" style={{ position: 'static' }}>
+            <Card title={t('io.checklist')}>
+              <div className="stack-3">
+                {[
+                  { label: t('io.checkParsed'), done: stage !== 'idle' },
+                  { label: t('io.checkMapped'), done: stage !== 'idle' },
+                  { label: t('io.checkValidated'), done: stage === 'review' || stage === 'done' },
+                  { label: t('io.checkCommitted'), done: stage === 'done' },
+                ].map((step) => (
+                  <div key={step.label} className="row gap-3">
+                    <Icon name={step.done ? 'check' : 'minus'} size={14} style={{ color: step.done ? 'var(--success)' : 'var(--fg-subtle)' }} />
+                    <span className={step.done ? 't-xs' : 't-xs t-subtle'}>{step.label}</span>
+                  </div>
+                ))}
+              </div>
+            </Card>
+            <Card title={t('io.supported')}>
+              <div className="stack-2">
+                {['CSV', 'XLSX', 'JSON', 'GeoJSON', 'KML', 'KMZ', 'ZIP'].map((f) => (
+                  <div key={f} className="row-between">
+                    <code className="t-xs">.{f.toLowerCase()}</code>
+                    <Icon name="check" size={13} style={{ color: 'var(--success)' }} />
+                  </div>
+                ))}
+              </div>
+              <p className="t-2xs t-subtle mt-3">
+                {t('io.archivesNote')}
+              </p>
+            </Card>
+          </aside>
+        </div>
+      ) : (
+        <div className="detail-layout">
+          <div className="stack-5">
+            <Card title={t('io.exportRegistry')}>
+              <div className="stack-5">
+                <Field label={t('io.format')} hint={t('io.parseOnDevice')}>
+                  <div className="option-grid option-grid--7">
+                    {FORMATS.map((option) => (
+                      <button
+                        key={option.id}
+                        className="option-card"
+                        data-active={exportFormat === option.id}
+                        onClick={() => setExportFormat(option.id)}
+                      >
+                        <Icon name={option.icon} size={16} />
+                        <span className="option-card__title">{option.label}</span>
+                        <span className="option-card__desc">{t(`export.fmt.${option.id}.desc`)}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <p className="t-2xs t-subtle" style={{ marginTop: 'var(--sp-2)' }}>
+                    {t('io.exportLanguageNote', 'Column headers and generated labels export in the current interface language ({lang}). JSON and GeoJSON property keys stay stable for round-trips.').replace('{lang}', (LANGS.find((l) => l.id === currentLang())?.label) ?? currentLang())}
+                  </p>
+                  {exportFormat === 'zip' && (
+                    <div className="stack-2 mt-3">
+                      <span className="field__label">{t('io.zipPartsTitle', 'Files to bundle in the ZIP')}</span>
+                      <span className="t-2xs t-subtle" style={{ marginTop: -4 }}>{t('io.zipPartsHint', 'Choose which data files the ZIP contains. Images, documents and a README are added on top.')}</span>
+                      <div className="zip-parts">
+                        {ZIP_PARTS.map((part) => {
+                          const on = zipParts.includes(part)
+                          return (
+                            <label key={part} className="zip-part" data-on={on || undefined}>
+                              <input
+                                type="checkbox"
+                                checked={on}
+                                onChange={() => setZipParts((prev) => (on ? prev.filter((f) => f !== part) : [...prev, part]))}
+                              />
+                              {part.toUpperCase()}
+                            </label>
+                          )
+                        })}
+                        <button type="button" className="export-fields__all" style={{ alignSelf: 'center' }} onClick={() => setZipParts([...ZIP_PARTS])}>{t('io.groupAll', 'All')}</button>
+                        <button type="button" className="export-fields__all" style={{ alignSelf: 'center' }} onClick={() => setZipParts([])}>{t('io.groupNone', 'None')}</button>
+                      </div>
+                    </div>
+                  )}
+                </Field>
+
+                <Field label={t('io.scope')}>
+                  <Segmented
+                    ariaLabel={t('io.scope')}
+                    value={exportScope}
+                    onChange={(v) => {
+                      setExportScope(v as 'all' | 'selected')
+                      if (v === 'selected' && selectedIds.length === 0) setSelectedIds(companies.map((c) => c.id))
+                    }}
+                    options={[
+                      { value: 'all', label: t('io.allRecords', { n: companies.length }, 'All records ({n})') },
+                      { value: 'selected', label: t('io.selection', { n: selectedIds.length }) },
+                    ]}
+                  />
+                </Field>
+                {exportScope === 'selected' && (
+                  <div className="export-select">
+                    <div className="export-select__head">
+                      <span className="t-xs t-subtle">{t('io.chooseRecords', 'Choose records to export')} — {selectedIds.length}/{companies.length}</span>
+                      <span className="row gap-2">
+                        <button type="button" className="export-fields__all" onClick={() => setSelectedIds(companies.map((c) => c.id))}>{t('io.groupAll', 'All')}</button>
+                        <button type="button" className="export-fields__all" onClick={() => setSelectedIds([])}>{t('io.groupNone', 'None')}</button>
+                      </span>
+                    </div>
+                    <div className="export-select__list">
+                      {companies.map((c) => {
+                        const checked = selectedIds.includes(c.id)
+                        return (
+                          <label key={c.id} className="export-fields__row" data-on={checked}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => setSelectedIds((prev) => (checked ? prev.filter((id) => id !== c.id) : [...prev, c.id]))}
+                            />
+                            <span className="t-truncate">{c.name}</span>
+                            <span className="t-2xs t-subtle" style={{ marginInlineStart: 'auto' }}>{c.city}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <Field label={t('io.filters')} hint={t('io.filtersHint')}>
+                  <div className="stack-3">
+                    <div className="row" style={{ gap: 'var(--sp-3)', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span className="t-xs t-subtle" style={{ flex: '0 0 96px' }}>{t('io.timeFilter')}</span>
+                      <Segmented
+                        ariaLabel={t('io.timeFilter')}
+                        value={timeFilter}
+                        onChange={(v) => setTimeFilter(v as typeof timeFilter)}
+                        options={[
+                          { value: 'all', label: t('io.timeAll') },
+                          { value: 'day', label: t('io.timeDay') },
+                          { value: 'week', label: t('io.timeWeek') },
+                          { value: 'month', label: t('io.timeMonth') },
+                        ]}
+                      />
+                      <label className="row t-xs t-subtle" style={{ gap: 6, alignItems: 'center' }}>{t('io.fromDate')}
+                        <input type="date" className="input" value={fromDate} max={toDate || undefined} onChange={(e) => setFromDate(e.target.value)} style={{ width: 148 }} aria-label={t('io.fromDate')} />
+                      </label>
+                      <label className="row t-xs t-subtle" style={{ gap: 6, alignItems: 'center' }}>{t('io.toDate')}
+                        <input type="date" className="input" value={toDate} min={fromDate || undefined} onChange={(e) => setToDate(e.target.value)} style={{ width: 148 }} aria-label={t('io.toDate')} />
+                      </label>
+                      {filtersActive && (
+                        <button type="button" className="export-fields__all" onClick={clearExportFilters}>{t('action.clearFilters')}</button>
+                      )}
+                    </div>
+                    <div className="stack-2">
+                      <span className="t-xs t-subtle">{t('io.attrFilter')}</span>
+                      <ChipGroup
+                        label={t('io.attrCategory')}
+                        options={categories.map((c) => ({ value: c.id, label: categoryLabel(t, c) }))}
+                        selected={attrCategories}
+                        onToggle={(v) => setAttrCategories((prev) => toggleValue(prev, v))}
+                      />
+                      <ChipGroup
+                        label={t('io.attrImportance')}
+                        options={importanceOptions.map((v) => ({ value: v, label: t(`importance.${v}`, v) }))}
+                        selected={attrImportance}
+                        onToggle={(v) => setAttrImportance((prev) => toggleValue(prev, v))}
+                      />
+                      <ChipGroup
+                        label={t('io.attrType')}
+                        options={typeOptions.map((v) => ({ value: v, label: t(`type.${v}`, v) }))}
+                        selected={attrTypes}
+                        onToggle={(v) => setAttrTypes((prev) => toggleValue(prev, v))}
+                      />
+                      <ChipGroup
+                        label={t('io.attrStatus')}
+                        options={statusChoices(fieldDefs, seedStatuses, t).map((st) => ({ value: st.id, label: st.label }))}
+                        selected={attrStatuses}
+                        onToggle={(v) => setAttrStatuses((prev) => toggleValue(prev, v))}
+                      />
+                    </div>
+                    {filtersActive && (
+                      <p className="t-xs" style={{ color: 'var(--accent)', fontWeight: 600 }}>
+                        {t('io.filteredCount', '{n} of {total} records match the filters')
+                          .replace('{n}', String(scopeRows.length))
+                          .replace('{total}', String(exportScope === 'selected' ? selectedIds.length : companies.length))}
+                      </p>
+                    )}
+                  </div>
+                </Field>
+
+                <Field label={t('io.fields')} hint={t('io.columnsIncluded', { n: fields.length, total: EXPORT_FIELDS.length })}>
+                  <div className="export-fields">
+                    {fieldGroups.map((group) => {
+                      const list = EXPORT_FIELDS.filter((f) => f.group === group)
+                      return (
+                        <div key={group} className="export-fields__group">
+                          <div className="export-fields__head">
+                            <span>{t(`export.group.${group.toLowerCase()}`)}</span>
+                            <button
+                              className="export-fields__all"
+                              onClick={() => {
+                                const keys = list.map((f) => f.key)
+                                const allOn = keys.every((k) => fields.includes(k))
+                                setFields((prev) => (allOn ? prev.filter((k) => !keys.includes(k)) : [...new Set([...prev, ...keys])]))
+                              }}
+                            >
+                              {list.every((f) => fields.includes(f.key)) ? t('io.groupNone', 'None') : t('io.groupAll', 'All')}
+                            </button>
+                          </div>
+                          {list.map((f) => (
+                            <label key={f.key} className="export-fields__row" data-on={fields.includes(f.key)}>
+                              <input
+                                type="checkbox"
+                                checked={fields.includes(f.key)}
+                                onChange={() => toggleField(f.key)}
+                                disabled={f.key === 'id' || f.key === 'name'}
+                              />
+                              <span>{t(`export.col.${f.key}`, f.label)}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </Field>
+
+                <div className="stack-2">
+                  <ToggleRow
+                    title={t('io.includeImages')}
+                    description={t('io.photosBundled', { n: photoCount }, '{n} photographs — bundled into All_images/ (full set) and images/ (primary) inside the archive')}
+                    checked={includePhotos}
+                    onChange={setIncludePhotos}
+                  />
+                  <ToggleRow
+                    title={t('io.includeDocuments')}
+                    description={t('io.documentsDesc', 'Lists attachment names and sizes in a manifest')}
+                    checked={includeDocuments}
+                    onChange={setIncludeDocuments}
+                  />
+                  <ToggleRow
+                    title={t('io.includeCustom')}
+                    description={t('io.includeCustomHint')}
+                    checked={includeCustomFields}
+                    onChange={setIncludeCustomFields}
+                  />
+                  <ImageNamingControl preview={scopeRows[0]} value={naming} onChange={setNaming} />
+                </div>
+
+                <div className="row gap-3 flex-wrap">
+                  <Button variant="primary" icon="download" loading={exporting} onClick={() => guard('data.export', () => void runExport())}>
+                    {t('io.generate')}
+                  </Button>
+                  <span className="t-xs t-subtle" style={{ alignSelf: 'center' }}>
+                    {describeExport(options, scopeRows.length, includePhotos ? photoCount : 0)}
+                    {' · '}
+                    {(includePhotos && photoCount > 0) || includeDocuments || exportFormat === 'zip' || exportFormat === 'kmz'
+                      ? t('io.deliveredArchive', 'delivered as an archive with a data file, an All_images/ folder (full set) and images/ (primary image per company)')
+                      : t('io.singleFile', 'single file')}
+                  </span>
+                </div>
+              </div>
+            </Card>
+
+            <Card title={t('io.recentExports')} flush>
+              {recent.length === 0 ? (
+                <div className="p-5">
+                  <p className="t-xs t-subtle">{t('io.recentEmpty', 'Exports you generate in this session are listed here with their size.')}</p>
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead><tr><th>{t('io.file', 'File')}</th><th>{t('io.formatLabel', 'Format')}</th><th className="num">{t('io.records', 'Records')}</th><th className="num">{t('io.size', 'Size')}</th><th>{t('io.created', 'Created')}</th></tr></thead>
+                    <tbody>
+                      {recent.map((r, i) => (
+                        <tr key={`${r.name}-${r.at}-${i}`}>
+                          <td className="fw-550">{r.name}</td>
+                          <td><Badge tone="neutral">{r.format}</Badge></td>
+                          <td className="num t-num t-muted">{r.records}</td>
+                          <td className="num t-num t-muted">{r.size}</td>
+                          <td className="t-xs t-muted">{r.at}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
+          </div>
+
+          <aside className="detail-aside" style={{ position: 'static' }}>
+            <Card title={t('io.exportPreview')}>
+              <div className="code-block">
+                <div className="code-block__head">{exportFormat.toUpperCase()} · {t('io.firstRows', 'first rows')}</div>
+                <pre>{exportFormat === 'geojson'
+                  ? `{"type":"FeatureCollection",
+ "features":[{"type":"Feature",
+  "geometry":{"type":"Point",
+   "coordinates":[23.3219,42.6977]}}]}`
+                  : exportFormat === 'kml' || exportFormat === 'kmz'
+                  ? `<?xml version="1.0"?>
+<kml xmlns="…/kml/2.2">
+ <Placemark><name>Helios…`
+                  : exportFormat === 'json'
+                  ? `{ "count": ${scopeRows.length},
+  "companies": [
+   { "id": "c-101", … }]}`
+                  : `${fields.slice(0, 4).map((k) => EXPORT_FIELDS.find((f) => f.key === k)?.label).join(',')}
+Helios Manufacturing,Sofia,…`}</pre>
+              </div>
+            </Card>
+            <Card title={t('io.dataHandling')}>
+              <p className="t-xs t-muted" style={{ lineHeight: 1.65 }}>
+                {t('io.dataHandlingText')}
+              </p>
+            </Card>
+          </aside>
+        </div>
+      )}
+
+      <Modal
+        open={mappingOpen}
+        onClose={() => setMappingOpen(false)}
+        title={t('io.fieldMapping')}
+        description={t('io.fieldMappingDesc')}
+        footer={<Button variant="primary" onClick={() => setMappingOpen(false)}>{t('io.applyMapping')}</Button>}
+      >
+        <div className="stack-3">
+          {columns.map((column) => (
+            <div key={column} className="row gap-3">
+              <code className="t-xs flex-1">{column}</code>
+              <Icon name="arrowRight" size={13} style={{ color: 'var(--fg-subtle)' }} />
+              <select
+                className="select select--sm"
+                value={mapping[column] ?? ''}
+                onChange={(e) => setMapping({ ...mapping, [column]: e.target.value })}
+                aria-label={t('io.mapTo', 'Map {column} to').replace('{column}', column)}
+                style={{ width: 180 }}
+              >
+                <option value="">{t('io.ignore')}</option>
+                {TARGET_FIELDS.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
+              </select>
+            </div>
+          ))}
+        </div>
+      </Modal>
+    </main>
+  )
+}
+
+export { Toggle }

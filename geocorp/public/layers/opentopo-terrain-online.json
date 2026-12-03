@@ -1,0 +1,8 @@
+{
+  "id": "stream-opentopo-terrain",
+  "name": "OpenTopoMap Terrain (online)",
+  "kind": "terrain",
+  "template": "https://tile.opentopomap.org/{z}/{x}/{y}.png",
+  "maxZoom": 12,
+  "attribution": "© OpenTopoMap (CC-BY-SA) · © OpenStreetMap contributors"
+}

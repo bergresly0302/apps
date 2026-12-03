@@ -1,0 +1,75 @@
+/* Between the desktop layout and the mobile drawer the header is tight, so the
+   secondary status widgets step aside before anything can be clipped. */
+@media (max-width: 1280px) {
+  .header { gap: var(--sp-2); padding-inline: var(--sp-4); }
+  .header span.hide-md, .header button.hide-md, .header .status-pill.hide-sm { display: none; }
+}
+@media (max-width: 1024px) {
+  .page { padding: var(--sp-7) var(--sp-6) var(--sp-12); }
+  .grid-4, .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 768px) {
+  .header .mobile-nav-trigger { display: inline-flex; }
+  .app-shell, .app-shell[data-collapsed="true"] { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { display: none; }
+  .header { padding-inline: var(--sp-3); gap: var(--sp-2); }
+  .header__search { max-width: none; order: 3; flex: 1 1 100%; }
+  .header { height: auto; min-height: var(--shell-header); padding-block: 8px; flex-wrap: wrap; }
+  .header .user-chip, .header .hide-sm { display: none; }
+  .hide-sm { display: none; }
+  .grid-2, .grid-auto { grid-template-columns: minmax(0, 1fr); }
+  .grid-3, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .profile-layout { grid-template-columns: minmax(0, 1fr); }
+  .page { padding: var(--sp-6) var(--sp-4) var(--sp-12); }
+  .page--fill { height: auto; padding: var(--sp-4); }
+  .page-head { margin-bottom: var(--sp-6); }
+  .t-display { font-size: var(--fs-2xl); }
+  .toast-host { left: var(--sp-4); right: var(--sp-4); bottom: var(--sp-4); max-width: none; }
+  .modal { max-height: 90dvh; }
+  .overlay { padding: var(--sp-3); align-items: flex-end; }
+  .stat__value { font-size: var(--fs-3xl); }
+}
+@media (max-width: 560px) {
+  .grid-2, .grid-3, .grid-4, .grid-auto { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .page-head__actions { width: 100%; }
+  .page-head__actions .btn { flex: 1; }
+  .page-head { flex-direction: column; align-items: stretch; }
+  .page-head__desc { max-width: none; }
+}
+
+/* The registry table collapses to stacked cards on phones, so every column
+   stays reachable without horizontal scrolling. */
+@media (max-width: 768px) {
+  .table--cards thead { display: none; }
+  .table--cards, .table--cards tbody, .table--cards tr, .table--cards td { display: block; width: 100%; }
+  .table--cards tr {
+    position: relative;
+    padding: var(--sp-4) var(--sp-5) var(--sp-4) 44px;
+    border-top: 1px solid var(--line-subtle);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px var(--sp-3);
+  }
+  .table--cards td.cell-head { flex: 1 1 100%; padding-bottom: 2px; }
+  .table--cards td.cell-meta:last-of-type { margin-left: auto; }
+  .table--cards tr:first-child { border-top: 0; }
+  .table--cards td { border: 0; padding: 0; }
+  .table--cards td.cell-check { position: absolute; left: var(--sp-4); top: var(--sp-4); width: auto; }
+  .table--cards td.cell-head { padding-right: 34px; }
+  .table--cards td.cell-meta { display: inline-flex; align-items: center; gap: 6px; width: auto; }
+
+  .table--cards td.cell-hide, .table--cards th.cell-hide { display: none; }
+  .table--cards td.cell-actions { position: absolute; right: var(--sp-3); top: var(--sp-3); width: auto; }
+  .toolbar { gap: var(--sp-2); }
+  .toolbar .search-field { flex: 1 1 100%; max-width: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

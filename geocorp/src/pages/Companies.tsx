@@ -1,0 +1,644 @@
+import { Fragment, useEffect, useMemo, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import clsx from 'clsx'
+import {
+  Badge, Button, Card, ConfirmDialog, EmptyState, IconButton, Menu, PageHeader, Segmented,
+  Skeleton, useDebounced, useToast,
+} from '../components/ui/primitives'
+import { HealthRing } from '../components/ui/charts'
+import { Icon } from '../components/ui/Icon'
+import { CompanyForm } from '../components/CompanyForm'
+import { EXPORT_FIELDS, EXPORT_SELECTION_KEY, type ExportFormat } from '../lib/dataExchange'
+import { money as fmtMoney, num, dateTime } from '../lib/format'
+import { useStore } from '../lib/store'
+import { useT } from '../lib/i18n'
+import { categoryLabel } from '../lib/categoryLabels'
+import { money, relative } from '../lib/format'
+import { statuses } from '../lib/seed'
+import { statusChoices, selectOptionsFor } from '../lib/customFields'
+import type { Company } from '../lib/types'
+import { useGuardedAction } from '../components/ui/PermissionGate'
+
+const COLUMNS_KEY = 'geocorp.companies.columns.v1'
+
+/** Every export format the Import / Export screen supports — all of them are
+    one click away from the registry's bulk bar. */
+const EXPORT_FORMAT_CHOICES: { id: ExportFormat; label: string; icon: 'file' | 'list' | 'formula' | 'map' | 'compass' | 'layers' | 'archive' }[] = [
+  { id: 'csv', label: 'CSV', icon: 'file' },
+  { id: 'xlsx', label: 'XLSX', icon: 'list' },
+  { id: 'json', label: 'JSON', icon: 'formula' },
+  { id: 'geojson', label: 'GeoJSON', icon: 'map' },
+  { id: 'kml', label: 'KML', icon: 'compass' },
+  { id: 'kmz', label: 'KMZ', icon: 'layers' },
+  { id: 'zip', label: 'ZIP (archive)', icon: 'archive' },
+]
+
+type SortKey = 'name' | 'revenue' | 'employees' | 'healthScore' | 'updatedAt'
+const SORT_LABEL_KEY: Record<SortKey, string> = { name: 'list.columnCompany', revenue: 'list.columnRevenue', employees: 'list.columnStaff', healthScore: 'list.columnHealth', updatedAt: 'list.columnUpdated' }
+type View = 'table' | 'cards'
+type ColumnKey = string
+
+/**
+ * Every exportable data point is an available column. 'Location' is the one
+ * composite column (city + country); everything else maps 1:1 to an EXPORT_FIELDS
+ * key so the picker, the header label and the cell value stay in lock-step with
+ * the export catalogue. The company name is the fixed row header.
+ */
+const COLUMN_GROUPS: { name: string; keys: string[] }[] = (() => {
+  const out: { name: string; keys: string[] }[] = []
+  for (const f of EXPORT_FIELDS) {
+    if (f.key === 'name') continue
+    let group = out.find((g) => g.name === f.group)
+    if (!group) { group = { name: f.group, keys: [] }; out.push(group) }
+    group.keys.push(f.key)
+  }
+  const address = out.find((g) => g.name === 'Address')
+  if (address) address.keys.unshift('location')
+  return out
+})()
+const ALL_COLUMNS: ColumnKey[] = COLUMN_GROUPS.flatMap((g) => g.keys)
+const DEFAULT_COLUMNS: ColumnKey[] = ['categoryId', 'location', 'statusId', 'revenue', 'employees', 'healthScore', 'updatedAt']
+
+/** Old persisted keys → current keys (columns used to be a hand-maintained set of seven). */
+const LEGACY_KEY_MAP: Record<string, ColumnKey> = {
+  category: 'categoryId',
+  status: 'statusId',
+  health: 'healthScore',
+  updated: 'updatedAt',
+}
+
+function readColumns(): ColumnKey[] {
+  try {
+    const raw = localStorage.getItem(COLUMNS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown
+      if (Array.isArray(parsed)) {
+        const seen = new Set<string>()
+        for (const item of parsed) {
+          if (typeof item !== 'string') continue
+          const mapped = LEGACY_KEY_MAP[item] ?? item
+          if (ALL_COLUMNS.includes(mapped)) seen.add(mapped)
+        }
+        const valid = ALL_COLUMNS.filter((k) => seen.has(k))
+        return valid
+      }
+    }
+  } catch { /* private mode */ }
+  return [...DEFAULT_COLUMNS]
+}
+
+/** Header label for one column — specials reuse the registry-specific wording, the
+ *  rest come from the shared export column catalogue (already localized). */
+const SPECIAL_LABEL_KEYS: Record<string, string> = {
+  location: 'list.columnLocation',
+  categoryId: 'list.columnCategory',
+  statusId: 'list.columnStatus',
+  revenue: 'list.columnRevenue',
+  employees: 'list.columnStaff',
+  healthScore: 'list.columnHealth',
+  updatedAt: 'list.columnUpdated',
+}
+
+function columnLabel(t: (k: string, f?: string) => string, key: ColumnKey): string {
+  const special = SPECIAL_LABEL_KEYS[key]
+  if (special) return t(special, key)
+  const def = EXPORT_FIELDS.find((f) => f.key === key)
+  return t(`export.col.${key}`, def?.label ?? key)
+}
+
+/** Display value for one export field of a record — mirrors what export shows, localized. */
+function detailValue(key: string, c: Company): string {
+  const def = EXPORT_FIELDS.find((f) => f.key === key)
+  if (!def) return '—'
+  if (key === 'password') return c.password ? '••••••••' : '—'
+  switch (key) {
+    case 'revenue': return c.revenue ? fmtMoney(c.revenue) : '—'
+    case 'employees': return num(c.employees)
+    case 'healthScore': return `${c.healthScore}/100`
+    case 'lat': return c.lat === null ? '—' : c.lat.toFixed(6)
+    case 'lng': return c.lng === null ? '—' : c.lng.toFixed(6)
+    case 'createdAt': return dateTime(c.createdAt)
+    case 'updatedAt': return dateTime(c.updatedAt)
+    case 'logo': return c.logo?.src ? (c.logo.caption || c.logo.name) : '—'
+    default: {
+      const value = def.read(c)
+      const text = value === null || value === undefined ? '' : String(value)
+      return text.trim() || '—'
+    }
+  }
+}
+
+export function Companies() {
+  const navigate = useNavigate()
+  const toast = useToast()
+  const t = useT()
+  const guard = useGuardedAction()
+  const { companies, categories, fieldDefs, archiveCompany, duplicateCompany, can } = useStore()
+  const [params, setParams] = useSearchParams()
+
+  const [q, setQ] = useState(params.get('q') ?? '')
+  const debouncedQ = useDebounced(q, 180)
+  const [cat, setCat] = useState('all')
+  const [status, setStatus] = useState('all')
+  const [importance, setImportance] = useState('all')
+  const [type, setType] = useState('all')
+  const [sort, setSort] = useState<SortKey>('updatedAt')
+  const [dir, setDir] = useState<'asc' | 'desc'>('desc')
+  const [view, setView] = useState<View>('table')
+  const [visibleColumns, setVisibleColumns] = useState<ColumnKey[]>(readColumns)
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  /* Route the registry's selection into the Import / Export screen, preselecting
+     these records and the chosen format — all formats stay available there. */
+  const startExport = (format: ExportFormat) => {
+    try { sessionStorage.setItem(EXPORT_SELECTION_KEY, JSON.stringify({ ids: selected, format })) } catch { /* private mode */ }
+    navigate('/import-export')
+  }
+
+  useEffect(() => {
+    try { localStorage.setItem(COLUMNS_KEY, JSON.stringify(visibleColumns)) } catch { /* private mode */ }
+  }, [visibleColumns])
+  const visibleSet = useMemo(() => new Set(visibleColumns), [visibleColumns])
+  /* Render in catalogue order regardless of the order the user toggled them in. */
+  const orderedColumns = useMemo(() => ALL_COLUMNS.filter((k) => visibleSet.has(k)), [visibleSet])
+  const toggleColumn = (key: ColumnKey) =>
+    setVisibleColumns((prev) => ALL_COLUMNS.filter((k) => {
+      const has = prev.includes(k)
+      return k === key ? !has : has
+    }))
+  const toggleGroup = (keys: ColumnKey[]) =>
+    setVisibleColumns((prev) => {
+      const hasAll = keys.every((k) => prev.includes(k))
+      const next = new Set(prev)
+      if (hasAll) keys.forEach((k) => next.delete(k))
+      else keys.forEach((k) => next.add(k))
+      return ALL_COLUMNS.filter((k) => next.has(k))
+    })
+  const columnOn = (key: ColumnKey) => visibleSet.has(key)
+  const colLabel = (key: ColumnKey) => columnLabel(t as (k: string, f?: string) => string, key)
+  /** One body cell per column — the seven originals keep their rich rendering;
+      every other catalogue field renders its export value, truncated, with the
+      password masked. */
+  const renderCell = (key: ColumnKey, c: Company) => {
+    switch (key) {
+      case 'categoryId': {
+        const category = categories.find((x) => x.id === c.categoryId)
+        return (
+          <td key={key} className="cell-meta cell-hide">
+            <span className="row t-xs t-muted gap-3">
+              <span style={{ width: 6, height: 6, borderRadius: 999, background: category?.color }} />
+              {categoryLabel(t, category)}
+            </span>
+          </td>
+        )
+      }
+      case 'location':
+        return <td key={key} className="cell-meta t-muted t-truncate" style={{ maxWidth: 160 }} title={`${c.city}, ${c.country}`}>{c.city}, {c.country}</td>
+      case 'statusId': {
+        const st = statuses.find((s) => s.id === c.statusId)
+        return (
+          <td key={key} className="cell-meta">
+            <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{t('status.' + st?.id, st?.name ?? '')}</Badge>
+          </td>
+        )
+      }
+      case 'revenue': return <td key={key} className="num t-num cell-hide">{money(c.revenue)}</td>
+      case 'employees': return <td key={key} className="num t-num t-muted cell-hide">{c.employees}</td>
+      case 'healthScore': return <td key={key} className="num cell-meta"><HealthRing score={c.healthScore} size={28} /></td>
+      case 'updatedAt': return <td key={key} className="t-xs t-muted cell-hide nowrap">{relative(c.updatedAt)}</td>
+      case 'logo': {
+        const src = c.logo?.src
+        return (
+          <td key={key} className="cell-meta">
+            {src ? <img className="cell-logo" src={src} alt={c.logo?.caption || c.logo?.name || 'logo'} loading="lazy" /> : '—'}
+          </td>
+        )
+      }
+      default: {
+        const value = detailValue(key, c)
+        return <td key={key} className="cell-meta t-muted t-truncate cell-hide" style={{ maxWidth: 200 }} title={value}>{value}</td>
+      }
+    }
+  }
+  const [selected, setSelected] = useState<string[]>([])
+  const [loading, setLoading] = useState(true)
+  const [formOpen, setFormOpen] = useState(params.get('new') === '1')
+  const [editing, setEditing] = useState<Company | null>(null)
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setLoading(false), 420)
+    return () => window.clearTimeout(t)
+  }, [])
+
+  useEffect(() => {
+    if (params.get('new') === '1') {
+      setFormOpen(true)
+      params.delete('new')
+      setParams(params, { replace: true })
+    }
+  }, [params, setParams])
+
+  const rows = useMemo(() => {
+    const needle = debouncedQ.trim().toLowerCase()
+    let out = companies.filter((c) => !c.archived)
+    if (needle) {
+      out = out.filter((c) =>
+        [c.name, c.city, c.country, c.email, c.description, ...c.tags]
+          .join(' ')
+          .toLowerCase()
+          .includes(needle),
+      )
+    }
+    if (cat !== 'all') out = out.filter((c) => c.categoryId === cat)
+    if (status !== 'all') out = out.filter((c) => c.statusId === status)
+    if (importance !== 'all') out = out.filter((c) => c.importance === importance)
+    if (type !== 'all') out = out.filter((c) => c.type === type)
+    const factor = dir === 'asc' ? 1 : -1
+    out = [...out].sort((a, b) => {
+      switch (sort) {
+        case 'name': return a.name.localeCompare(b.name) * factor
+        case 'revenue': return (a.revenue - b.revenue) * factor
+        case 'employees': return (a.employees - b.employees) * factor
+        case 'healthScore': return (a.healthScore - b.healthScore) * factor
+        default: return a.updatedAt.localeCompare(b.updatedAt) * factor
+      }
+    })
+    return out
+  }, [companies, debouncedQ, cat, status, importance, type, sort, dir])
+
+  const toggleSort = (key: SortKey) => {
+    if (sort === key) setDir(dir === 'asc' ? 'desc' : 'asc')
+    else { setSort(key); setDir('desc') }
+  }
+
+  const colSpan = 3 + orderedColumns.length
+  const allSelected = rows.length > 0 && selected.length === rows.length
+  /* Property filters read the LIVE field definitions — editing an option list
+     in the field editor updates this filter (and every other screen) at once. */
+  const importanceOptions = useMemo(
+    () => selectOptionsFor(fieldDefs, 'importance')
+      ?? [...new Set(companies.map((c) => c.importance).filter(Boolean))].sort(),
+    [fieldDefs, companies],
+  )
+  const typeOptions = useMemo(
+    () => selectOptionsFor(fieldDefs, 'type')
+      ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
+    [fieldDefs, companies],
+  )
+  const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all'
+
+  const clearFilters = () => { setQ(''); setCat('all'); setStatus('all'); setImportance('all'); setType('all') }
+
+  const [bulkArchiveOpen, setBulkArchiveOpen] = useState(false)
+  const bulkArchive = () => {
+    selected.forEach(archiveCompany)
+    toast(`${selected.length} record${selected.length === 1 ? '' : 's'} moved to archive`)
+    setSelected([])
+    setBulkArchiveOpen(false)
+  }
+
+  const SortHead = ({ field, children, className }: { field: SortKey; children: React.ReactNode; className?: string }) => (
+    <th className={className}>
+      <button className={clsx('th-sort', sort === field && 'is-active')} onClick={() => toggleSort(field)}>
+        {children}
+        <Icon name={sort === field && dir === 'asc' ? 'chevronUp' : 'chevronDown'} size={11} />
+      </button>
+    </th>
+  )
+
+  return (
+    <main className="page">
+      <PageHeader
+        eyebrow={t('nav.companies')}
+        title={t('list.title')}
+        description={t('common.showing', { n: rows.length, total: companies.filter((c) => !c.archived).length })}
+        actions={
+          <>
+            <Button variant="secondary" icon="upload" onClick={() => guard('data.import', () => navigate('/import-export'))}>{t('action.import')}</Button>
+            {/* Creation is gated by companies.create (G-2); roles without it get an explanation instead of a dead button. */}
+            <Button
+              variant="primary"
+              icon={can('companies.create') ? 'plus' : 'shield'}
+              onClick={() => guard('companies.create', () => { setEditing(null); setFormOpen(true) })}
+              title={can('companies.create') ? undefined : t('perm.denied', { code: 'companies.create' })}
+            >
+              {can('companies.create') ? t('action.newCompany') : t('perm.denied', { code: 'companies.create' })}
+            </Button>
+          </>
+        }
+      />
+
+      <Card flush>
+        <div className="toolbar">
+          <div className="search-field" style={{ flex: '1 1 260px', maxWidth: 380 }}>
+            <Icon name="search" size={14} />
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder={t('header.search')}
+              aria-label={t('list.search')}
+            />
+            {q && <IconButton name="x" label={t('action.clear')} size={13} onClick={() => setQ('')} />}
+          </div>
+          <select className="select select--sm" value={cat} onChange={(e) => setCat(e.target.value)} aria-label={t('common.category')} style={{ width: 'auto' }}>
+            <option value="all">{t('map.allCategories')}</option>
+            {categories.map((c) => <option key={c.id} value={c.id}>{categoryLabel(t, c)}</option>)}
+          </select>
+          <select className="select select--sm" value={status} onChange={(e) => setStatus(e.target.value)} aria-label={t('common.status')} style={{ width: 'auto' }}>
+            <option value="all">{t('common.all')}</option>
+            {statusChoices(fieldDefs, statuses, t).map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+          </select>
+          <select className="select select--sm" value={importance} onChange={(e) => setImportance(e.target.value)} aria-label={t('io.attrImportance', 'Importance')} style={{ width: 'auto' }}>
+            <option value="all">{t('filter.allImportance', 'All importance')}</option>
+            {importanceOptions.map((v) => <option key={v} value={v}>{t(`importance.${v}`, v)}</option>)}
+          </select>
+          <select className="select select--sm" value={type} onChange={(e) => setType(e.target.value)} aria-label={t('io.attrType', 'Type')} style={{ width: 'auto' }}>
+            <option value="all">{t('filter.allType', 'All types')}</option>
+            {typeOptions.map((v) => <option key={v} value={v}>{t(`type.${v}`, v)}</option>)}
+          </select>
+          {hasFilters && (
+            <Button size="sm" variant="ghost" icon="x" onClick={clearFilters}>{t('action.clear')}</Button>
+          )}
+          <Menu
+            trigger={(p) => (
+              <button className="btn btn--secondary btn--sm" type="button" {...p} title={t('list.columns', 'Company columns')}>
+                <Icon name="list" size={14} />
+                {t('list.columns', 'Company columns')}
+                <span className="t-num t-2xs t-subtle">{orderedColumns.length}/{ALL_COLUMNS.length}</span>
+              </button>
+            )}
+          >
+            {() => (
+              <>
+                <div className="menu__label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--sp-3)' }}>
+                  <span>{t('list.columns', 'Company columns')}</span>
+                  <span className="row gap-2">
+                    <button type="button" className="export-fields__all" onClick={() => setVisibleColumns([...ALL_COLUMNS])}>{t('io.groupAll', 'All')}</button>
+                    <button type="button" className="export-fields__all" onClick={() => setVisibleColumns([])}>{t('io.groupNone', 'None')}</button>
+                  </span>
+                </div>
+                <div className="columns-menu">
+                  {COLUMN_GROUPS.map((group) => {
+                    const allOn = group.keys.every((k) => columnOn(k))
+                    return (
+                      <div key={group.name} className="export-fields__group">
+                        <div className="export-fields__head">
+                          <span>{t(`export.group.${group.name.toLowerCase()}`, group.name)}</span>
+                          <button type="button" className="export-fields__all" onClick={() => toggleGroup(group.keys)}>
+                            {allOn ? t('io.groupNone', 'None') : t('io.groupAll', 'All')}
+                          </button>
+                        </div>
+                        {group.keys.map((key) => (
+                          <label key={key} className="menu__item export-fields__row" data-on={columnOn(key)} style={{ cursor: 'pointer' }}>
+                            <input type="checkbox" checked={columnOn(key)} onChange={() => toggleColumn(key)} />
+                            <span>
+                              {colLabel(key)}
+                              {key === 'password' && <Icon name="shield" size={10} style={{ marginInlineStart: 6, verticalAlign: '-1px', color: 'var(--fg-subtle)' }} />}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    )
+                  })}
+                </div>
+              </>
+            )}
+          </Menu>
+          <span className="spacer" />
+          <Segmented
+            ariaLabel={t('list.layout')}
+            value={view}
+            onChange={setView}
+            options={[{ value: 'table', label: t('list.viewTable'), icon: 'list' }, { value: 'cards', label: t('list.viewCards'), icon: 'grid' }]}
+          />
+        </div>
+
+        {selected.length > 0 && (
+          <div className="bulk-bar">
+            <span className="t-sm"><strong>{selected.length}</strong> {t('list.selectedCount', 'selected')}</span>
+            <Menu
+              align="start"
+              trigger={(p) => (
+                <button className="btn btn--secondary btn--sm" {...p}>
+                  <Icon name="download" size={15} />
+                  {t('list.export')}
+                  <Icon name="chevronDown" size={13} style={{ color: 'var(--fg-subtle)' }} />
+                </button>
+              )}
+            >
+              {(close) => (
+                <>
+                  <div className="menu__label">{t('list.exportFormat', 'Export format')} — {selected.length}</div>
+                  {EXPORT_FORMAT_CHOICES.map((f) => (
+                    <button key={f.id} className="menu__item" onClick={() => { close(); startExport(f.id) }}>
+                      <Icon name={f.icon} size={14} />
+                      <span className="flex-1">{f.label}</span>
+                    </button>
+                  ))}
+                </>
+              )}
+            </Menu>
+            <Button size="sm" variant="secondary" icon="copy" onClick={() => { selected.forEach(duplicateCompany); toast(t('list.duplicated', 'Records duplicated')); setSelected([]) }}>{t('action.duplicate')}</Button>
+            <Button size="sm" variant="danger" icon="archive" onClick={() => setBulkArchiveOpen(true)}>{t('action.archive')}</Button>
+            <Button size="sm" variant="ghost" onClick={() => setSelected([])}>{t('action.cancel')}</Button>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="p-5 stack-3">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="row gap-4">
+                <Skeleton w={22} h={22} />
+                <Skeleton w="26%" />
+                <Skeleton w="14%" />
+                <Skeleton w="10%" />
+                <Skeleton w="20%" />
+              </div>
+            ))}
+          </div>
+        ) : rows.length === 0 ? (
+          <EmptyState
+            icon={hasFilters ? 'search' : 'building'}
+            title={hasFilters ? t('map.noResults') : t('list.empty')}
+            text={hasFilters ? t('action.clearFilters') : t('list.description')}
+            action={
+              hasFilters
+                ? <Button variant="secondary" onClick={clearFilters}>{t('action.clearFilters')}</Button>
+                : <Button variant="primary" icon="plus" onClick={() => guard('companies.create', () => setFormOpen(true))}>{t('action.createCompany')}</Button>
+            }
+          />
+        ) : view === 'table' ? (
+          <div className="table-wrap">
+            <table className="table table--cards">
+              <thead>
+                <tr>
+                  <th style={{ width: 36 }}>
+                    <input
+                      type="checkbox"
+                      className="checkbox"
+                      checked={allSelected}
+                      aria-label={t('common.all')}
+                      onChange={(e) => setSelected(e.target.checked ? rows.map((r) => r.id) : [])}
+                    />
+                  </th>
+                  <SortHead field="name" key="name">{t('list.columnCompany')}</SortHead>
+                  {orderedColumns.map((key) => {
+                    if (key === 'revenue') return <SortHead key={key} field="revenue" className="num">{colLabel(key)}</SortHead>
+                    if (key === 'employees') return <SortHead key={key} field="employees" className="num">{colLabel(key)}</SortHead>
+                    if (key === 'healthScore') return <SortHead key={key} field="healthScore" className="num">{colLabel(key)}</SortHead>
+                    if (key === 'updatedAt') return <SortHead key={key} field="updatedAt">{colLabel(key)}</SortHead>
+                    return <th key={key}>{colLabel(key)}</th>
+                  })}
+                  <th style={{ width: 76 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((c) => {
+                  const isSel = selected.includes(c.id)
+                  return (
+                    <Fragment key={c.id}>
+                    <tr className={clsx('is-clickable', isSel && 'is-selected')} onClick={() => navigate(`/companies/${c.id}`)}>
+                      <td className="cell-check" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          className="checkbox"
+                          checked={isSel}
+                          aria-label={t('list.selectRow', { name: c.name })}
+                          onChange={(e) =>
+                            setSelected(e.target.checked ? [...selected, c.id] : selected.filter((id) => id !== c.id))
+                          }
+                        />
+                      </td>
+                      <td className="cell-head">
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxWidth: 240 }}>
+                          <span className="t-truncate" style={{ fontWeight: 550, color: 'var(--fg)' }}>{c.name}</span>
+                          <span className="t-xs t-subtle t-truncate">{c.tags.slice(0, 3).join(' · ') || c.email}</span>
+                        </div>
+                      </td>
+                      {orderedColumns.map((key) => renderCell(key, c))}
+                      <td className="cell-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="icon-btn registry-expand"
+                          data-open={expandedId === c.id || undefined}
+                          aria-expanded={expandedId === c.id}
+                          aria-label={t('list.toggleDetails', 'Toggle full details')}
+                          onClick={() => setExpandedId((prev) => (prev === c.id ? null : c.id))}
+                        >
+                          <Icon name="chevronDown" size={14} />
+                        </button>
+                        <Menu
+                          trigger={(p) => <IconButton name="more" label={t('action.select')} {...p} />}
+                        >
+                          {(close) => (
+                            <>
+                              <button className="menu__item" onClick={() => { close(); navigate(`/companies/${c.id}`) }}>
+                                <Icon name="eye" size={14} /> {t('action.view')}
+                              </button>
+                              <button className="menu__item" onClick={() => { close(); setEditing(c); setFormOpen(true) }}>
+                                <Icon name="edit" size={14} /> {t('action.edit')}
+                              </button>
+                              <button className="menu__item" onClick={() => { close(); navigate(`/map?focus=${c.id}`) }}>
+                                <Icon name="pin" size={14} /> {t('nav.map')}
+                              </button>
+                              <button className="menu__item" onClick={() => { close(); duplicateCompany(c.id); toast('Record duplicated') }}>
+                                <Icon name="copy" size={14} /> {t('action.duplicate')}
+                              </button>
+                              <div className="menu__sep" />
+                              <button className="menu__item menu__item--danger" onClick={() => { close(); archiveCompany(c.id); toast(t('details.archived', { name: c.name })) }}>
+                                <Icon name="archive" size={14} /> {t('action.archive')}
+                              </button>
+                            </>
+                          )}
+                        </Menu>
+                      </td>
+                    </tr>
+                    {expandedId === c.id && (
+                      <tr className="detail-row">
+                        <td colSpan={colSpan}>
+                          <div className="registry-detail">
+                            <div className="registry-detail__head">
+                              <span className="t-2xs t-subtle">{t('list.fullDetails', 'Full details')} — {c.name}</span>
+                              <button type="button" className="export-fields__all" onClick={() => navigate(`/companies/${c.id}`)}>
+                                {t('list.fullRecord', 'Open full record')} →
+                              </button>
+                            </div>
+                            <dl className="registry-detail__grid">
+                              {EXPORT_FIELDS.map((f) => {
+                                const value = detailValue(f.key, c)
+                                return (
+                                  <div key={f.key} className="registry-detail__item">
+                                    <dt>{t(`export.col.${f.key}`, f.label)}</dt>
+                                    <dd title={value}>{value}</dd>
+                                  </div>
+                                )
+                              })}
+                            </dl>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="card-grid">
+            {rows.map((c) => {
+              const category = categories.find((x) => x.id === c.categoryId)
+              const st = statuses.find((s) => s.id === c.statusId)
+              return (
+                <button key={c.id} className="company-card" onClick={() => navigate(`/companies/${c.id}`)}>
+                  <div className="row-between" style={{ marginBottom: 10 }}>
+                    <span className="company-card__mark" style={{ background: `color-mix(in oklab, ${category?.color} 18%, transparent)`, color: category?.color }}>
+                      <Icon name={category?.icon as 'building'} size={15} />
+                    </span>
+                    <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{t('status.' + st?.id, st?.name ?? '')}</Badge>
+                  </div>
+                  <div className="t-sm" style={{ fontWeight: 600, color: 'var(--fg)' }}>{c.name}</div>
+                  <div className="t-xs t-subtle mt-1">{c.city}, {c.country}</div>
+                  <div className="row-between" style={{ marginTop: 14 }}>
+                    <div>
+                      <div className="t-2xs t-subtle">{t('field.revenue')}</div>
+                      <div className="t-sm t-num fw-600">{money(c.revenue)}</div>
+                    </div>
+                    <div>
+                      <div className="t-2xs t-subtle">{t('field.employees')}</div>
+                      <div className="t-sm t-num fw-600">{c.employees}</div>
+                    </div>
+                    <HealthRing score={c.healthScore} size={34} />
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {!loading && rows.length > 0 && (
+          <div className="table-foot">
+            <span className="t-xs t-subtle">{rows.length === 1 ? t('list.showingOne', { n: rows.length }) : t('list.showingMany', { n: rows.length })}</span>
+            <span className="spacer" />
+            <span className="t-xs t-subtle">{t('list.sortedBy', { sort: SORT_LABEL_KEY[sort] ? t(SORT_LABEL_KEY[sort]) : sort, dir: t(dir === 'asc' ? 'list.sortAsc' : 'list.sortDesc') })}</span>
+          </div>
+        )}
+      </Card>
+
+      <ConfirmDialog
+        open={bulkArchiveOpen}
+        title={t('list.bulkArchiveTitle', 'Archive selected records?')}
+        body={t('list.bulkArchiveBody', '{n} records will be moved to the archive. You can restore them from the Archive screen at any time.').replace('{n}', String(selected.length))}
+        confirmLabel={t('action.archive')}
+        tone="danger"
+        onConfirm={bulkArchive}
+        onCancel={() => setBulkArchiveOpen(false)}
+      />
+
+      <CompanyForm
+        open={formOpen}
+        company={editing}
+        onClose={() => { setFormOpen(false); setEditing(null) }}
+      />
+    </main>
+  )
+}
