@@ -1,14 +1,20 @@
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { profileMiddleware } from './scripts/profile-store'
+import { liveEventsMiddleware } from './scripts/live-events'
+import { mapStoreMiddleware } from './scripts/map-store'
 
 /** Serves the project data file (`data/profile.json`) under /api/profile. */
 const profileStore = (): Plugin => ({
   name: 'geocorp-profile-store',
   configureServer(server) {
+    server.middlewares.use(liveEventsMiddleware())
+    server.middlewares.use(mapStoreMiddleware(server.config.root))
     server.middlewares.use(profileMiddleware(server.config.root))
   },
   configurePreviewServer(server) {
+    server.middlewares.use(liveEventsMiddleware())
+    server.middlewares.use(mapStoreMiddleware(server.config.root))
     server.middlewares.use(profileMiddleware(server.config.root))
   },
 })
@@ -27,7 +33,7 @@ export default defineConfig({
     strictPort: true,
     allowedHosts: true,
     hmr: false,
-    watch: { usePolling: true, interval: 400 },
+    watch: { usePolling: true, interval: 400, ignored: ['**/data/**'] },
   },
   preview: { host: '0.0.0.0', port: 4173, allowedHosts: true },
 })

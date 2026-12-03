@@ -17,7 +17,7 @@ import {
 import {
   DOWNLOAD_SOURCES, RASTER_EVENT, countRegionTiles, downloadRegion, estimateRegionBytes,
   getActiveRasterId, hiddenBundledCount, listLayers, importMbtiles, importMbtilesByReference, pickDeviceLayer, reconnectLayerFile, removeLayer, restoreBundledLayers, resumeDownload, saveMapDurable,
-  storageInfo,
+  storageInfo, importToDeviceDisk, deviceDiskInfo, requestPersistentStorage,
   type RasterLayer,
 } from '../lib/rasterLayers'
 import {
@@ -80,7 +80,10 @@ export function OfflineMaps() {
   const resumeRef = useRef<AbortController | null>(null)
   const [resuming, setResuming] = useState<{ id: string; done: number; total: number } | null>(null)
   const [importing, setImporting] = useState<{ done: number; total: number; bytes?: number; bytesTotal?: number } | null>(null)
-  const [storage, setStorage] = useState<{ usage: number | null; quota: number | null } | null>(null)
+  const [storage, setStorage] = useState<{ usage: number | null; quota: number | null; persisted?: boolean | null } | null>(null)
+  /* Device disk behind the local GeoCorp server (null = no server, e.g. a static deploy). */
+  const [disk, setDisk] = useState<{ total: number; free: number; mapBytes: number; mapCount: number } | null>(null)
+  const diskFileRef = useRef<HTMLInputElement>(null)
   const [vectorLayers, setVectorLayers] = useState<VectorOverlayLayer[]>([])
   const [vectorBusy, setVectorBusy] = useState(false)
   const vectorFileRef = useRef<HTMLInputElement>(null)
@@ -103,6 +106,7 @@ export function OfflineMaps() {
       void listLayers().then((l) => { if (alive) setRasterLayers(l) }).catch(() => { if (alive) setRasterLayers([]) })
       setRasterActiveId(getActiveRasterId())
       void storageInfo().then((s) => { if (alive) setStorage(s) }).catch(() => {})
+      void deviceDiskInfo().then((d) => { if (alive) setDisk(d) }).catch(() => {})
     }
     const syncVector = () => {
       void listVectorLayers().then((l) => { if (alive) setVectorLayers(l) }).catch(() => { if (alive) setVectorLayers([]) })
@@ -254,6 +258,35 @@ export function OfflineMaps() {
       setRasterBusy(false)
       setImporting(null)
     }
+  }
+
+  /* Save the pack on the DEVICE DISK through the local server: no browser
+     quota (only the disk's free space limits it) and every device on the
+     network gets the map at once. */
+  const diskImport = async (file: File) => {
+    setStorageBlocked(null)
+    setRasterBusy(true)
+    setImporting({ done: 0, total: 0, bytes: 0, bytesTotal: file.size })
+    try {
+      const layer = await importToDeviceDisk(file, (done, total, bytes, bytesTotal) => setImporting({ done, total, bytes, bytesTotal }))
+      activateRaster(layer, rasterLayers)
+      toast(t('raster.diskSaved', 'Map saved on the device disk — available on every device connected to this server'))
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('raster.importFailed', 'The MBTiles archive could not be read'), 'error')
+    } finally {
+      setRasterBusy(false)
+      setImporting(null)
+      if (diskFileRef.current) diskFileRef.current.value = ''
+    }
+  }
+
+  const makePersistent = async () => {
+    const granted = await requestPersistentStorage().catch(() => false)
+    const s = await storageInfo().catch(() => null)
+    if (s) setStorage(s)
+    toast(granted
+      ? t('raster.persistGranted', 'Storage is now permanent — the browser will not clear it, and it may allow more space')
+      : t('raster.persistDenied', 'The browser declined permanent storage. Install the app or bookmark it, then try again — or save large maps on the device disk.'), granted ? 'success' : 'warning')
   }
 
   /* Re-bind a referenced layer to its source file (after a restart, a moved
@@ -522,6 +555,18 @@ export function OfflineMaps() {
               {t('raster.selectDevice', 'Open MBTiles without copying')}
             </Button>
             <Button size="sm" variant="secondary" icon="download" onClick={() => setDownloadOpen(true)}>{t('raster.downloadRegion', 'Download region…')}</Button>
+            {disk && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="backup"
+                loading={rasterBusy}
+                onClick={() => diskFileRef.current?.click()}
+                title={t('raster.diskSaveHint', 'Stores the map file on this computer’s disk through the GeoCorp server — limited only by free disk space ({free} free), and shared with every device on the network.').replace('{free}', formatBytes(disk.free))}
+              >
+                {t('raster.diskSave', 'Save to device disk')}
+              </Button>
+            )}
             <Button size="sm" variant="primary" icon="upload" loading={rasterBusy} onClick={() => rasterFileRef.current?.click()}>{t('raster.import', 'Import from Device')}</Button>
           </>
         }
@@ -562,6 +607,7 @@ export function OfflineMaps() {
                   {l.name}{' '}
                   {onMap && <Badge tone="success" dot>{t('maps.active', 'active')}</Badge>}{' '}
                   {l.source === 'streaming' && <Badge tone="info" dot>{t('raster.streaming', 'Online · streaming')}</Badge>}{' '}
+                  {l.source === 'server' && <Badge tone="success" dot>{t('raster.onDisk', 'Device disk · shared')}</Badge>}{' '}
                   {l.source === 'file' && (
                     <Badge tone={l.needsFile ? 'warning' : 'info'} dot>
                       {l.needsFile
@@ -673,6 +719,17 @@ export function OfflineMaps() {
             if (file) void importRaster(file)
           }}
         />
+        <input
+          ref={diskFileRef}
+          type="file"
+          hidden
+          accept=".mbtiles,.pmtiles,.gpkg,.sqlite,.db,application/x-sqlite3"
+          aria-label={t('raster.diskSave', 'Save to device disk')}
+          onChange={(e) => {
+            const file = e.target.files?.[0]
+            if (file) void diskImport(file)
+          }}
+        />
         {/* Re-pick the source file of a referenced ('file') layer — the lib
             verifies the name + size match the stored record. */}
         <input
@@ -768,6 +825,34 @@ export function OfflineMaps() {
               <span style={{ width: `${Math.min(100, (storage.usage / storage.quota) * 100)}%` }} />
             </div>
           ) : null}
+          <p className="t-2xs t-subtle" style={{ lineHeight: 1.6, margin: 0 }}>
+            {t('raster.quotaExplain', 'The browser decides this limit itself from the free space on the disk — a website cannot raise it. Making storage permanent can raise it; for bigger maps use “Save to device disk” (no browser limit) or “Open MBTiles without copying”.')}
+          </p>
+          {storage?.persisted === false && (
+            <div>
+              <Button size="sm" variant="secondary" icon="check" onClick={() => void makePersistent()}>{t('raster.persist', 'Make storage permanent')}</Button>
+            </div>
+          )}
+          {storage?.persisted === true && (
+            <span className="t-2xs t-subtle">✓ {t('raster.persisted', 'Permanent storage granted — the browser will not evict this data')}</span>
+          )}
+          {disk && (
+            <>
+              <div className="row-between" style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-3)' }}>
+                <span className="t-xs t-subtle">{t('raster.diskTitle', 'Device disk (GeoCorp server)')}</span>
+                <span className="t-sm t-num fw-600">
+                  {formatBytes(disk.free)} <span className="t-2xs t-subtle">{t('raster.diskFreeOf', 'free of {total}').replace('{total}', formatBytes(disk.total))}</span>
+                </span>
+              </div>
+              <div className="usage-bar" role="img" aria-label={t('raster.diskTitle', 'Device disk (GeoCorp server)')}>
+                <span style={{ width: `${Math.min(100, ((disk.total - disk.free) / Math.max(1, disk.total)) * 100)}%` }} />
+              </div>
+              <div className="row-between">
+                <span className="t-xs t-subtle">{t('raster.diskMaps', 'Maps on the device disk')}</span>
+                <span className="t-sm t-num fw-600">{disk.mapCount} · {formatBytes(disk.mapBytes)}</span>
+              </div>
+            </>
+          )}
           <div className="row-between">
             <span className="t-xs t-subtle">{t('raster.storagePacks', 'Offline map packs')}</span>
             <span className="t-sm t-num fw-600">
@@ -948,6 +1033,18 @@ export function OfflineMaps() {
                 : t('raster.storageBlockedBody', 'A whole MBTiles pack of this size needs more free browser storage than is currently available. Use one of these instead:')}
             </p>
             <div className="stack gap-2">
+              {storageBlocked.file && disk && (
+                <button
+                  className="stack"
+                  style={{ gap: 0, textAlign: 'start', padding: 'var(--sp-3)', border: '1px solid var(--accent, var(--line))', borderRadius: 'var(--r-md)', background: 'var(--bg-inset)' }}
+                  onClick={() => void diskImport(storageBlocked.file as File)}
+                >
+                  <strong className="t-sm">{t('raster.diskSave', 'Save to device disk')}</strong>
+                  <span className="t-2xs t-subtle" style={{ display: 'block', marginTop: 2 }}>
+                    {t('raster.diskSaveHint', 'Stores the map file on this computer’s disk through the GeoCorp server — limited only by free disk space ({free} free), and shared with every device on the network.').replace('{free}', formatBytes(disk.free))}
+                  </span>
+                </button>
+              )}
               {storageBlocked.file && (
                 <button
                   className="stack"

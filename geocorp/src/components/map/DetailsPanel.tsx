@@ -15,7 +15,7 @@ import { money, num, relative } from '../../lib/format'
 import type { Company, Category, StatusDef } from '../../lib/types'
 import { formatCoord } from '../../lib/normalize'
 import { PhotoManager } from '../PhotoManager'
-import { useT } from '../../lib/i18n'
+import { currentLang, useT } from '../../lib/i18n'
 
 /**
  * Right-hand company details panel.
@@ -66,7 +66,8 @@ export function DetailsPanel({
     updateCompany(company.id, { [def.key]: value } as Partial<Company>)
   }
 
-  const renderValue = (def: CustomFieldDef, value: unknown) => formatFieldValue(def, value as never)
+  const renderValue = (def: CustomFieldDef, value: unknown) =>
+    formatFieldValue(def, value as never, (k, f) => t(k, f), currentLang() === 'ar' ? 'ar-EG' : 'en-GB')
 
   return (
     <aside className="details-panel" aria-label={company.name}>
@@ -294,7 +295,7 @@ export function DetailsPanel({
             </div>
             {!online && (
               <p className="dp-offline">
-                <Icon name="cloudOff" size={12} /> t('details.offlineQueue')
+                <Icon name="cloudOff" size={12} /> {t('details.offlineQueue')}
               </p>
             )}
           </section>

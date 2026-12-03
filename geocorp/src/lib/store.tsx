@@ -15,6 +15,7 @@ import { normalizeCompany, registerCategoryId, unregisterCategoryId } from './no
 import { markCategoryCustomized, unmarkCategoryCustomized } from './categoryLabels'
 import {
   SEED_FIELD_DEFS,
+  EXTRA_BUILTINS,
   moveField,
   type CustomFieldDef,
   type FieldDraft,
@@ -54,7 +55,8 @@ import { recordAudit, readAudit, subscribeAudit, type AuditEntry } from './audit
 import { currentLang, translate } from './i18n'
 import { applyUiOverrides, pruneOverrides, type UiOverrides, type ElementStyleOverride } from './uiOverrides'
 import { PROFILE_KEYS, scheduleProfileSave } from './profileFile'
-import { mergeServerCompanies, pullServerChanges, pushServerChanges } from './serverSync'
+import { applyServerDeletions, mergeServerCompanies, pullServerChanges, pushServerChanges, pushTombstones, queueTombstones } from './serverSync'
+import { getSyncRev } from './profileFile'
 import { PROFILE_FLUSHED_EVENT, RASTER_EVENT } from './events'
 import { browserStoreSet } from './browserStore'
 import { DEFAULT_SECTIONS, type FormSectionDef } from './customFields'
@@ -214,13 +216,38 @@ const FIELD_KEY = PROFILE_KEYS.fields
  * user adds in the Add Company panel must be there after a reload, and must
  * follow the same storage rules as the records themselves.
  */
+/** Built-ins shipped after a list was saved are appended ONCE per device
+ *  (remembered in OFFERED_KEY), so a built-in the user later removes on
+ *  purpose is not resurrected on every load. */
+const OFFERED_KEY = 'geocorp.fields.extraOffered.v1'
+function withExtraBuiltins(defs: CustomFieldDef[]): CustomFieldDef[] {
+  let offered: string[] = []
+  try { offered = JSON.parse(localStorage.getItem(OFFERED_KEY) ?? '[]') as string[] } catch { offered = [] }
+  const have = new Set(defs.map((d) => d.id))
+  const haveKeys = new Set(defs.map((d) => d.key))
+  const add = EXTRA_BUILTINS.filter((d) => !have.has(d.id) && !haveKeys.has(d.key) && !offered.includes(d.id))
+  const mark = EXTRA_BUILTINS.map((d) => d.id)
+  try { localStorage.setItem(OFFERED_KEY, JSON.stringify(mark)) } catch { /* private mode */ }
+  if (!add.length) return defs
+  /* Insert next to related built-ins rather than at the very end. */
+  const out = [...defs]
+  const after: Record<string, string> = { region: 'governorate', tags: 'note', employees: 'registerCode', revenue: 'employees' }
+  for (const def of add) {
+    const anchor = out.findIndex((d) => d.key === after[def.key])
+    const copy = { ...def }
+    if (anchor >= 0) out.splice(anchor + 1, 0, copy)
+    else out.push(copy)
+  }
+  return out
+}
+
 function readFields(): CustomFieldDef[] {
   try {
     const raw = localStorage.getItem(FIELD_KEY)
     if (!raw) return SEED_FIELD_DEFS
     const parsed = JSON.parse(raw) as CustomFieldDef[]
     if (!Array.isArray(parsed) || !parsed.length) return SEED_FIELD_DEFS
-    return parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string')
+    return withExtraBuiltins(parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string'))
   } catch {
     return SEED_FIELD_DEFS
   }
@@ -795,6 +822,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const deleteCompany = useCallback((id: string) => {
     setCompanies((prev) => prev.filter((c) => c.id !== id))
+    /* Tell the server (and through it every other device) — queued so a
+       deletion made offline still propagates later. */
+    queueTombstones([id])
+    void pushTombstones()
   }, [])
 
   const duplicateCompany = useCallback((id: string) => {
@@ -908,20 +939,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * caller can keep the legacy simulated behaviour.
    */
   const syncInFlight = useRef(false)
+  const syncAgain = useRef(false)
   const runSync = useCallback(async (opts?: { push?: boolean }): Promise<{ ok: boolean }> => {
     /* Single-flight: the boot tick, the 30 s cadence, focus/online wakes and
        the manual button all coalesce into one in-progress sync. */
-    if (syncInFlight.current) return { ok: true }
+    if (syncInFlight.current) {
+      /* A change landed while we were syncing — run once more afterwards
+         so a live notification is never swallowed. */
+      syncAgain.current = true
+      return { ok: true }
+    }
     syncInFlight.current = true
     try {
+      await pushTombstones()
       const pulled = await pullServerChanges()
       let next = companiesRef.current
       if (pulled) {
         const { merged, changed } = mergeServerCompanies(next, pulled.companies)
-        if (changed) {
-          next = merged
-          setCompanies(merged)
-        }
+        if (changed) next = merged
+        const dropped = applyServerDeletions(next, pulled.deleted)
+        if (dropped.changed) next = dropped.merged
+        if (changed || dropped.changed) setCompanies(next)
         /* Meta written by another device since our cursor — adopt it wholesale. */
         for (const entry of pulled.meta) {
           try {
@@ -972,6 +1010,44 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return { ok: false }
     } finally {
       syncInFlight.current = false
+      if (syncAgain.current) {
+        syncAgain.current = false
+        window.setTimeout(() => { void runSyncRef.current?.({ push: false }) }, 0)
+      }
+    }
+  }, [])
+  const runSyncRef = useRef<typeof runSync | null>(null)
+  runSyncRef.current = runSync
+
+  /* Live updates from every device on the network: the server pushes a
+     notification the moment anything is saved or deleted, and this device
+     pulls right away — the map, lists and details update within a second.
+     EventSource reconnects by itself; the 30 s poll below stays as backup. */
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return
+    let source: EventSource | null = null
+    let timer: number | undefined
+    try {
+      source = new EventSource('/api/events')
+    } catch {
+      return
+    }
+    source.onmessage = (e) => {
+      let msg: { type?: string; rev?: number } = {}
+      try { msg = JSON.parse(e.data) } catch { return }
+      if (msg.type === 'maps') {
+        window.dispatchEvent(new Event(RASTER_EVENT))
+        return
+      }
+      if (msg.type !== 'records' && msg.type !== 'hello') return
+      /* Our own write echoes back with a rev we already hold — skip it. */
+      if (msg.type === 'records' && typeof msg.rev === 'number' && msg.rev <= getSyncRev()) return
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => { void runSyncRef.current?.({ push: false }) }, 120)
+    }
+    return () => {
+      window.clearTimeout(timer)
+      source?.close()
     }
   }, [])
 

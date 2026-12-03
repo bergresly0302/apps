@@ -178,6 +178,33 @@ async function main() {
   await m2.unmount()
 }
 
+/* 5 — editing shows EVERY field, including ones hidden from the create form
+   (asset class, data confidence…), and the newer built-ins (region, tags,
+   employees, revenue) carry the record's values. */
+{
+  const record = {
+    id: 'c-edit-1', name: 'Edit Me', city: 'Amman', country: 'JO', region: 'North', address: '', lat: 31.9, lng: 35.9,
+    categoryId: 'technology', statusId: 'active', phone: '', email: '', website: '', employees: 321, revenue: 4500000,
+    description: '', tags: ['red', 'blue'], contacts: [], formVersion: 3, syncState: 'synced',
+    updatedAt: '2026-12-01T00:00:00.000Z', createdAt: '2026-12-01T00:00:00.000Z', createdBy: 't', healthScore: 60,
+    photos: [], documents: [], recordVersion: 1, customFields: { asset_class: 'Leased' },
+    summary: '', governorate: '', port: '', ipAddress: '', username: '', password: '', importance: '', type: '', note: '',
+    number: '', serialNumber: '', registerCode: '',
+  }
+  const create = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  ok('all fields: hidden field NOT on the create form', !create.container.querySelector('#cf-asset-class'))
+  await create.unmount()
+  const edit = await mount(wrap(<Harness onCloseSpy={() => {}} company={record as never} />))
+  const q = (id: string) => edit.container.querySelector<HTMLInputElement>(`#${id}`)
+  ok('all fields: hidden field shown when editing', Boolean(q('cf-asset-class')))
+  ok('all fields: hidden field carries its value', q('cf-asset-class')?.value === 'Leased', String(q('cf-asset-class')?.value))
+  ok('all fields: region shown with value', q('cf-region')?.value === 'North', String(q('cf-region')?.value))
+  ok('all fields: employees shown with value', q('cf-employees')?.value === '321', String(q('cf-employees')?.value))
+  ok('all fields: revenue shown with value', q('cf-revenue')?.value === '4500000', String(q('cf-revenue')?.value))
+  ok('all fields: tags field present', Boolean(q('cf-tags')) || edit.container.textContent!.includes('red'))
+  await edit.unmount()
+}
+
 if (failed) {
   console.log(`\nFAIL cancel/interaction: ${failed} check(s)`)
   process.exitCode = 1

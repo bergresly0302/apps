@@ -462,7 +462,7 @@ console.log('9. display side: one side at a time, enabled-only, vector fallback'
   ok(getActiveRasterId() === null && !vis('cus-a'), 'disabling falls back to the vector basemap')
 }
 
-console.log('7. Open without copying — mbutil view schema, concurrent first paint, deep zoom')
+console.log('10. Open without copying — mbutil view schema, concurrent first paint, deep zoom')
 {
   /* Deduplicated MBTiles (tiles = VIEW over map + images) — mbutil/MapTiler/gdal
      write this; it used to fail with "The archive has no tiles table". */

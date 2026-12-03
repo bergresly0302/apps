@@ -45,7 +45,7 @@ export interface RasterLayer {
   /** Where the bytes live: bundled file in the app, an indexed pack in IndexedDB,
    *  a file referenced in place on disk ('file' — tiles read on demand, almost
    *  no browser storage), or streamed on demand from a URL template. */
-  source: 'bundled' | 'mbtiles' | 'streaming' | 'file'
+  source: 'bundled' | 'mbtiles' | 'streaming' | 'file' | 'server'
   attribution: string
   minZoom: number
   maxZoom: number
@@ -645,10 +645,13 @@ export const listLayers = async (): Promise<RasterLayer[]> => {
      minus the ones the user deleted on this device. */
   const hiddenStreaming = new Set(getHiddenStreaming())
   const streaming = (await listStreamingLayers()).filter((l) => !hiddenStreaming.has(l.id))
+  /* Packs stored on the device disk by the local server — shared with every
+     device on the network, limited only by free disk space. */
+  const onDisk = await listServerLayers()
   return applyKindOverrides([
     ...BUNDLED.filter((b) => !hidden.has(b.id)).map(({ url: _u, ...meta }) => meta),
     ...streaming,
-    ...imported.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    ...[...imported, ...onDisk].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
   ])
 }
 
@@ -656,6 +659,15 @@ export const getLayer = async (id: string): Promise<RasterLayer | null> =>
   (await listLayers()).find((l) => l.id === id) ?? null
 
 export const removeLayer = async (id: string) => {
+  if (isServerId(id)) {
+    const res = await fetch(`/api/maps/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null)
+    if (!res?.ok) throw new Error('The map could not be removed from the device disk — is the GeoCorp server running?')
+    openedFiles.delete(id)
+    pmtilesUrlOpen.delete(id)
+    serverListCache = null
+    try { window.dispatchEvent(new Event(RASTER_EVENT)) } catch { /* non-DOM */ }
+    return
+  }
   if (isBundledId(id)) {
     /* Built-in demo: tombstone it on this device + reclaim its tiles */
     try {
@@ -1377,6 +1389,149 @@ const sessionArchiveFor = (layer: RasterLayer): Promise<OpenedArchive | null> =>
     return buildOpened(file, layer)
   })
 
+/* ----------------- map packs on the DEVICE DISK (local server) ----------------- */
+const SERVER_PREFIX = 'disk-'
+const isServerId = (id: string) => id.startsWith(SERVER_PREFIX)
+const serverFileUrl = (id: string) => `/api/maps/${encodeURIComponent(id)}/file`
+let serverListCache: { at: number; layers: RasterLayer[] } | null = null
+
+/** Disk + map-store figures from the local server; null when there is none. */
+export const deviceDiskInfo = async (): Promise<{ total: number; free: number; mapBytes: number; mapCount: number } | null> => {
+  try {
+    const res = await fetch('/api/storage', { headers: { accept: 'application/json' } })
+    if (!res.ok) return null
+    const body = (await res.json()) as { ok?: boolean; disk?: { total: number; free: number } | null; maps?: { bytes: number; count: number } }
+    if (!body.ok || !body.disk) return null
+    return { total: body.disk.total, free: body.disk.free, mapBytes: body.maps?.bytes ?? 0, mapCount: body.maps?.count ?? 0 }
+  } catch {
+    return null
+  }
+}
+
+const listServerLayers = async (): Promise<RasterLayer[]> => {
+  if (serverListCache && Date.now() - serverListCache.at < 1500) return serverListCache.layers
+  try {
+    const res = await fetch('/api/maps', { headers: { accept: 'application/json' } })
+    if (!res.ok) return []
+    const body = (await res.json()) as { ok?: boolean; maps?: Record<string, unknown>[] }
+    const layers = (body.maps ?? [])
+      .filter((m) => typeof m.id === 'string' && isServerId(m.id as string))
+      .map((m) => ({ ...(m as unknown as RasterLayer), source: 'server' as const, builtin: false, stored: 0, size: Number(m.size ?? 0) }))
+    serverListCache = { at: Date.now(), layers }
+    return layers
+  } catch {
+    return []
+  }
+}
+
+const serverArchiveFor = (layer: RasterLayer): Promise<OpenedArchive | null> =>
+  cacheOpened(layer.id, async () => {
+    try {
+      const reader = await SqliteReader.open(await openUrlSource(serverFileUrl(layer.id)))
+      const opened = await openTilesTable(reader)
+      return {
+        file: new Blob(),
+        reader,
+        info: opened.info,
+        scheme: String(opened.meta.scheme ?? (layer as { scheme?: string }).scheme ?? 'tms').toLowerCase(),
+      }
+    } catch {
+      return null
+    }
+  })
+
+const pmtilesUrlOpen = new Map<string, Promise<PmtilesArchive>>()
+const pmtilesForUrl = (id: string): Promise<PmtilesArchive> => {
+  let p = pmtilesUrlOpen.get(id)
+  if (!p) {
+    p = openUrlSource(serverFileUrl(id)).then((src) => openPmtiles(src))
+    p.catch(() => pmtilesUrlOpen.delete(id))
+    pmtilesUrlOpen.set(id, p)
+  }
+  return p
+}
+
+/**
+ * Save a map pack on the DEVICE DISK through the local GeoCorp server.
+ *
+ * No browser quota applies — only the disk's free space — and the pack is
+ * immediately available on every device connected to this server. The file
+ * is validated locally first (raster tiles, readable index) so nothing
+ * useless is uploaded; the upload streams (multi-GB safe) and the server
+ * writes it atomically. Progress reports bytes sent.
+ */
+export const importToDeviceDisk = async (file: File, onProgress?: ImportProgress): Promise<RasterLayer> => {
+  const disk = await deviceDiskInfo()
+  if (!disk) throw new Error('Saving to the device disk needs the GeoCorp server (npm run dev / preview) — it is not reachable from this page.')
+  if (file.size > disk.free - 256 * 1024 * 1024) {
+    throw new Error(`Not enough free disk space: the file needs ${formatGb(file.size)}, ${formatGb(Math.max(0, disk.free))} is free.`)
+  }
+  /* Validate + collect metadata locally — exactly what the no-copy import checks. */
+  let fields: ReturnType<typeof archiveMeta>
+  let container: RasterLayer['container'] = 'mbtiles'
+  let scheme = 'tms'
+  let tileCount: number | undefined
+  const fallbackName = file.name.replace(/\.(mbtiles|gpkg|pmtiles)$/i, '') || 'Imported map'
+  if (await looksLikePmtiles(file)) {
+    const archive = await openPmtiles(blobSource(file))
+    const { header } = archive
+    if (header.tileType === 1 || header.tileType === 6) throw new Error('This PMTiles archive holds vector tiles — raster imagery packs only')
+    const meta = await archive.getMetadata()
+    const strings: Record<string, string> = { scheme: 'xyz', minzoom: String(header.minZoom), maxzoom: String(header.maxZoom) }
+    if (typeof meta.name === 'string') strings.name = meta.name
+    if (typeof meta.attribution === 'string') strings.attribution = meta.attribution
+    if (header.bounds.every(Number.isFinite)) strings.bounds = header.bounds.join(',')
+    if (header.center.every(Number.isFinite)) strings.center = header.center.join(',')
+    fields = archiveMeta(strings, fallbackName)
+    container = 'pmtiles'
+    scheme = 'xyz'
+    tileCount = header.numAddressedTiles || undefined
+  } else {
+    const reader = await SqliteReader.open(blobSource(file))
+    const opened = await openTilesTable(reader)
+    let first: TileRow | null = null
+    for await (const row of reader.locateTiles(opened.info)) { first = row; break }
+    if (!first) throw new Error('The archive contains no tiles')
+    if (!isRasterBytes(await reader.readBlob(first.loc))) throw new Error('This pack holds vector or unreadable tiles — raster imagery only (PNG/JPEG/WebP/GIF)')
+    fields = archiveMeta(opened.meta, fallbackName)
+    container = opened.container
+    scheme = String(opened.meta.scheme ?? 'tms').toLowerCase()
+  }
+  const id = `${SERVER_PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+  await uploadWithProgress(serverFileUrl(id), file, (sent) => onProgress?.(sent, file.size, sent, file.size))
+  const meta = { ...fields, container, scheme, tileCount, fileName: file.name, createdAt: new Date().toISOString() }
+  const res = await fetch(`/api/maps/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(meta) })
+  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
+  if (!res.ok || !body.ok) {
+    await fetch(`/api/maps/${id}`, { method: 'DELETE' }).catch(() => {})
+    throw new Error(body.error ?? `The server could not save the map (HTTP ${res.status})`)
+  }
+  serverListCache = null
+  try { window.dispatchEvent(new Event(RASTER_EVENT)) } catch { /* non-DOM */ }
+  return { ...(meta as unknown as RasterLayer), id, source: 'server', builtin: false, size: file.size, stored: 0 }
+}
+
+/** PUT a File with upload progress (XHR — fetch has no upload progress). */
+const uploadWithProgress = (url: string, file: File, onSent: (bytes: number) => void): Promise<void> =>
+  new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('PUT', url)
+    xhr.setRequestHeader('content-type', 'application/octet-stream')
+    xhr.upload.onprogress = (e) => onSent(e.loaded)
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) { onSent(file.size); resolve(); return }
+      let message = `Upload failed (HTTP ${xhr.status})`
+      try { message = (JSON.parse(xhr.responseText) as { error?: string }).error ?? message } catch { /* not JSON */ }
+      reject(new Error(message))
+    }
+    xhr.onerror = () => reject(new Error('The connection to the GeoCorp server was lost during the upload — nothing was saved. Try again.'))
+    xhr.onabort = () => reject(new Error('Upload cancelled — nothing was saved.'))
+    xhr.send(file)
+  })
+
+const formatGb = (bytes: number) =>
+  bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`
+
 /** One tile as raw bytes (XYZ y orientation; IndexedDB first, legacy SQLite fallback). */
 export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: number): Promise<Uint8Array | null> => {
   try {
@@ -1392,6 +1547,14 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
       if (!res.ok) return null
       const ab = await res.arrayBuffer()
       return new Uint8Array(ab)
+    }
+    if (layer.source === 'server') {
+      if (layer.container === 'pmtiles') return await (await pmtilesForUrl(layer.id)).getTile(z, x, y)
+      const opened = await serverArchiveFor(layer)
+      if (!opened) return null
+      const tmsY = opened.scheme === 'xyz' ? y : 2 ** z - 1 - y
+      const row = await opened.reader.locateTile(opened.info, z, x, tmsY)
+      return row ? await opened.reader.readBlob(row.loc) : null
     }
     if (layer.source === 'bundled') {
       const db = await layerDb(layer)

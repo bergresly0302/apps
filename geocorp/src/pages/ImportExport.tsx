@@ -22,6 +22,7 @@ import {
   type ExportOptions,
   EXPORT_SELECTION_KEY,
   type ParsedImport,
+  bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue,
 } from '../lib/dataExchange'
 import { categoryLabel } from '../lib/categoryLabels'
 import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
@@ -64,6 +65,10 @@ const BASE_TARGET_FIELDS = [
   { key: 'registerCode', label: 'Register code', required: false },
   { key: 'id', label: 'Record ID', required: false },
   { key: 'tags', label: 'Tags', required: false },
+  /* Files and grouped values — restored from an exported archive. */
+  { key: 'logo', label: 'Company logo', required: false },
+  { key: 'attachments', label: 'Attachments', required: false },
+  { key: 'customFields', label: 'Custom fields', required: false },
 ]
 
 /** The bundled sample, used when the user has no file to hand. */
@@ -158,7 +163,10 @@ export function ImportExport() {
   /* Custom fields are import targets too: `custom:<key>` in the mapping. */
   /* Targets are labelled in the interface language, the same as export columns. */
   const TARGET_FIELDS = [
-    ...BASE_TARGET_FIELDS.map((f) => ({ ...f, label: t(`export.col.${f.key}`, f.label) })),
+    ...BASE_TARGET_FIELDS.map((f) => ({
+      ...f,
+      label: f.key === 'attachments' ? t('export.attachmentsCol', f.label) : f.key === 'customFields' ? t('export.customFieldsCol', f.label) : t(`export.col.${f.key}`, f.label),
+    })),
     ...fieldDefs
       .filter((d) => d.target === 'custom' && !d.private)
       .map((d) => ({ key: `custom:${d.key}`, label: `${d.label} (${t('export.customSuffix', 'custom')})`, required: false })),
@@ -413,28 +421,39 @@ export function ImportExport() {
         ?? companies.find((c) => c.name.trim().toLowerCase() === (record.name ?? '').toLowerCase()
           && c.city.trim().toLowerCase() === (record.city ?? '').toLowerCase())
       /* Values destined for user-defined fields are collected separately so
-         they land in `customFields` rather than on an unknown column. A JSON
-         export stores them as one object — merge that too. */
-      const custom: Record<string, unknown> = {}
-      if (record.customFields) {
-        try {
-          const parsed = JSON.parse(record.customFields) as unknown
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) Object.assign(custom, parsed as Record<string, unknown>)
-        } catch { /* not JSON — ignore the blob */ }
-      }
+         they land in `customFields` rather than on an unknown column. The
+         grouped "Custom fields" column (JSON object, or key=value | key=value
+         from a table export) and per-field columns are both read, then
+         coerced back to typed values (numbers, yes/no, lists, option ids). */
+      const rawCustom: Record<string, unknown> = parseCustomFieldsCell(record.customFields)
       for (const [key, value] of Object.entries(record)) {
-        if (key.startsWith('custom:') && value !== '') custom[key.slice('custom:'.length)] = value
+        if (key.startsWith('custom:') && value !== '') rawCustom[key.slice('custom:'.length)] = value
       }
-      /* Images travel in the archive manifest keyed by the exported record id. */
-      let photos = refId && source?.photos?.[refId] ? source.photos[refId] : []
-      /* The manifest flags the company logo (images/home.*) — it restores as
-         the logo field, not as a gallery photo. */
-      const logoFromArchive = photos.find((p) => p.logo) ?? null
-      if (logoFromArchive) photos = photos.filter((p) => p !== logoFromArchive)
+      const custom: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(rawCustom)) {
+        const def = fieldDefs.find((d) => d.target === 'custom' && d.key === key)
+        if (def?.private) continue
+        const coerced = def ? coerceImportValue(def, value) : value
+        if (coerced !== undefined && coerced !== '') custom[key] = coerced
+      }
+      /* Files of this record from the archive: matched by Record ID, else by
+         name + city, else by the Attachments / logo cell paths. */
+      const bundle = bundleForRow(source, record)
+      let photos = bundle.photos
+      const logoFromArchive = bundle.logo
+      const documents = bundle.documents.map((d) => ({ ...d, kind: 'document' as const }))
+      for (const [key, list] of Object.entries(bundle.fields)) {
+        const def = fieldDefs.find((d) => d.target === 'custom' && d.key === key)
+        if (def?.private || !list.length) continue
+        const clean = list.map(({ primary: _p, logo: _l, ...f }) => f)
+        custom[key] = def && def.type !== 'logo' && clean.length > 1 ? clean : clean[0]
+      }
+      const importanceDef = fieldDefs.find((d) => d.key === 'importance')
+      const typeDef = fieldDefs.find((d) => d.key === 'type')
       const latNum = toNumberLoose(record.lat)
       const lngNum = toNumberLoose(record.lng)
       const tags = (record.tags ?? '')
-        .split(/[|,]/)
+        .split(/[|,،;]/)
         .map((s) => s.trim())
         .filter(Boolean)
       /* Rename the incoming attachments from the chosen field values once the
@@ -500,13 +519,14 @@ export function ImportExport() {
         username: record.username ?? '',
         port: record.port ?? '',
         password: record.password ?? '',
-        importance: record.importance ?? '',
-        type: record.type ?? '',
+        importance: importanceDef ? resolveOptionValue(importanceDef, record.importance ?? '') : record.importance ?? '',
+        type: typeDef ? resolveOptionValue(typeDef, record.type ?? '') : record.type ?? '',
         note: record.note ?? '',
         number: record.number ?? '',
         serialNumber: record.serialNumber ?? '',
         registerCode: record.registerCode ?? '',
         ...(Object.keys(custom).length ? { customFields: custom as Company['customFields'] } : {}),
+        ...(documents.length ? { documents } : {}),
         city: record.city,
         country: record.country ?? '',
         region: record.region ?? '',
@@ -524,9 +544,21 @@ export function ImportExport() {
         lng: lngNum !== null && Math.abs(lngNum) <= 180 ? lngNum : null,
       }
       if (existing && updateExisting) {
-        /* Merging photos only when the archive actually carries them avoids wiping
-           imagery already attached to the matched record. */
-        updateCompany(existing.id, photos.length ? { ...payload, photos: [...existing.photos, ...photos] } : payload)
+        /* Update only what the file actually carries: a column that was not
+           mapped must never blank the existing value. Files merge without
+           duplicates; custom fields merge key by key. */
+        const present = new Set(Object.values(mapping).filter(Boolean))
+        const ALWAYS = new Set(['name', 'primaryPhotoId', 'logo', 'documents', 'customFields'])
+        const partial = Object.fromEntries(Object.entries(payload).filter(([k]) => ALWAYS.has(k) || present.has(k))) as Partial<Company>
+        if (partial.customFields) partial.customFields = { ...existing.customFields, ...partial.customFields }
+        if (partial.documents) {
+          const have = new Set(existing.documents.map((d) => `${d.name}|${d.size ?? ''}`))
+          partial.documents = [...existing.documents, ...partial.documents.filter((d) => !have.has(`${d.name}|${d.size ?? ''}`))]
+        }
+        const haveSrc = new Set(existing.photos.map((p) => p.src))
+        const newPhotos = photos.filter((p) => !haveSrc.has(p.src))
+        if (!newPhotos.length) delete partial.primaryPhotoId
+        updateCompany(existing.id, newPhotos.length ? { ...partial, photos: [...existing.photos, ...newPhotos] } : partial)
         updated += 1
       } else {
         createCompany({ ...payload, photos }, { silent: true })

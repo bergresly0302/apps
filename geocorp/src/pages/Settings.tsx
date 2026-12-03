@@ -8,7 +8,7 @@ import { InterfaceEditor } from '../components/inspector/InterfaceEditor'
 import { NavigationEditor } from '../components/inspector/NavigationEditor'
 import { SectionManager } from '../components/SectionManager'
 import { flushProfile, getProfileStatus, onProfileStatus, PROFILE_KEYS } from '../lib/profileFile'
-import { requestPersistentStorage, storageInfo } from '../lib/rasterLayers'
+import { requestPersistentStorage, storageInfo, deviceDiskInfo } from '../lib/rasterLayers'
 
 type Section = 'appearance' | 'formLayout' | 'interface' | 'navigation' | 'organization' | 'offline' | 'notifications' | 'security' | 'about'
 
@@ -111,6 +111,9 @@ export function Settings() {
     setStorage((s) => ({ ...s, limit: pct ?? s.limit, usage: info.usage ?? 0, quota: info.quota ?? 0, persisted: info.persisted }))
   }
   useEffect(() => { void refreshStorageInfo() }, [])
+  /* Device disk behind the local GeoCorp server — maps saved there have no browser limit. */
+  const [disk, setDisk] = useState<{ total: number; free: number; mapBytes: number; mapCount: number } | null>(null)
+  useEffect(() => { void deviceDiskInfo().then(setDisk).catch(() => {}) }, [])
   const recordsBytes = Object.values(PROFILE_KEYS).reduce(
     (sum, key) => sum + (localStorage.getItem(key)?.length ?? 0),
     0,
@@ -571,6 +574,11 @@ export function Settings() {
                       { label: t('settings.storageCompanyRecords'), value: mbSize(recordsBytes), color: 'var(--accent)' },
                       { label: t('settings.storageTotalUsed'), value: mbSize(storage.usage), color: '#a78bfa' },
                       { label: t('settings.storageTotalQuota'), value: mbSize(storage.quota), color: '#60a5fa' },
+                      ...(disk ? [
+                        { label: t('settings.storageDiskFree', 'Device disk — free'), value: mbSize(disk.free), color: '#34d399' },
+                        { label: t('settings.storageDiskTotal', 'Device disk — total'), value: mbSize(disk.total), color: '#10b981' },
+                        { label: t('settings.storageDiskMaps', 'Maps saved on the device disk'), value: `${disk.mapCount} · ${mbSize(disk.mapBytes)}`, color: '#059669' },
+                      ] : []),
                     ].map((s) => (
                       <div key={s.label} className="row-between t-xs">
                         <span className="row" style={{ gap: 7 }}>
@@ -607,6 +615,9 @@ export function Settings() {
                       )}
                     </div>
                   </div>
+                  <p className="t-2xs t-subtle" style={{ margin: 0, lineHeight: 1.6 }}>
+                    {t('settings.storageQuotaExplain', 'The available quota is set by the browser from the free space on this device’s disk — a website cannot raise it directly. Protecting storage can increase it. For larger maps, use “Save to device disk” on the Offline maps page: those files are limited only by the disk’s free space.')}
+                  </p>
                   <div className="row gap-3">
                     <Button variant="secondary" icon="trash" onClick={() => guard('settings.map.manage', () => setConfirmClear(true))}>{t('settings.clearCache')}</Button>
                     <Button variant="ghost" icon="database" onClick={() => toast(t('settings.storageAudit'))}>{t('settings.storageAudit')}</Button>

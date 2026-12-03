@@ -36,6 +36,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { broadcast } from './live-events'
 
 export const PROFILE_RELATIVE = 'data/profile.json'
 export const DB_RELATIVE = 'data/geocorp.sqlite'
@@ -391,6 +392,7 @@ export function profileMiddleware(root: string) {
             }
             const result = handleProfilePost(root, (parsed ?? {}) as { data?: unknown; since?: unknown })
             sendJson(res, 200, { ok: true, ...result })
+            broadcast({ type: 'records', rev: result.rev })
           })
           .catch((err: Error) => sendJson(res, 400, { ok: false, error: err.message }))
         return
@@ -414,7 +416,9 @@ export function profileMiddleware(root: string) {
           } catch {
             throw new Error('request body is not valid JSON')
           }
-          sendJson(res, 200, handleSyncPush(openDb(root), (parsed ?? {}) as SyncPushBody))
+          const result = handleSyncPush(openDb(root), (parsed ?? {}) as SyncPushBody) as { rev?: number; applied?: number }
+          sendJson(res, 200, result)
+          if (result.applied) broadcast({ type: 'records', rev: result.rev })
         })
         .catch((err: Error) => sendJson(res, 400, { ok: false, error: err.message }))
       return

@@ -55,6 +55,17 @@ export const setSyncRev = (rev: number): void => {
   }
 }
 
+/**
+ * After OUR write returns server revision `rev`: advance the cursor only if
+ * nobody else wrote in between (rev is exactly cursor + 1). Otherwise another
+ * device's change sits between our cursor and `rev`; jumping to `rev` would
+ * skip it forever. Leaving the cursor makes the next pull fetch it (our own
+ * records come back too, harmlessly — merges are last-write-wins).
+ */
+export const advanceSyncRevAfterWrite = (rev: number): void => {
+  if (rev === getSyncRev() + 1) setSyncRev(rev)
+}
+
 export type ProfileStatus = {
   mode: 'file' | 'fallback'
   savedAt: string | null
@@ -203,7 +214,7 @@ export async function flushProfile(opts?: { force?: boolean }): Promise<void> {
       /* Advance the cursor only when meta actually landed — otherwise the
          next pull must still deliver the server's meta to us. Companies are
          re-delivered idempotently (LWW), meta is not. */
-      if (body.metaApplied !== false && typeof body.rev === 'number') setSyncRev(body.rev)
+      if (body.metaApplied !== false && typeof body.rev === 'number') advanceSyncRevAfterWrite(body.rev)
       error = null
       /* This flush IS the automatic push — tell the store its queued records
          are now on the server (pending → synced happens without a manual

@@ -113,7 +113,11 @@ export function CompanyForm({
     setDirty(true)
   }
 
-  const visible = useMemo(() => fieldDefs.filter((d) => !d.hidden), [fieldDefs])
+  /* Editing an existing company shows EVERY field — including ones hidden
+     in the field manager and fields in hidden sections — so no stored value
+     is ever out of reach. Creating a company follows the layout settings. */
+  const editing = Boolean(company)
+  const visible = useMemo(() => (editing ? fieldDefs : fieldDefs.filter((d) => !d.hidden)), [fieldDefs, editing])
   /* Settings → Form layout controls field ordering in the panel: definition
      order (default), required fields first, or alphabetical by localized label. */
   const ordered = useMemo(() => {
@@ -179,6 +183,16 @@ export function CompanyForm({
       if (def.key === 'lat' || def.key === 'lng') {
         const num = asText(raw).trim() === '' ? null : Number(asText(raw))
         ;(patch as Record<string, unknown>)[def.key] = num
+        continue
+      }
+      if (def.target === 'employees' || def.target === 'revenue') {
+        const n = Number(asText(raw).replace(/[\s,]/g, ''))
+        ;(patch as Record<string, unknown>)[def.target] = asText(raw).trim() === '' || !Number.isFinite(n) ? 0 : n
+        continue
+      }
+      if (def.target === 'tags') {
+        const list = Array.isArray(raw) ? raw.map(String) : asText(raw).split(/[,،;|]/)
+        patch.tags = [...new Set(list.map((tag) => tag.trim()).filter(Boolean))]
         continue
       }
       if (def.type === 'logo') {
@@ -426,9 +440,12 @@ export function CompanyForm({
              sections collapse entirely; field order is preserved as computed
              above (builder / required / alphabetical). */
           const items: React.ReactNode[] = []
+          const placed = new Set<string>()
           for (const section of formSections) {
-            if (section.hidden) continue
+            /* Hidden sections still render while editing — every field shows. */
+            if (section.hidden && !editing) continue
             const fields = ordered.filter((d) => sectionOf(d, formSections) === section.id)
+            for (const d of fields) placed.add(d.id)
             if (!fields.length) continue
             const icon = section.icon as Parameters<typeof Icon>[0]['name']
             items.push(
@@ -441,6 +458,19 @@ export function CompanyForm({
               </div>,
             )
             for (const def of fields) items.push(renderItem(def))
+          }
+          /* Safety net: a field whose section was removed must never vanish. */
+          const orphans = editing ? ordered.filter((d) => !placed.has(d.id)) : []
+          if (orphans.length) {
+            items.push(
+              <div key="section-orphans" className="form-section-head">
+                <span className="form-section-head__icon"><Icon name="grid" size={14} /></span>
+                <span className="form-section-head__text">
+                  <span className="form-section-head__title">{t('section.other', 'Other fields')}</span>
+                </span>
+              </div>,
+            )
+            for (const def of orphans) items.push(renderItem(def))
           }
           return items
         })()}

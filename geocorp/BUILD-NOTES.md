@@ -12656,3 +12656,43 @@ build 7.63 s.
 **Backup** (`src/lib/backup.ts`) — the Backup page was a mock; it now takes real SHA-256-verified snapshots of all profile keys (IndexedDB, 10 kept), daily automatic snapshot when data changed, download/import file (damaged files refused, re-imports deduplicated), restore with an automatic safety snapshot first, writing both browser stores + profile file and stamping records as fresh edits so sync LWW keeps them. Map packages are listed by name, not copied.
 
 Tests: `test-tile-engine.ts`, `test-tile-map.tsx` (jsdom component), `test-backup.ts`, plus new sections in `test-sqlite-reader.ts` (6–9) and `test-import-pipeline.ts` (7).
+
+## Round 2 (2026-12) — editing, Excel, storage, import, translations, live sync
+
+1. **Edit shows every field.** Editing a company renders hidden fields and hidden
+   sections too (create form unchanged). New built-ins `region`, `tags`,
+   `employees`, `revenue` (`EXTRA_BUILTINS`) are appended once per device to saved
+   field lists (`geocorp.fields.extraOffered.v1`) so deliberate removals stay removed.
+   Fields whose section is gone land in "Other fields". Test: `test-company-form` §5.
+2. **XLSX opens cleanly in Excel.** `toXlsx` rewritten: styles linked, docProps,
+   invalid XML chars stripped, cells capped at 32 767, hyperlink targets URI-encoded,
+   Excel-safe sheet name. `parseXlsx` reads Excel-saved files (self-closing cells,
+   rich text, renamed sheets). Test: `test-xlsx.ts`.
+3. **Storage beyond the browser quota.** The "10.1 GB" is the browser's own
+   `navigator.storage.estimate()` quota — a page cannot raise it. Added:
+   - `scripts/map-store.ts` (Vite dev + preview middleware): map packs saved to
+     `data/maps/` on the server's disk (`/api/storage`, `/api/maps`, streamed
+     atomic upload, HTTP Range reads, 507 when the disk is too small). Layers with
+     `source: 'server'` are read through `openUrlSource` → nothing in IndexedDB,
+     limit = free disk space, shared with every device on the network.
+   - UI: "Save to device disk" (Offline maps), real disk total/free in Offline maps
+     and Settings, quota explanation, "Make storage permanent".
+4. **Import restores attachments.** Exports now include custom-field images and
+   real document files (`documents/<record>/…`); manifests name each record.
+   Import (`bundleForRow`) matches files by Record ID → name+city → Attachments/logo
+   cell paths; restores photos (+primary), logo, documents, custom image fields;
+   coerces typed values (numbers, yes/no, options incl. Arabic labels, lists);
+   prefers JSON > XLSX > CSV inside a ZIP. "Update existing" now only touches
+   mapped columns (previously blanked unmapped ones). Test: `test-import-attachments.ts`.
+5. **Translations.** All `t()` keys + dynamic families (field/option/section) exist
+   in en+ar; runtime/library messages are localised in every toast via
+   `src/lib/messages.ts`; `formatFieldValue` localises yes/no, options, numbers,
+   dates. Guard: `scripts/i18n-audit.ts --check` in `npm test`.
+6. **Login:** demo-account button removed (seeded account still exists).
+7. **Live updates across the network.** `scripts/live-events.ts` serves SSE at
+   `/api/events`; every applied `/api/sync` or `/api/profile` write broadcasts the
+   new rev, clients pull within ~150 ms (30 s poll remains as fallback). Deletions
+   propagate as server tombstones (queued offline in
+   `geocorp.sync.tombstones.v1`); a later edit beats an older deletion. The sync
+   cursor only advances on our own writes when no other write landed in between
+   (`advanceSyncRevAfterWrite`), so no remote change is skipped. Test: `test-live-sync.ts`.

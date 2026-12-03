@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react'
 import { Button, Field, Modal, useToast } from './ui/primitives'
 import { Icon } from './ui/Icon'
 import { useStore } from '../lib/store'
-import { useT } from '../lib/i18n'
+import { useT, currentLang } from '../lib/i18n'
+import { localizeMessage } from '../lib/messages'
 import { passwordPolicyError, passwordStrength, requestPasswordReset, resetPassword } from '../lib/auth'
 import { recordAudit } from '../lib/audit'
 
@@ -44,7 +45,7 @@ export function PasswordChangeForm() {
     }
     const policy = passwordPolicyError(next)
     if (policy) {
-      setError(t('pwd.policy', policy))
+      setError(localizeMessage(policy, currentLang()))
       return
     }
     setBusy(true)
@@ -56,7 +57,7 @@ export function PasswordChangeForm() {
           ? t('pwd.wrongCurrent', 'Your current password is incorrect. Please try again.')
           : result.error === 'same'
             ? t('pwd.same', 'The new password must be different from the current one.')
-            : t('pwd.policy', passwordPolicyError(next) ?? 'The new password is too weak.'),
+            : localizeMessage(passwordPolicyError(next) ?? 'The new password is too weak.', currentLang()),
       )
       return
     }
@@ -198,7 +199,7 @@ export function ForgotPasswordDialog({ open, onClose, initialEmail = '' }: { ope
     }
     const policy = passwordPolicyError(next)
     if (policy) {
-      setError(t('pwd.policy', policy))
+      setError(localizeMessage(policy, currentLang()))
       return
     }
     setBusy(true)

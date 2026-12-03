@@ -13,7 +13,8 @@ import {
 import clsx from 'clsx'
 import { createPortal } from 'react-dom'
 import { Icon, type IconName } from './Icon'
-import { useT } from '../../lib/i18n'
+import { useI18n, useT } from '../../lib/i18n'
+import { localizeMessage } from '../../lib/messages'
 
 /* --------------------------------- Button --------------------------------- */
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'outline' | 'danger'
@@ -597,6 +598,7 @@ const toneIcon: Record<ToastTone, IconName> = {
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const t = useT()
+  const { lang } = useI18n()
   const [items, setItems] = useState<ToastItem[]>([])
   const seq = useRef(0)
 
@@ -617,7 +619,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <span className="toast__icon">
               <Icon name={toneIcon[item.tone]} size={12} strokeWidth={2.4} />
             </span>
-            <div className="toast__body">{item.message}</div>
+            <div className="toast__body">{localizeMessage(item.message, lang)}</div>
             <IconButton
               name="x"
               label={t('toast.dismiss')}

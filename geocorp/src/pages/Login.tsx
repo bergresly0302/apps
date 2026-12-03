@@ -5,7 +5,7 @@ import { BrandMark } from '../components/ui/BrandMark'
 import { useToast } from '../components/ui/primitives'
 import { useStore } from '../lib/store'
 import { useI18n, LANGS } from '../lib/i18n'
-import { DEMO_LOGIN, authenticate, ensureSeededAccounts, passwordStrength, registerAccount, startSession } from '../lib/auth'
+import { authenticate, ensureSeededAccounts, passwordStrength, registerAccount, startSession } from '../lib/auth'
 import { translate, currentLang } from '../lib/i18n'
 
 type Mode = 'signin' | 'register'
@@ -91,13 +91,6 @@ export function Login() {
       })
       setPendingName(result.account.name)
     }, 350)
-  }
-
-  const fillDemo = () => {
-    setMode('signin')
-    setEmail(DEMO_LOGIN.email)
-    setPassword(DEMO_LOGIN.password)
-    setError(null)
   }
 
   return (
@@ -259,16 +252,6 @@ export function Login() {
             </button>
           </form>
 
-          {mode === 'signin' && (
-            <button type="button" className="auth-demo" onClick={fillDemo}>
-              <Icon name="play" size={13} />
-              <span>
-                <strong>{t('auth.demoTitle', 'Try the demo account')}</strong>
-                <small dir="ltr">{DEMO_LOGIN.email} · {DEMO_LOGIN.password}</small>
-              </span>
-            </button>
-          )}
-
           <p className="auth-switch">
             {mode === 'signin' ? (
               <>{t('auth.noAccount', 'New to GeoCorp?')} <button type="button" onClick={() => setMode('register')}>{t('auth.createAccount', 'Create account')}</button></>
@@ -276,7 +259,7 @@ export function Login() {
               <>{t('auth.haveAccount', 'Already have an account?')} <button type="button" onClick={() => setMode('signin')}>{t('auth.signIn', 'Sign in')}</button></>
             )}
           </p>
-          <p className="auth-note"><Icon name="database" size={12} /> {t('auth.localNote', 'Demo build — accounts and data are stored only on this device.')}</p>
+          <p className="auth-note"><Icon name="database" size={12} /> {t('auth.localNote', 'Accounts and data are saved on this device and synced with your GeoCorp server.')}</p>
           </>
           )}
         </div>
