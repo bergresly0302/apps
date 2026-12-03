@@ -10,7 +10,8 @@ import { useGuardedAction } from '../components/ui/PermissionGate'
 import { createManagedAccount, getAccount, listPendingAccounts, subscribeAccounts, type PhotoVisibility } from '../lib/auth'
 import { recordAudit } from '../lib/audit'
 import { PendingApprovalRow } from '../components/ApprovalButtons'
-import { useT, useLabels, useI18n } from '../lib/i18n'
+import { useT, useLabels, useI18n, currentLang } from '../lib/i18n'
+import { localizeMessage } from '../lib/messages'
 
 interface Member {
   id: string; name: string; email: string; roleId: string; status: 'active' | 'invited' | 'suspended'; lastSeen: string; devices: number; accountId?: string
@@ -487,8 +488,8 @@ export function AuditHistory() {
               <div className="flex-1">
                 <div className="t-sm">
                   <strong className="fw-550">{e.actor}</strong>{' '}
-                  <span className="t-muted">{e.action}</span>{' '}
-                  <span>{e.target}</span>
+                  <span className="t-muted">{localizeMessage(e.action, currentLang())}</span>{' '}
+                  <span>{localizeMessage(e.target, currentLang())}</span>
                 </div>
                 <div className="t-xs t-subtle" style={{ marginTop: 1 }}>{new Date(e.at).toLocaleString(locale)}</div>
               </div>

@@ -4,6 +4,7 @@ import {
 } from '../../lib/rasterLayers'
 import { patchStackState, readState } from './useLayerStack'
 import { requestLayerFocus } from '../../lib/layerFocus'
+import { readStringPref, scheduleProfileSave } from '../../lib/profileFile'
 
 /**
  * Enabled vs displayed — the two independent layer states.
@@ -39,15 +40,14 @@ const dispatch = () => {
 /* ------------------------------- side ---------------------------------- */
 
 export const getStoredSide = (): DisplaySide | null => {
-  try {
-    const v = localStorage.getItem(SIDE_KEY)
-    return v === 'satellite' || v === 'terrain' || v === 'none' ? v : null
-  } catch { return null }
+  const v = readStringPref(SIDE_KEY)
+  return v === 'satellite' || v === 'terrain' || v === 'none' ? v : null
 }
 
 const setStoredSide = (side: DisplaySide): boolean => {
   if (getStoredSide() === side) return false
   try { localStorage.setItem(SIDE_KEY, side) } catch { /* private mode */ }
+  scheduleProfileSave()
   return true
 }
 
@@ -88,7 +88,12 @@ export const getEnabledRasterIds = (): string[] => {
 }
 
 export const setEnabledRasterIds = (ids: string[]): void => {
-  try { localStorage.setItem(ENABLED_KEY, JSON.stringify([...new Set(ids)])) } catch { /* private mode */ }
+  const next = JSON.stringify([...new Set(ids)])
+  let before: string | null = null
+  try { before = localStorage.getItem(ENABLED_KEY) } catch { /* private mode */ }
+  if (before === next) return
+  try { localStorage.setItem(ENABLED_KEY, next) } catch { /* private mode */ }
+  scheduleProfileSave()
 }
 
 export const isRasterEnabled = (id: string): boolean => getEnabledRasterIds().includes(id)

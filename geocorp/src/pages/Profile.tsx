@@ -6,7 +6,8 @@ import { ProfileAvatar } from '../components/ui/ProfileAvatar'
 import { ProfilePictureEditor } from '../components/ProfilePictureEditor'
 import { PasswordChangeForm, ForgotPasswordDialog } from '../components/PasswordForms'
 import { useStore } from '../lib/store'
-import { useT, useLabels } from '../lib/i18n'
+import { useT, useLabels, currentLang } from '../lib/i18n'
+import { localizeMessage } from '../lib/messages'
 import { relative } from '../lib/format'
 
 /**
@@ -159,7 +160,7 @@ export function Profile() {
                   <div key={e.id} className="timeline__item">
                     <span className="timeline__dot" data-tone={e.tone} />
                     <div className="flex-1">
-                      <div className="t-xs">{e.action} <span className="t-subtle">· {e.target}</span></div>
+                      <div className="t-xs">{localizeMessage(e.action, currentLang())} <span className="t-subtle">· {localizeMessage(e.target, currentLang())}</span></div>
                       <div className="t-2xs t-subtle">{relative(e.at)}</div>
                     </div>
                   </div>

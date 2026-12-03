@@ -26,6 +26,7 @@
  * Bundled packs stay as MBTiles files fetched with the app — sql.js opens them
  * on demand and caches the handle (they are a few MB).
  */
+import { currentLang, translate } from './i18n'
 import type { Database, SqlJsStatic } from 'sql.js'
 import {
   SqliteReader, blobSource, openUrlSource, readLocatedBlob,
@@ -33,7 +34,7 @@ import {
 } from './sqliteFile'
 import { isPmtilesBytes, openPmtiles, type PmtilesArchive } from './pmtiles'
 import { RASTER_EVENT } from './events'
-import { scheduleProfileSave } from './profileFile'
+import { scheduleProfileSave, readStringPref } from './profileFile'
 
 /* ------------------------------- Types -------------------------------- */
 export type RasterKind = 'satellite' | 'terrain' | 'standard' | 'custom'
@@ -244,14 +245,15 @@ export const DOWNLOAD_SOURCES: TileSource[] = [
 ]
 
 /* --------------------------- Active layer ------------------------------- */
-export const getActiveRasterId = (): string | null => {
-  try { return localStorage.getItem(ACTIVE_KEY) || null } catch { return null }
-}
+export const getActiveRasterId = (): string | null => readStringPref(ACTIVE_KEY)
 export const setActiveRasterId = (id: string | null) => {
+  const changed = getActiveRasterId() !== id
   try {
     if (id) localStorage.setItem(ACTIVE_KEY, id)
-    else localStorage.removeItem(ACTIVE_KEY)
+    else localStorage.setItem(ACTIVE_KEY, 'null')
   } catch { /* private mode */ }
+  /* shared with every device + restored after a reload (profile envelope) */
+  if (changed) scheduleProfileSave()
   window.dispatchEvent(new Event(RASTER_EVENT))
 }
 /* No first-run imagery default: a layer only ever displays when the user
@@ -648,9 +650,12 @@ export const listLayers = async (): Promise<RasterLayer[]> => {
   /* Packs stored on the device disk by the local server — shared with every
      device on the network, limited only by free disk space. */
   const onDisk = await listServerLayers()
+  /* Built-in layer names render in the interface language (`layer.name.<id>`);
+     names of packs the user imported stay exactly as given. */
+  const localName = <T extends RasterLayer>(l: T): T => ({ ...l, name: translate(currentLang(), `layer.name.${l.id}`, undefined, l.name) })
   return applyKindOverrides([
-    ...BUNDLED.filter((b) => !hidden.has(b.id)).map(({ url: _u, ...meta }) => meta),
-    ...streaming,
+    ...BUNDLED.filter((b) => !hidden.has(b.id)).map(({ url: _u, ...meta }) => localName(meta as RasterLayer)),
+    ...streaming.map(localName),
     ...[...imported, ...onDisk].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
   ])
 }
@@ -1509,6 +1514,27 @@ export const importToDeviceDisk = async (file: File, onProgress?: ImportProgress
   serverListCache = null
   try { window.dispatchEvent(new Event(RASTER_EVENT)) } catch { /* non-DOM */ }
   return { ...(meta as unknown as RasterLayer), id, source: 'server', builtin: false, size: file.size, stored: 0 }
+}
+
+/**
+ * Move a pack that lives only in this browser (stored copy, or opened from a
+ * file) onto the GeoCorp server's disk: it then appears on every device on
+ * the network and never needs its file again after a reload. The browser
+ * copy is removed once the server has it.
+ */
+export const shareLayerOnServer = async (layerId: string, onProgress?: ImportProgress): Promise<RasterLayer> => {
+  const record = await idbGet(layerId)
+  if (!record || record.source !== 'file') throw new Error('Layer not found')
+  let file: File | null = null
+  if (record.durable && record.data instanceof Blob) {
+    file = record.data instanceof File ? record.data : new File([record.data], record.fileName ?? `${record.name}.mbtiles`)
+  } else {
+    file = await resolveLayerFile(record)
+  }
+  if (!file) throw new Error('Reconnect the file once before saving it')
+  const shared = await importToDeviceDisk(file, onProgress)
+  await removeLayer(layerId).catch(() => { /* the shared copy exists either way */ })
+  return shared
 }
 
 /** PUT a File with upload progress (XHR — fetch has no upload progress). */

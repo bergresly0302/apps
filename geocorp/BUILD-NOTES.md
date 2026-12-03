@@ -12696,3 +12696,46 @@ Tests: `test-tile-engine.ts`, `test-tile-map.tsx` (jsdom component), `test-backu
    `geocorp.sync.tombstones.v1`); a later edit beats an older deletion. The sync
    cursor only advances on our own writes when no other write landed in between
    (`advanceSyncRevAfterWrite`), so no remote change is skipped. Test: `test-live-sync.ts`.
+
+## Round 3 (2026-12)
+
+1. **Edit shows every field (company page).** The pencil «Edit» button on
+   `/companies/:id` still opened a legacy 5-field dialog (name, city, phone,
+   email, description). It now opens the full `CompanyForm` (the same one used
+   by the map and the registry), hidden built-ins included.
+   Test: `scripts/test-company-detail-edit.tsx`.
+2. **Untranslated text.** New *rendered* audit
+   (`scripts/i18n-render-audit.tsx`, `npm run i18n:render`) mounts every page
+   in Arabic in jsdom, opens tabs and every dialog a page button leads to, and
+   lists any visible English. 165 findings were fixed: dashboard activity and
+   audit-trail phrases, permission names and “where enforced” text,
+   permission-denied screens, role names inside messages, seed form fields and
+   options, section/icon names, built-in layer names, Settings summary/about/
+   sessions (fake demo values replaced with real ones), shortcuts, etc.
+   It runs in `npm test` with `--check` (fails on any finding).
+   Renamed built-in sections/fields now show the user's name (`builtinLabel`).
+3. **Layers on every device + kept after reload.**
+   - `scripts/shared-store.ts`: `/api/shared/{overlays,basemaps}` stores vector
+     overlays (GeoJSON/KML/GPX/Shapefile) and custom basemaps in
+     `data/shared/` on the server; changes broadcast on `/api/events`.
+   - `src/lib/sharedLayers.ts`: reconciles each browser copy with the server
+     (download missing, upload layers added offline, drop layers deleted on
+     another device, queue offline deletions). Test: `test-shared-layers.ts`.
+   - Raster «Import from Device» stores on the server disk whenever it is
+     reachable; browser-only packs get a «Share on network» button.
+   - The map display state (layer stack, enabled packs, Satellite/Terrain
+     side, base pack, custom basemap) is part of the synced profile, so every
+     device opens the same map and a reload restores it.
+4. **Old browser data from a previous session.** `/api/instance` gives each
+   `data/` folder an id. On boot the browser compares it with the id it last
+   used; when unknown or different, the cached working set is dropped and the
+   server's data loads (never pushed back into a new folder). Settings →
+   Storage → «Clear this browser's data» wipes everything on demand (accounts
+   and language kept).
+5. **New builds not showing locally.** `public/sw.js` is now network-first
+   (hashed `/assets/*` cache-first), cache renamed to `geocorp-shell-v2` (old
+   caches deleted), the page reloads once when a new worker takes over, and
+   dev mode unregisters any worker left by `npm run preview`. Settings →
+   About shows **Build** (git commit + time) to compare preview vs local.
+   NOTE: all work lives on branch `arena/5731f55c-apps`; `main` only has the
+   first commit.

@@ -6,7 +6,7 @@ import { useStore } from '../lib/store'
 import { fieldTypeMeta } from '../lib/fieldTypes'
 import { relative } from '../lib/format'
 import { useGuardedAction } from '../components/ui/PermissionGate'
-import { useT } from '../lib/i18n'
+import { useT, builtinLabel } from '../lib/i18n'
 
 export function Forms() {
   const navigate = useNavigate()
@@ -59,7 +59,7 @@ export function Forms() {
           <div className="stack-2">
             {form.sections.slice(0, 4).map((s) => (
               <div key={s.id} className="row-between t-xs">
-                <span className="t-muted t-truncate">{t(`formSection.${s.id}`, s.title)}</span>
+                <span className="t-muted t-truncate">{builtinLabel(t, `formSection.${s.id}`, s.title)}</span>
                 <span className="t-num t-subtle">{form.fields.filter((f) => f.sectionId === s.id && !f.archived).length}</span>
               </div>
             ))}
@@ -187,12 +187,12 @@ export function Forms() {
                 {form.fields.map((f) => (
                   <tr key={f.id}>
                     <td className="fw-550">
-                      {f.label}
+                      {builtinLabel(t, `field.seed.${f.key}`, f.label)}
                       {f.archived && <Badge tone="neutral" className="ml-2">{t('forms.archived')}</Badge>}
                     </td>
                     <td><code className="t-xs t-muted">{f.key}</code></td>
                     <td className="t-muted t-xs">{t(`fieldType.${f.type}`, fieldTypeMeta(f.type).label)}</td>
-                    <td className="t-muted t-xs">{(() => { const s = form.sections.find((x) => x.id === f.sectionId); return s ? t(`formSection.${s.id}`, s.title) : '—' })()}</td>
+                    <td className="t-muted t-xs">{(() => { const s = form.sections.find((x) => x.id === f.sectionId); return s ? builtinLabel(t, `formSection.${s.id}`, s.title) : '—' })()}</td>
                     <td>{f.required ? <Badge tone="danger">{t('forms.required')}</Badge> : <span className="t-subtle t-xs">{t('forms.optional')}</span>}</td>
                   </tr>
                 ))}

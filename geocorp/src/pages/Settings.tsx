@@ -3,7 +3,8 @@ import { Badge, Button, Card, ConfirmDialog, Field, PageHeader, Segmented, Toggl
 import { Icon } from '../components/ui/Icon'
 import { useStore, DEFAULT_APPEARANCE, DEFAULT_FORM_LAYOUT } from '../lib/store'
 import { useGuardedAction } from '../components/ui/PermissionGate'
-import { useI18n, useT, LANGS } from '../lib/i18n'
+import { resetThisBrowser } from '../lib/browserReset'
+import { useI18n, useT, LANGS, translate, currentLang } from '../lib/i18n'
 import { InterfaceEditor } from '../components/inspector/InterfaceEditor'
 import { NavigationEditor } from '../components/inspector/NavigationEditor'
 import { SectionManager } from '../components/SectionManager'
@@ -79,13 +80,21 @@ function ProfileStorageStatus() {
   )
 }
 
+/** A readable name for this browser + device (the real current session). */
+const describeThisDevice = (): string => {
+  const ua = navigator.userAgent
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : translate(currentLang(), 'settings.browser', undefined, 'Browser')
+  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : ''
+  return os ? `${browser} · ${os}` : browser
+}
+
 export function Settings() {
   const toast = useToast()
   const guard = useGuardedAction()
   const {
     theme, setTheme, density, setDensity, online, setOnline, companies,
     formLayout, setFormLayout, appearance, setAppearance,
-    canAny, resetFormSections,
+    canAny, resetFormSections, categories, form,
   } = useStore()
   /* Whole-app customization is permission-gated; without the permission the
      two advanced tabs are not shown at all. */
@@ -522,10 +531,10 @@ export function Settings() {
               <Card title={t('settings.registrySummary')}>
                 <div className="stack-3">
                   {[
-                    ['Companies', String(companies.filter((c) => !c.archived).length)],
-                    ['Categories', '6'],
-                    ['Form definition', 'Company registration v3'],
-                    ['Data residency', 'EU · Frankfurt'],
+                    [t('nav.companies', 'Companies'), String(companies.filter((c) => !c.archived).length)],
+                    [t('nav.categories', 'Categories'), String(categories.length)],
+                    [t('settings.formDefinition', 'Form definition'), `${t('forms.companyRegistration', 'Company registration')} v${form.version}`],
+                    [t('settings.dataLocation', 'Data location'), t('settings.dataLocationValue', 'This computer — data/ folder of the GeoCorp server')],
                   ].map(([k, v]) => (
                     <div key={k} className="row-between t-xs">
                       <span className="t-subtle">{k}</span>
@@ -619,7 +628,7 @@ export function Settings() {
                     {t('settings.storageQuotaExplain', 'The available quota is set by the browser from the free space on this device’s disk — a website cannot raise it directly. Protecting storage can increase it. For larger maps, use “Save to device disk” on the Offline maps page: those files are limited only by the disk’s free space.')}
                   </p>
                   <div className="row gap-3">
-                    <Button variant="secondary" icon="trash" onClick={() => guard('settings.map.manage', () => setConfirmClear(true))}>{t('settings.clearCache')}</Button>
+                    <Button variant="secondary" icon="trash" onClick={() => setConfirmClear(true)}>{t('settings.resetBrowser', 'Clear this browser’s data')}</Button>
                     <Button variant="ghost" icon="database" onClick={() => toast(t('settings.storageAudit'))}>{t('settings.storageAudit')}</Button>
                   </div>
                 </div>
@@ -649,8 +658,8 @@ export function Settings() {
                       value={prefs.sessionTimeout}
                       onChange={(v) => setPrefs({ ...prefs, sessionTimeout: v })}
                       options={[
-                        { value: '15', label: '15 min' }, { value: '30', label: '30 min' },
-                        { value: '60', label: '1 hour' }, { value: 'never', label: 'Never' },
+                        { value: '15', label: t('settings.min15', '15 min') }, { value: '30', label: t('settings.min30', '30 min') },
+                        { value: '60', label: t('settings.hour1', '1 hour') }, { value: 'never', label: t('settings.never', 'Never') },
                       ]}
                     />
                   </Field>
@@ -658,9 +667,8 @@ export function Settings() {
               </Card>
               <Card title={t('settings.activeSessions')} flush>
                 {[
-                  { device: 'MacBook Pro · Sofia', ip: '84.12.44.10', at: 'Active now', current: true },
-                  { device: 'iPad · Milan', ip: '151.20.8.77', at: '2 hours ago', current: false },
-                  { device: 'Chrome · Rotterdam', ip: '213.56.99.14', at: 'Yesterday', current: false },
+                  /* The real current session — this browser on this device. */
+                  { device: describeThisDevice(), ip: window.location.host, at: t('settings.activeNow', 'Active now'), current: true },
                 ].map((s) => (
                   <div key={s.device} className="doc-row">
                     <span className="doc-row__icon"><Icon name="command" size={15} /></span>
@@ -682,11 +690,12 @@ export function Settings() {
               <Card title={t('settings.application')}>
                 <div className="stack-3">
                   {[
-                    ['Version', '1.4.0 (build 20261122)'],
-                    ['Runtime', 'Tauri 2 desktop · PWA web'],
-                    ['Engine', 'React 18 + TypeScript'],
-                    ['Offline storage', 'IndexedDB + local file cache'],
-                    ['Map data', 'Natural Earth 110m (bundled)'],
+                    [t('settings.version', 'Version'), typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : 'dev'],
+                    [t('settings.build', 'Build'), typeof __BUILD_ID__ === 'string' ? __BUILD_ID__ : 'dev'],
+                    [t('settings.runtime', 'Runtime'), t('settings.runtimeValue', 'Web app (PWA) + GeoCorp server on this computer')],
+                    [t('settings.engine', 'Engine'), 'React 18 + TypeScript'],
+                    [t('settings.offlineStorage', 'Offline storage'), t('settings.offlineStorageValue', 'Server disk (data/) + browser cache')],
+                    [t('settings.mapData', 'Map data'), t('settings.mapDataValue', 'Natural Earth (built in) + your map packs')],
                   ].map(([k, v]) => (
                     <div key={k} className="row-between t-xs">
                       <span className="t-subtle">{k}</span>
@@ -714,10 +723,14 @@ export function Settings() {
 
       <ConfirmDialog
         open={confirmClear}
-        title={t('settings.clearCacheTitle')}
-        body={t('settings.clearCacheBody')}
-        confirmLabel={t('settings.clearCacheConfirm')}
-        onConfirm={() => { setConfirmClear(false); toast(t('settings.clearCacheToast')); void refreshStorageInfo() }}
+        title={t('settings.resetBrowserTitle', 'Clear everything stored in this browser?')}
+        body={t('settings.resetBrowserBody', 'Removes the data GeoCorp cached in this browser: the records copy, maps saved in the browser, layer caches, your sign-in and the offline app files. Data on the GeoCorp server (the data/ folder) is not touched — it loads again right after the page reloads.')}
+        confirmLabel={t('settings.resetBrowserConfirm', 'Clear and reload')}
+        onConfirm={() => {
+          setConfirmClear(false)
+          toast(t('settings.resetBrowserBusy', 'Clearing this browser’s data…'), 'info')
+          void resetThisBrowser().finally(() => window.location.reload())
+        }}
         onCancel={() => setConfirmClear(false)}
       />
     </main>

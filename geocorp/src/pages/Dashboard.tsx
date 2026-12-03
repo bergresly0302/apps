@@ -12,7 +12,8 @@ import { useStore } from '../lib/store'
 import { compact, money, num, relative } from '../lib/format'
 import { activities, statuses } from '../lib/seed'
 import { useGuardedAction } from '../components/ui/PermissionGate'
-import { useT } from '../lib/i18n'
+import { useT, currentLang } from '../lib/i18n'
+import { localizeMessage } from '../lib/messages'
 import { categoryLabel } from '../lib/categoryLabels'
 
 const HUE_FALLBACK = ['#94a3b8', '#f472b6', '#38bdf8', '#fbbf24', '#34d399']
@@ -251,7 +252,7 @@ export function Dashboard() {
       </div>
 
       <div className="grid-dash-3">
-        <Card title={t('dash.growth')} actions={<Badge tone="success" dot>+18.4% YoY</Badge>}>
+        <Card title={t('dash.growth')} actions={<Badge tone="success" dot>{t('dash.yoy', '+18.4% YoY')}</Badge>}>
           <div className="stack-2">
             <div>
               <div className="row-between">
@@ -350,9 +351,9 @@ export function Dashboard() {
                 <span className="timeline__dot" data-tone={a.tone} />
                 <div className="flex-1">
                   <div className="t-sm">
-                    <strong style={{ fontWeight: 550, color: 'var(--fg)' }}>{a.actor}</strong>{' '}
-                    <span className="t-muted">{a.action}</span>{' '}
-                    <span style={{ color: 'var(--fg)' }}>{a.target}</span>
+                    <strong style={{ fontWeight: 550, color: 'var(--fg)' }}>{localizeMessage(a.actor, currentLang())}</strong>{' '}
+                    <span className="t-muted">{localizeMessage(a.action, currentLang())}</span>{' '}
+                    <span style={{ color: 'var(--fg)' }}>{localizeMessage(a.target, currentLang())}</span>
                   </div>
                   <div className="t-xs t-subtle" style={{ marginTop: 1 }}>{relative(a.at)}</div>
                 </div>

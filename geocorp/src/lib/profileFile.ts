@@ -34,7 +34,29 @@ export const PROFILE_KEYS = {
   rasterHidden: 'geocorp.raster.hidden.v1',
   rasterHiddenStreaming: 'geocorp.raster.hiddenStreaming.v1',
   rasterKindOverrides: 'geocorp.raster.kindOverrides.v1',
+  /* What the map shows — the layer stack, enabled packs, Satellite/Terrain
+     side, the base pack and the custom basemap — is shared too, so every
+     device on the network opens the same map and a reload restores it. */
+  rasterStack: 'geocorp.raster.stack.v1',
+  rasterEnabled: 'geocorp.raster.enabled.v1',
+  rasterSide: 'geocorp.raster.displaySide.v1',
+  rasterActive: 'geocorp.raster.active.v1',
+  basemapActive: 'geocorp.basemap.active.v1',
 } as const
+
+/** Read a string preference that may be stored raw or JSON-quoted (synced copy). */
+export const readStringPref = (key: string): string | null => {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw == null || raw === '' || raw === 'null') return null
+    if (raw.startsWith('"')) {
+      try { const v = JSON.parse(raw) as unknown; return typeof v === 'string' && v ? v : null } catch { return raw }
+    }
+    return raw
+  } catch {
+    return null
+  }
+}
 
 /** Server revision cursor — everything we have already seen from /api/sync. */
 const SYNC_REV_KEY = 'geocorp.sync.rev.v1'
@@ -102,7 +124,8 @@ const bundleFromLocal = (): Record<string, unknown> => {
     try {
       data[key] = JSON.parse(raw)
     } catch {
-      /* a malformed local value must not sink the whole save */
+      /* plain string preferences (layer ids, the display side) travel as strings */
+      data[key] = raw
     }
   }
   return data

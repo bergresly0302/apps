@@ -981,8 +981,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               /* Everything else in the envelope (layer tombstones, imagery-kind
                  overrides) lands straight in browser storage — the modules that
                  own those keys re-read them on their next render. */
-              localStorage.setItem(entry.key, JSON.stringify(entry.value))
-              if (entry.key.startsWith('geocorp.raster.')) window.dispatchEvent(new Event(RASTER_EVENT))
+              const before = localStorage.getItem(entry.key)
+              const after = JSON.stringify(entry.value)
+              if (before !== after) {
+                localStorage.setItem(entry.key, after)
+                if (entry.key.startsWith('geocorp.raster.')) {
+                  window.dispatchEvent(new Event(RASTER_EVENT))
+                  window.dispatchEvent(new Event('geocorp:raster-stack'))
+                }
+                if (entry.key.startsWith('geocorp.basemap.')) window.dispatchEvent(new Event('geocorp:basemap'))
+              }
             }
           } catch {
             /* a malformed server value never blocks the rest of the sync */
@@ -1037,6 +1045,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       try { msg = JSON.parse(e.data) } catch { return }
       if (msg.type === 'maps') {
         window.dispatchEvent(new Event(RASTER_EVENT))
+        return
+      }
+      if (msg.type === 'shared') {
+        /* A layer was added / changed / removed on some device — every open
+           page re-reads its list (overlays + basemaps reconcile with the server). */
+        const collection = (msg as { collection?: string }).collection
+        window.dispatchEvent(new Event(collection === 'basemaps' ? 'geocorp:basemap' : 'geocorp:vector-layers'))
         return
       }
       if (msg.type !== 'records' && msg.type !== 'hello') return

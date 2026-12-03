@@ -14,6 +14,43 @@ type Rule = [RegExp, string]
 
 /* `$1`, `$2`… re-insert the captured variable parts (names, sizes, counts). */
 const AR: Rule[] = [
+  /* --- activity feed + audit trail (seed + recorded actions) --- */
+  [/^System$/, 'النظام'],
+  [/^Self-service$/, 'الخدمة الذاتية'],
+  [/^updated$/, 'حدّث'],
+  [/^created$/, 'أنشأ'],
+  [/^archived$/, 'أرشف'],
+  [/^conflict detected on$/, 'اكتشف تعارضًا في'],
+  [/^imported (\d+) records into$/, 'استورد $1 سجلًا إلى'],
+  [/^published form version (\d+) of$/, 'نشر الإصدار $1 من'],
+  [/^completed overnight backup of$/, 'أكمل النسخ الاحتياطي الليلي لـ'],
+  [/^exported (\d+) records from$/, 'صدّر $1 سجلًا من'],
+  [/^Companies$/, 'الشركات'],
+  [/^Company registration$/, 'تسجيل الشركات'],
+  [/^Company registration v(\d+)$/, 'تسجيل الشركات الإصدار $1'],
+  [/^Logistics category$/, 'فئة الخدمات اللوجستية'],
+  [/^Logistics$/, 'الخدمات اللوجستية'],
+  [/^Archived company$/, 'أرشف شركة'],
+  [/^Published form v(\d+)$/, 'نشر النموذج الإصدار $1'],
+  [/^Imported (\d+) records$/, 'استورد $1 سجلًا'],
+  [/^Exported (\d+) records$/, 'صدّر $1 سجلًا'],
+  [/^Changed role$/, 'غيّر الدور'],
+  [/^Completed backup$/, 'أكمل النسخ الاحتياطي'],
+  [/^Captured record offline$/, 'سجّل بيانات دون اتصال'],
+  [/^Sync conflict detected$/, 'اكتُشف تعارض في المزامنة'],
+  [/^Updated profile picture$/, 'حدّث صورة الملف الشخصي'],
+  [/^Removed profile picture$/, 'أزال صورة الملف الشخصي'],
+  [/^Changed password$/, 'غيّر كلمة المرور'],
+  [/^Reset password via recovery$/, 'أعاد تعيين كلمة المرور عبر الاسترداد'],
+  [/^Switched account role$/, 'بدّل دور الحساب'],
+  [/^Added user$/, 'أضاف مستخدمًا'],
+  [/^Suspended user$/, 'علّق مستخدمًا'],
+  [/^Reactivated user$/, 'أعاد تفعيل مستخدم'],
+  [/^Removed user$/, 'أزال مستخدمًا'],
+  [/^(.+) → (.+)$/, '$1 ← $2'],
+  [/^Set picture privacy to public$/, 'غيّر خصوصية الصورة إلى: عامة'],
+  [/^Set picture privacy to members$/, 'غيّر خصوصية الصورة إلى: الأعضاء فقط'],
+  [/^Set picture privacy to private$/, 'غيّر خصوصية الصورة إلى: خاصة'],
   /* --- storage / quota --- */
   [/^Storage unavailable$/, 'التخزين غير متاح في هذا المتصفح'],
   [/^Could not store the map$/, 'تعذّر حفظ الخريطة'],
@@ -25,6 +62,8 @@ const AR: Rule[] = [
   [/^Not enough browser storage for this download \(needs ≈ (\d+) MB, ≈ (\d+) MB free\)\..*$/s, 'لا توجد مساحة كافية في تخزين المتصفح لهذا التنزيل (يحتاج ≈ $1 م.ب، والمتاح ≈ $2 م.ب). صغّر المنطقة أو نطاق التكبير، أو احفظ الخريطة على قرص الجهاز.'],
   [/^Not enough free disk space: the file needs (.+), (.+) is free\.$/, 'لا توجد مساحة كافية على القرص: يحتاج الملف $1، والمتاح $2.'],
   [/^The disk is full — the map was not saved\.$/, 'القرص ممتلئ — لم تُحفظ الخريطة.'],
+  [/^The disk is full — the layer was not saved\.$/, 'القرص ممتلئ — لم تُحفظ الطبقة.'],
+  [/^upload the layer data first$/, 'ارفع بيانات الطبقة أولًا'],
   /* --- map packs --- */
   [/^Layer not found$/, 'الطبقة غير موجودة'],
   [/^Bundled layer is missing$/, 'الطبقة المضمّنة مفقودة'],
@@ -122,6 +161,16 @@ const AR: Rule[] = [
 const RULES: Partial<Record<Lang, Rule[]>> = { ar: AR }
 
 /** The message in `lang` when a translation is known; otherwise unchanged. */
+/* Built-in names that appear inside messages (role names…). */
+const AR_TERMS: Record<string, string> = {
+  'Organization Administrator': 'مسؤول المؤسسة', Administrator: 'المسؤول', 'Form Manager': 'مدير النماذج', 'Company Editor': 'محرر الشركات',
+  Viewer: 'مشاهد', 'Data Import/Export Manager': 'مدير استيراد/تصدير البيانات', 'Data Exchange': 'تبادل البيانات',
+  'Map/Data Manager': 'مدير الخرائط والبيانات', 'Map Manager': 'مدير الخرائط', Auditor: 'مدقق', Manager: 'مدير',
+}
+function localizeTerm(part: string, lang: Lang): string {
+  return lang === 'ar' ? AR_TERMS[part] ?? part : part
+}
+
 export function localizeMessage(message: string, lang: Lang): string {
   const rules = RULES[lang]
   if (!rules || !message) return message
@@ -129,7 +178,7 @@ export function localizeMessage(message: string, lang: Lang): string {
   if (lang === 'ar' && /[\u0600-\u06FF]/.test(message)) return message
   for (const [re, template] of rules) {
     const m = re.exec(message)
-    if (m) return template.replace(/\$(\d)/g, (_, i: string) => m[Number(i)] ?? '')
+    if (m) return template.replace(/\$(\d)/g, (_, i: string) => localizeTerm(m[Number(i)] ?? '', lang))
   }
   return message
 }

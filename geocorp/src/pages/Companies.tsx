@@ -1,3 +1,4 @@
+import { permissionLabel } from '../lib/permissions'
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
@@ -319,9 +320,9 @@ export function Companies() {
               variant="primary"
               icon={can('companies.create') ? 'plus' : 'shield'}
               onClick={() => guard('companies.create', () => { setEditing(null); setFormOpen(true) })}
-              title={can('companies.create') ? undefined : t('perm.denied', { code: 'companies.create' })}
+              title={can('companies.create') ? undefined : t('perm.denied', { code: permissionLabel(t, 'companies.create') })}
             >
-              {can('companies.create') ? t('action.newCompany') : t('perm.denied', { code: 'companies.create' })}
+              {can('companies.create') ? t('action.newCompany') : t('perm.denied', { code: permissionLabel(t, 'companies.create') })}
             </Button>
           </>
         }

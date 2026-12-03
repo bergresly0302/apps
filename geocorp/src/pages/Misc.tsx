@@ -17,7 +17,7 @@ import {
 import {
   DOWNLOAD_SOURCES, RASTER_EVENT, countRegionTiles, downloadRegion, estimateRegionBytes,
   getActiveRasterId, hiddenBundledCount, listLayers, importMbtiles, importMbtilesByReference, pickDeviceLayer, reconnectLayerFile, removeLayer, restoreBundledLayers, resumeDownload, saveMapDurable,
-  storageInfo, importToDeviceDisk, deviceDiskInfo, requestPersistentStorage,
+  storageInfo, importToDeviceDisk, deviceDiskInfo, requestPersistentStorage, shareLayerOnServer,
   type RasterLayer,
 } from '../lib/rasterLayers'
 import {
@@ -207,6 +207,14 @@ export function OfflineMaps() {
       toast(t('raster.unsupportedType', 'Use an MBTiles, PMTiles or GeoPackage archive (.mbtiles / .pmtiles / .gpkg)'), 'error')
       return
     }
+    /* With the GeoCorp server reachable, imported maps go to its disk: shared
+       with every device on the network and kept across reloads. Only
+       without a server is the pack stored in this browser alone. */
+    if (disk) {
+      if (rasterFileRef.current) rasterFileRef.current.value = ''
+      await diskImport(file)
+      return
+    }
     setRasterBusy(true)
     setImporting({ done: 0, total: 0 })
     try {
@@ -300,6 +308,23 @@ export function OfflineMaps() {
      stored once (quota-checked), so the layer opens after a reload with no
      file present. No re-validation, no tile-by-tile copy. */
   const saveMap = async (layer: RasterLayer) => {
+    if (disk) {
+      /* Server reachable → keep it on the server's disk (shared + permanent). */
+      const wasOn = isRasterEnabled(layer.id)
+      setRasterBusy(true)
+      setImporting({ done: 0, total: 0, bytes: 0, bytesTotal: layer.size })
+      try {
+        const shared = await shareLayerOnServer(layer.id, (done, total, bytes, bytesTotal) => setImporting({ done, total, bytes, bytesTotal }))
+        if (wasOn) activateRaster(shared, rasterLayers)
+        toast(t('raster.diskSaved', 'Map saved on the device disk — available on every device connected to this server'))
+      } catch (error) {
+        toast(error instanceof Error ? error.message : t('raster.saveMapFailed', 'The map could not be saved'), 'error')
+      } finally {
+        setRasterBusy(false)
+        setImporting(null)
+      }
+      return
+    }
     try {
       await saveMapDurable(layer.id)
       toast(t('raster.savedMap', 'Map saved — stored in this browser, opens after a reload with no file'))
@@ -555,19 +580,18 @@ export function OfflineMaps() {
               {t('raster.selectDevice', 'Open MBTiles without copying')}
             </Button>
             <Button size="sm" variant="secondary" icon="download" onClick={() => setDownloadOpen(true)}>{t('raster.downloadRegion', 'Download region…')}</Button>
-            {disk && (
-              <Button
-                size="sm"
-                variant="secondary"
-                icon="backup"
-                loading={rasterBusy}
-                onClick={() => diskFileRef.current?.click()}
-                title={t('raster.diskSaveHint', 'Stores the map file on this computer’s disk through the GeoCorp server — limited only by free disk space ({free} free), and shared with every device on the network.').replace('{free}', formatBytes(disk.free))}
-              >
-                {t('raster.diskSave', 'Save to device disk')}
-              </Button>
-            )}
-            <Button size="sm" variant="primary" icon="upload" loading={rasterBusy} onClick={() => rasterFileRef.current?.click()}>{t('raster.import', 'Import from Device')}</Button>
+            <Button
+              size="sm"
+              variant="primary"
+              icon="upload"
+              loading={rasterBusy}
+              onClick={() => rasterFileRef.current?.click()}
+              title={disk
+                ? t('raster.diskSaveHint', 'Stores the map file on this computer’s disk through the GeoCorp server — limited only by free disk space ({free} free), and shared with every device on the network.').replace('{free}', formatBytes(disk.free))
+                : t('raster.browserOnlyHint', 'No GeoCorp server reachable — the map is stored in this browser only')}
+            >
+              {t('raster.import', 'Import from Device')}
+            </Button>
           </>
         }
         flush
@@ -661,8 +685,16 @@ export function OfflineMaps() {
                 {l.source === 'file' && l.needsFile && (
                   <Button size="sm" variant="secondary" icon="link" onClick={() => startReconnect(l)}>{t('raster.reconnect', 'Reconnect file…')}</Button>
                 )}
-                {l.source === 'file' && !l.durable && !l.needsFile && (
-                  <Button size="sm" variant="secondary" icon="backup" onClick={() => void saveMap(l)}>{t('raster.saveMap', 'Save map')}</Button>
+                {l.source === 'file' && !l.needsFile && (disk || !l.durable) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="backup"
+                    onClick={() => void saveMap(l)}
+                    title={disk ? t('raster.shareHint', 'Copies this map to the GeoCorp server so every device on the network sees it and it is kept after a reload') : undefined}
+                  >
+                    {disk ? t('raster.shareOnNetwork', 'Share on network') : t('raster.saveMap', 'Save map')}
+                  </Button>
                 )}
                 {!l.partial && (
                   <>
@@ -1381,7 +1413,7 @@ export function Help() {
         <div className="shortcut-grid">
           {[
             ['/', t('help.focusSearch')], ['n', t('action.newCompany')], ['Esc', t('help.closeDialog')],
-            ['g then d', t('nav.dashboard')], ['g then m', t('nav.map')], ['?', t('help.showShortcuts')],
+            [t('help.keysThen', 'g then {k}').replace('{k}', 'd'), t('nav.dashboard')], [t('help.keysThen', 'g then {k}').replace('{k}', 'm'), t('nav.map')], ['?', t('help.showShortcuts')],
           ].map(([k, v]) => (
             <div key={k} className="row-between">
               <span className="t-xs t-muted">{v}</span>

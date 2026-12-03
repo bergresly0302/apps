@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Button, IconButton, Modal, useToast } from './ui/primitives'
 import { Icon, type IconName } from './ui/Icon'
 import { useStore } from '../lib/store'
-import { useT } from '../lib/i18n'
+import { useT, builtinLabel } from '../lib/i18n'
 import { useGuardedAction } from './ui/PermissionGate'
 import type { FormSectionDef } from '../lib/customFields'
 
@@ -79,7 +79,7 @@ export function SectionManager() {
     guard('settings.organization.manage', () => {
       /* Fields assigned to the deleted section fall back to automatic grouping. */
       setFormSections(formSections.filter((s) => s.id !== deleting.id))
-      toast(t('sections.removed', { name: deleting.title }))
+      toast(t('sections.removed', { name: builtinLabel(t, `formSection.${deleting.id}`, deleting.title) }))
       setDeleting(null)
     })
   }
@@ -98,7 +98,7 @@ export function SectionManager() {
                   className="section-mgr__rename"
                   autoFocus
                   value={renameDraft}
-                  aria-label={t('sections.rename', { name: section.title })}
+                  aria-label={t('sections.rename', { name: builtinLabel(t, `formSection.${section.id}`, section.title) })}
                   onChange={(e) => setRenameDraft(e.target.value)}
                   onBlur={() => saveRename(section)}
                   onKeyDown={(e) => {
@@ -108,7 +108,7 @@ export function SectionManager() {
                 />
               ) : (
                 <span className="section-mgr__name">
-                  {t(`formSection.${section.id}`, section.title)}
+                  {builtinLabel(t, `formSection.${section.id}`, section.title)}
                   {isBuiltin && !isCustom && <span className="field-admin__tag">{t('fields.builtIn')}</span>}
                   {isCustom && <span className="field-admin__tag">{t('sections.pinned', 'Pinned')}</span>}
                 </span>
@@ -118,28 +118,28 @@ export function SectionManager() {
             <IconButton
               name="arrowUp"
               className="icon-btn--sm"
-              label={t('sections.moveUp', { name: section.title })}
+              label={t('sections.moveUp', { name: builtinLabel(t, `formSection.${section.id}`, section.title) })}
               disabled={!canEdit || index === 0 || isCustom || formSections[index - 1]?.id === 'custom'}
               onClick={() => move(index, -1)}
             />
             <IconButton
               name="arrowDown"
               className="icon-btn--sm"
-              label={t('sections.moveDown', { name: section.title })}
+              label={t('sections.moveDown', { name: builtinLabel(t, `formSection.${section.id}`, section.title) })}
               disabled={!canEdit || index === formSections.length - 1 || isCustom || formSections[index + 1]?.id === 'custom'}
               onClick={() => move(index, 1)}
             />
             <IconButton
               name="edit"
               className="icon-btn--sm"
-              label={t('sections.rename', { name: section.title })}
+              label={t('sections.rename', { name: builtinLabel(t, `formSection.${section.id}`, section.title) })}
               disabled={!canEdit}
               onClick={() => startRename(section)}
             />
             <IconButton
               name={section.hidden ? 'eyeOff' : 'eye'}
               className="icon-btn--sm"
-              label={t(section.hidden ? 'sections.show' : 'sections.hide', { name: section.title })}
+              label={t(section.hidden ? 'sections.show' : 'sections.hide', { name: builtinLabel(t, `formSection.${section.id}`, section.title) })}
               active={section.hidden}
               disabled={!canEdit || isCustom}
               onClick={() => toggleHidden(section)}
@@ -148,7 +148,7 @@ export function SectionManager() {
               <IconButton
                 name="trash"
                 className="icon-btn--sm"
-                label={t('sections.remove', { name: section.title })}
+                label={t('sections.remove', { name: builtinLabel(t, `formSection.${section.id}`, section.title) })}
                 disabled={!canEdit}
                 onClick={() => setDeleting(section)}
               />
@@ -175,7 +175,7 @@ export function SectionManager() {
             aria-label={t('sections.icon', 'Icon')}
             onChange={(e) => setNewIcon(e.target.value as typeof newIcon)}
           >
-            {ALLOWED_ICONS.map((icon) => <option key={icon} value={icon}>{icon}</option>)}
+            {ALLOWED_ICONS.map((icon) => <option key={icon} value={icon}>{t(`icon.${icon}`, icon)}</option>)}
           </select>
           <Button size="sm" variant="secondary" icon="plus" disabled={!canEdit || !newTitle.trim()} onClick={addSection}>
             {t('sections.add', 'Add')}
@@ -188,7 +188,7 @@ export function SectionManager() {
         <Modal
           open
           onClose={() => setDeleting(null)}
-          title={t('sections.removeTitle', { name: deleting.title })}
+          title={t('sections.removeTitle', { name: builtinLabel(t, `formSection.${deleting.id}`, deleting.title) })}
           description={t('sections.removeBody')}
           footer={
             <>

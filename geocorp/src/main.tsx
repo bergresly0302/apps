@@ -8,6 +8,7 @@ import { I18nProvider } from './lib/i18n'
 import { ErrorBoundary } from './components/ui/ErrorBoundary'
 import { prepareProfileStorage, PROFILE_KEYS } from './lib/profileFile'
 import { browserStoreHydrate } from './lib/browserStore'
+import { reconcileBrowserWithServer } from './lib/browserReset'
 import '@fontsource-variable/ibm-plex-sans/wght.css'
 import '@fontsource/ibm-plex-sans-arabic/arabic-400.css'
 import '@fontsource/ibm-plex-sans-arabic/arabic-500.css'
@@ -19,18 +20,39 @@ import './styles/index.css'
 
 /* The service worker is production-only so local development never serves stale bundles. */
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {
-      /* offline shell is optional — the app still runs online */
-    })
+  /* A newer build took over (after git pull + npm run build): reload once so
+     the page runs the new code instead of the one already in memory. */
+  const hadController = Boolean(navigator.serviceWorker.controller)
+  let reloaded = false
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return
+    reloaded = true
+    window.location.reload()
   })
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+      .then((reg) => reg.update())
+      .catch(() => {
+        /* offline shell is optional — the app still runs online */
+      })
+  })
+} else if (import.meta.env.DEV && 'serviceWorker' in navigator) {
+  /* Development never uses the offline shell — remove one left behind by an
+     earlier `npm run preview` on the same address, so it cannot serve old files. */
+  void navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => void r.unregister())).catch(() => {})
 }
 
-/* Boot order: expanded browser store (IndexedDB) → project profile file →
-   legacy localStorage cache. The profile file only applies when the browser
-   store has nothing yet, so the freshest local working set always wins. */
+/* Boot order:
+   1. Ask the GeoCorp server which data folder it serves (/api/instance).
+      If this browser's cache belongs to another folder (or it has never
+      seen this server) the cache is dropped — old data from a previous
+      session never comes back, and is never pushed into the new folder.
+   2. Otherwise the browser store (IndexedDB) supplies the working set and
+      the delta sync brings other devices' changes; without a server the
+      app runs from the browser cache alone (offline). */
 void (async () => {
-  const fromBrowser = await browserStoreHydrate(Object.values(PROFILE_KEYS))
+  const mode = await reconcileBrowserWithServer()
+  const fromBrowser = mode === 'server' ? false : await browserStoreHydrate(Object.values(PROFILE_KEYS))
   await prepareProfileStorage({ apply: !fromBrowser })
 })().finally(() => {
   createRoot(document.getElementById('root')!).render(

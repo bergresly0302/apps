@@ -1,3 +1,4 @@
+import { permissionLabel } from '../../lib/permissions'
 import { useMemo, useState } from 'react'
 import { Icon } from '../ui/Icon'
 import { Badge, Button, IconButton, ConfirmDialog, useToast } from '../ui/primitives'
@@ -88,8 +89,8 @@ export function DetailsPanel({
             size="sm"
             variant="primary"
             icon={can('companies.edit') ? 'edit' : 'shield'}
-            onClick={() => (can('companies.edit') ? onEdit() : toast(t('perm.denied', { code: 'companies.edit' }), 'warning'))}
-            title={can('companies.edit') ? undefined : t('perm.denied', { code: 'companies.edit' })}
+            onClick={() => (can('companies.edit') ? onEdit() : toast(t('perm.denied', { code: permissionLabel(t, 'companies.edit') }), 'warning'))}
+            title={can('companies.edit') ? undefined : t('perm.denied', { code: permissionLabel(t, 'companies.edit') })}
           >
             {t('details.edit')}
           </Button>
@@ -100,8 +101,8 @@ export function DetailsPanel({
             size="sm"
             variant="ghost"
             icon="archive"
-            onClick={() => (can('companies.archive') ? setConfirmArchive(true) : toast(t('perm.denied', { code: 'companies.archive' }), 'warning'))}
-            title={can('companies.archive') ? undefined : t('perm.denied', { code: 'companies.archive' })}
+            onClick={() => (can('companies.archive') ? setConfirmArchive(true) : toast(t('perm.denied', { code: permissionLabel(t, 'companies.archive') }), 'warning'))}
+            title={can('companies.archive') ? undefined : t('perm.denied', { code: permissionLabel(t, 'companies.archive') })}
           >
             {t('details.archive')}
           </Button>
@@ -308,7 +309,7 @@ export function DetailsPanel({
         body={t('details.archiveBody')}
         confirmLabel={t('details.archiveConfirm')}
         onConfirm={() => {
-          if (!can('companies.archive')) { setConfirmArchive(false); toast(t('perm.denied', { code: 'companies.archive' }), 'warning'); return }
+          if (!can('companies.archive')) { setConfirmArchive(false); toast(t('perm.denied', { code: permissionLabel(t, 'companies.archive') }), 'warning'); return }
           archiveCompany(company.id)
           setConfirmArchive(false)
           toast(t('details.archived', { name: company.name }))

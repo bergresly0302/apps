@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Button, ConfirmDialog, Field, Modal, Segmented } from './ui/primitives'
 import { FieldControl } from './FieldControl'
-import { useT } from '../lib/i18n'
+import { useT, builtinLabel } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import {
   CUSTOM_FIELD_TYPES,
@@ -229,7 +229,7 @@ export function FieldEditor({
             >
               <option value="auto">{t('field.formSectionAuto', 'Automatic')}</option>
               {formSections.map((section) => (
-                <option key={section.id} value={section.id}>{t(`formSection.${section.id}`, section.title)}</option>
+                <option key={section.id} value={section.id}>{builtinLabel(t, `formSection.${section.id}`, section.title)}</option>
               ))}
             </select>
           </Field>

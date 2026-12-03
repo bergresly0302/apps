@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
-  Badge, Button, Card, ConfirmDialog, EmptyState, Field, IconButton, Menu, Modal,
+  Badge, Button, Card, ConfirmDialog, EmptyState, IconButton, Menu,
   Tabs, useToast,
 } from '../components/ui/primitives'
 import { HealthRing } from '../components/ui/charts'
@@ -17,6 +17,7 @@ import { statuses } from '../lib/seed'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { useT } from '../lib/i18n'
 import { categoryLabel } from '../lib/categoryLabels'
+import { CompanyForm } from '../components/CompanyForm'
 
 type Tab = 'overview' | 'map' | 'contacts' | 'documents' | 'history'
 
@@ -32,7 +33,6 @@ export function CompanyDetail() {
   const [tab, setTab] = useState<Tab>('overview')
   const [confirmArchive, setConfirmArchive] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
-  const [draft, setDraft] = useState({ name: '', description: '', city: '', email: '', phone: '' })
 
   const peers = useMemo(
     () => companies.filter((c) => c.categoryId === company?.categoryId && c.id !== company?.id).slice(0, 4),
@@ -55,22 +55,7 @@ export function CompanyDetail() {
   const cat = categories.find((c) => c.id === company.categoryId)
   const st = statuses.find((s) => s.id === company.statusId)
 
-  const openEdit = () => {
-    setDraft({
-      name: company.name,
-      description: company.description,
-      city: company.city,
-      email: company.email,
-      phone: company.phone,
-    })
-    setEditOpen(true)
-  }
-
-  const saveEdit = () => {
-    updateCompany(company.id, draft)
-    setEditOpen(false)
-    toast(t('detail.companyUpdated'))
-  }
+  const openEdit = () => setEditOpen(true)
 
   const detailRow = (label: string, value: React.ReactNode) => (
     <div className="detail-row">
@@ -403,37 +388,13 @@ export function CompanyDetail() {
         </aside>
       </div>
 
-      <Modal
+      {/* Edit uses the full company form — every field (hidden ones included),
+          photos, logo and attachments, with the same validation as Add. */}
+      <CompanyForm
         open={editOpen}
+        company={company}
         onClose={() => setEditOpen(false)}
-        title={t('detail.editTitle', { name: company.name })}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setEditOpen(false)}>{t('action.cancel')}</Button>
-            <Button variant="primary" icon="check" onClick={saveEdit}>{t('action.saveChanges')}</Button>
-          </>
-        }
-      >
-        <div className="stack-4">
-          <Field label={t('export.col.name', 'Company name')} required htmlFor="ed-name">
-            <input id="ed-name" className="input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-          </Field>
-          <div className="form-grid-2">
-            <Field label={t('export.col.city', 'City')} htmlFor="ed-city">
-              <input id="ed-city" className="input" value={draft.city} onChange={(e) => setDraft({ ...draft, city: e.target.value })} />
-            </Field>
-            <Field label={t('export.col.phone', 'Telephone')} htmlFor="ed-phone">
-              <input id="ed-phone" className="input" value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} />
-            </Field>
-          </div>
-          <Field label={t('export.col.email', 'Email')} htmlFor="ed-email">
-            <input id="ed-email" className="input" value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} />
-          </Field>
-          <Field label={t('export.col.description', 'Description')} htmlFor="ed-desc">
-            <textarea id="ed-desc" className="textarea" rows={4} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
-          </Field>
-        </div>
-      </Modal>
+      />
 
       <ConfirmDialog
         open={confirmArchive}

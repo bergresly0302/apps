@@ -37,8 +37,8 @@ export function PermissionDenied({ codes, title }: { codes: PermissionCode[]; ti
           <span className="perm-denied__icon"><Icon name="shield" size={22} /></span>
           <h1 className="perm-denied__title">{title ?? t('gate.noAccess', 'You do not have access to this screen')}</h1>
           <p className="perm-denied__text">
-            {t('gate.needs', { code: describeRequirement(codes) }, 'This needs the {code} permission. Your role')}
-            {roleName ? <> — <strong>{roleName}</strong> —</> : null}{' '}
+            {t('gate.needs', { code: describeRequirement(codes, t) }, 'This needs the {code} permission. Your role')}
+            {roleName ? <> — <strong>{t(`role.${actor.roleId}`, roleName)}</strong> —</> : null}{' '}
             {t('gate.grants', { n: permissions.size }, 'grants {n} of 34 codes and does not include it.')}
           </p>
 

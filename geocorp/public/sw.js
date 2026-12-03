@@ -1,13 +1,28 @@
 /**
- * Offline shell for the web (PWA) build.
- * The registry data lives in localStorage and geography is bundled, so caching
- * the app shell is enough to make the whole product usable with no network.
+ * Offline shell for the web (PWA) build (`npm run build` + `npm run preview`).
+ *
+ * NETWORK FIRST: whenever the GeoCorp server answers, the page and its files
+ * come from the server, so a new build (after `git pull` + `npm run build`)
+ * shows up on the next reload. The cache is only a fallback that makes the
+ * app open with no connection.
+ *
+ * The previous version served everything cache-first, which kept showing an
+ * old build forever on a machine that had opened the app once — this version
+ * also deletes those old caches when it activates.
+ *
+ * Hashed build files (/assets/name-HASH.js) never change, so they may be
+ * answered from the cache directly.
  */
-const CACHE = 'geocorp-shell-v1'
+const CACHE = 'geocorp-shell-v2'
 const SHELL = ['/', '/index.html', '/icon.svg', '/manifest.webmanifest']
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()))
+  event.waitUntil(
+    caches.open(CACHE)
+      .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' }))))
+      .catch(() => { /* offline install — the shell fills on first use */ })
+      .then(() => self.skipWaiting()),
+  )
 })
 
 self.addEventListener('activate', (event) => {
@@ -18,22 +33,37 @@ self.addEventListener('activate', (event) => {
   )
 })
 
+const put = (request, res) => {
+  if (!res || !res.ok || res.type === 'opaque') return
+  const copy = res.clone()
+  caches.open(CACHE).then((c) => c.put(request, copy)).catch(() => {})
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event
-  if (request.method !== 'GET' || new URL(request.url).origin !== self.location.origin) return
-  /* Profile-file API: always network-direct — a cached profile would shadow
-     the file on disk and replay stale data at boot. */
-  if (new URL(request.url).pathname.startsWith('/api/')) return
+  const url = new URL(request.url)
+  if (request.method !== 'GET' || url.origin !== self.location.origin) return
+  /* Data APIs and live events: always straight to the server. */
+  if (url.pathname.startsWith('/api/')) return
+
+  /* Immutable hashed build files: cache first. */
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(request).then((hit) => hit || fetch(request).then((res) => { put(request, res); return res })),
+    )
+    return
+  }
+
+  /* Pages and everything else: network first, cache as offline fallback. */
   event.respondWith(
-    caches.match(request).then((hit) => {
-      if (hit) return hit
-      return fetch(request)
-        .then((res) => {
-          const copy = res.clone()
-          caches.open(CACHE).then((c) => c.put(request, copy)).catch(() => {})
-          return res
-        })
-        .catch(() => caches.match('/index.html').then((r) => r || Response.error()))
-    }),
+    fetch(request, { cache: 'no-store' })
+      .then((res) => { put(request, res); return res })
+      .catch(() =>
+        caches.match(request).then((hit) => {
+          if (hit) return hit
+          if (request.mode === 'navigate') return caches.match('/index.html').then((r) => r || Response.error())
+          return Response.error()
+        }),
+      ),
   )
 })

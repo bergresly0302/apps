@@ -10,6 +10,7 @@
  * back to the English dictionary, then to the fallback the caller passed, so an
  * untranslated corner of the app degrades to English rather than to a key name.
  */
+import { RASTER_EVENT } from './events'
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 
 export type Lang = 'en' | 'ar'
@@ -2302,6 +2303,102 @@ const en: Record<string, string> = {
   'formSection.other': 'Other fields',
   'field.imageAttached': 'Image attached',
   'unit.eur': 'EUR',
+  /* round 3 — rendered-audit findings */
+  'dash.yoy': '+18.4% YoY',
+  'cat.viewRecords': 'View {name} records',
+  'help.keysThen': 'g then {k}',
+  'icon.grid': 'Grid',
+  'icon.file': 'File',
+  'icon.mail': 'Mail',
+  'icon.pin': 'Pin',
+  'icon.command': 'Device',
+  'icon.diamond': 'Diamond',
+  'icon.image': 'Image',
+  'icon.star': 'Star',
+  'icon.building': 'Building',
+  'icon.tags': 'Tags',
+  'icon.globe': 'Globe',
+  'icon.shield': 'Shield',
+  'settings.formDefinition': 'Form definition',
+  'settings.dataLocation': 'Data location',
+  'settings.dataLocationValue': 'This computer — data/ folder of the GeoCorp server',
+  'settings.min15': '15 min',
+  'settings.min30': '30 min',
+  'settings.hour1': '1 hour',
+  'settings.never': 'Never',
+  'settings.activeNow': 'Active now',
+  'settings.version': 'Version',
+  'settings.runtime': 'Runtime',
+  'settings.runtimeValue': 'Web app (PWA) + GeoCorp server on this computer',
+  'settings.engine': 'Engine',
+  'settings.offlineStorage': 'Offline storage',
+  'settings.offlineStorageValue': 'Server disk (data/) + browser cache',
+  'settings.mapData': 'Map data',
+  'settings.mapDataValue': 'Natural Earth (built in) + your map packs',
+  'layer.name.bundled-satellite-israel': 'Satellite — Israel region (z0–9)',
+  'layer.name.bundled-terrain-israel': 'Terrain — Israel region (z0–10)',
+  'layer.name.bundled-satellite-europe': 'Satellite — Europe (z0–6)',
+  'layer.name.bundled-terrain-europe': 'Terrain — Europe (z0–6)',
+  'layer.name.stream-gibs-satellite': 'GIBS Satellite (online)',
+  'layer.name.stream-opentopo-terrain': 'OpenTopoMap Terrain (online)',
+  'fb.fieldAdded': '{field} field added to {section}',
+  'country.bulgaria': 'Bulgaria',
+  'country.germany': 'Germany',
+  'country.netherlands': 'Netherlands',
+  'country.italy': 'Italy',
+  'country.france': 'France',
+  'country.spain': 'Spain',
+  'common.or': 'or',
+  'common.listSep': ', ',
+  'gate.thisScreen': 'this screen',
+  'icon.layers': 'Layers',
+  'icon.trend': 'Trend',
+  'permWhere.companies.view': 'Registry, map, detail, archive',
+  'permWhere.companies.create': 'Add company buttons and the create form',
+  'permWhere.companies.edit': 'Edit actions, inline fields, photo upload',
+  'permWhere.companies.archive': 'Archive/restore actions',
+  'permWhere.companies.delete': 'Delete in archive screen',
+  'permWhere.forms.view': 'Forms list, builder read mode',
+  'permWhere.forms.create': 'New form action',
+  'permWhere.forms.edit': 'Builder canvas edits',
+  'permWhere.forms.publish': 'Publish action, version menu',
+  'permWhere.forms.delete': 'Form row menu',
+  'permWhere.fields.create': 'Builder field palette',
+  'permWhere.fields.edit': 'Builder inspector',
+  'permWhere.fields.archive': 'Field remove → archive',
+  'permWhere.fields.remove': 'Permanent delete in field menu',
+  'permWhere.maps.manage': 'Offline maps upload and layer toggles',
+  'permWhere.maps.import': 'Upload MBTiles/GeoJSON',
+  'permWhere.maps.download': 'Install/download package action',
+  'permWhere.maps.delete': 'Remove installed package',
+  'permWhere.data.import': 'Import / export importer',
+  'permWhere.data.export': 'Export actions, map image export',
+  'permWhere.sync.manage': 'Sync now, retry, conflict resolution',
+  'permWhere.settings.view': 'Settings screen',
+  'permWhere.settings.organization.manage': 'Organization tab',
+  'permWhere.settings.users.manage': 'Users & roles screen',
+  'permWhere.settings.roles.manage': 'Role editor',
+  'permWhere.settings.categories.manage': 'Categories screen',
+  'permWhere.settings.statuses.manage': 'Categories → statuses',
+  'permWhere.settings.backup.manage': 'Backup screen',
+  'permWhere.backup.create': 'Create backup action',
+  'permWhere.backup.restore': 'Restore action',
+  'permWhere.audit.view': 'Audit history screen',
+  'permWhere.settings.audit.view': 'Audit trail filtered to settings events',
+  'permWhere.settings.map.manage': 'Map defaults in Settings',
+  'permWhere.settings.sync.manage': 'Sync schedule in Settings',
+  'permWhere.settings.appearance.manage': 'Appearance overrides, Navigation and Interface tabs, in-app inspector',
+  'perm.settings.appearance.manage': 'Customize interface, navigation and layout',
+  'settings.browser': 'Browser',
+  'settings.resetBrowser': 'Clear this browser’s data',
+  'settings.resetBrowserTitle': 'Clear everything stored in this browser?',
+  'settings.resetBrowserBody': 'Removes the data GeoCorp cached in this browser: the records copy, maps saved in the browser, layer caches, your sign-in and the offline app files. Data on the GeoCorp server (the data/ folder) is not touched — it loads again right after the page reloads.',
+  'settings.resetBrowserConfirm': 'Clear and reload',
+  'settings.resetBrowserBusy': 'Clearing this browser’s data…',
+  'raster.shareOnNetwork': 'Share on network',
+  'raster.shareHint': 'Copies this map to the GeoCorp server so every device on the network sees it and it is kept after a reload',
+  'raster.browserOnlyHint': 'No GeoCorp server reachable — the map is stored in this browser only',
+  'settings.build': 'Build',
 }
 
 const ar: Record<string, string> = {
@@ -3838,7 +3935,7 @@ const ar: Record<string, string> = {
   'io.withoutCoordsCount': '{n} أُنشئت دون إحداثيات',
   'io.importSummary': 'تم استيراد {created} شركة، وتحديث {updated}',
   'io.photosBundled': '{n} صورة — مضمنة في All_images/ (المجموعة كاملة) وimages/ (الرئيسية) داخل الأرشيف',
-  'io.documentsDesc': 'يسرد أسماء المستندات وأحجامها في ملف manifest',
+  'io.documentsDesc': 'يسرد أسماء المستندات وأحجامها في ملف بيان (manifest.json)',
   'io.deliveredArchive': 'يُسلَّم كأرشيف يحتوي ملف البيانات ومجلد All_images/ (المجموعة كاملة) وimages/ (الصورة الرئيسية لكل شركة)',
   'io.singleFile': 'ملف واحد',
   'io.exportFailed': 'فشل التصدير',
@@ -4216,7 +4313,7 @@ const ar: Record<string, string> = {
   'gate.grants': 'يمنحك {n} من 34 رمزًا ولا تتضمنها.',
   'gate.accessSent': 'تم إرسال طلب الوصول إلى مسؤولي مؤسستك',
   'gate.requestAccess': 'طلب الوصول',
-  'gate.footnote': 'يمكن للمسؤولين منح هذه الصلاحية من Users & roles → Roles & permissions، أو يمكنك تبديل الدور من قائمة الحساب.',
+  'gate.footnote': 'يمكن للمسؤولين منح هذه الصلاحية من «المستخدمون والأدوار ← الأدوار والصلاحيات»، أو يمكنك تبديل الدور من قائمة الحساب.',
   'list.selectedCount': 'محدد',
   'list.exportedCount': 'تم تصدير {n} سجل',
   'list.duplicated': 'تم نسخ السجلات',
@@ -4286,7 +4383,7 @@ const ar: Record<string, string> = {
   'gate.noAccessTo': 'لا تملك صلاحية الوصول إلى {screen}',
   'field.seedHelp.company_name': 'الاسم القانوني / التجاري',
   'field.seedHelp.contacts': 'الاسم، الدور، البريد، الهاتف',
-  'field.seedHelp.revenue_per_employee': 'annual_revenue / employees',
+  'field.seedHelp.revenue_per_employee': 'الإيرادات السنوية ÷ عدد الموظفين',
   'field.seedHelp.legacy_code': 'مؤرشف — القيم التاريخية محفوظة',
   /* Stage V batch 2: permission matrix, storage breakdown, changelog, map sources */
   'perm.companies.view': 'عرض الشركات',
@@ -4587,6 +4684,102 @@ const ar: Record<string, string> = {
   'formSection.other': 'حقول أخرى',
   'field.imageAttached': 'صورة مرفقة',
   'unit.eur': 'يورو',
+  /* round 3 — rendered-audit findings */
+  'dash.yoy': '‎+18.4%‎ مقارنة بالعام الماضي',
+  'cat.viewRecords': 'عرض سجلات {name}',
+  'help.keysThen': 'g ثم {k}',
+  'icon.grid': 'شبكة',
+  'icon.file': 'ملف',
+  'icon.mail': 'بريد',
+  'icon.pin': 'دبوس',
+  'icon.command': 'جهاز',
+  'icon.diamond': 'معيّن',
+  'icon.image': 'صورة',
+  'icon.star': 'نجمة',
+  'icon.building': 'مبنى',
+  'icon.tags': 'وسوم',
+  'icon.globe': 'كرة أرضية',
+  'icon.shield': 'درع',
+  'settings.formDefinition': 'تعريف النموذج',
+  'settings.dataLocation': 'موقع البيانات',
+  'settings.dataLocationValue': 'هذا الحاسوب — مجلد data/‎ في خادم GeoCorp',
+  'settings.min15': '15 دقيقة',
+  'settings.min30': '30 دقيقة',
+  'settings.hour1': 'ساعة واحدة',
+  'settings.never': 'أبدًا',
+  'settings.activeNow': 'نشط الآن',
+  'settings.version': 'الإصدار',
+  'settings.runtime': 'بيئة التشغيل',
+  'settings.runtimeValue': 'تطبيق ويب (PWA) + خادم GeoCorp على هذا الحاسوب',
+  'settings.engine': 'المحرّك',
+  'settings.offlineStorage': 'التخزين دون اتصال',
+  'settings.offlineStorageValue': 'قرص الخادم (data/‎) + ذاكرة المتصفح المؤقتة',
+  'settings.mapData': 'بيانات الخرائط',
+  'settings.mapDataValue': 'Natural Earth (مدمجة) + حزم خرائطك',
+  'layer.name.bundled-satellite-israel': 'قمر صناعي — منطقة إسرائيل (z0–9)',
+  'layer.name.bundled-terrain-israel': 'تضاريس — منطقة إسرائيل (z0–10)',
+  'layer.name.bundled-satellite-europe': 'قمر صناعي — أوروبا (z0–6)',
+  'layer.name.bundled-terrain-europe': 'تضاريس — أوروبا (z0–6)',
+  'layer.name.stream-gibs-satellite': 'قمر صناعي GIBS (عبر الإنترنت)',
+  'layer.name.stream-opentopo-terrain': 'تضاريس OpenTopoMap (عبر الإنترنت)',
+  'fb.fieldAdded': 'أُضيف الحقل {field} إلى {section}',
+  'country.bulgaria': 'بلغاريا',
+  'country.germany': 'ألمانيا',
+  'country.netherlands': 'هولندا',
+  'country.italy': 'إيطاليا',
+  'country.france': 'فرنسا',
+  'country.spain': 'إسبانيا',
+  'common.or': 'أو',
+  'common.listSep': '، ',
+  'gate.thisScreen': 'هذه الشاشة',
+  'icon.layers': 'طبقات',
+  'icon.trend': 'اتجاه',
+  'permWhere.companies.view': 'السجل، الخريطة، صفحة التفاصيل، الأرشيف',
+  'permWhere.companies.create': 'أزرار إضافة شركة ونموذج الإنشاء',
+  'permWhere.companies.edit': 'إجراءات التعديل، الحقول المباشرة، رفع الصور',
+  'permWhere.companies.archive': 'إجراءات الأرشفة والاستعادة',
+  'permWhere.companies.delete': 'الحذف في شاشة الأرشيف',
+  'permWhere.forms.view': 'قائمة النماذج، وضع القراءة في المنشئ',
+  'permWhere.forms.create': 'إجراء نموذج جديد',
+  'permWhere.forms.edit': 'تعديلات لوحة المنشئ',
+  'permWhere.forms.publish': 'إجراء النشر، قائمة الإصدارات',
+  'permWhere.forms.delete': 'قائمة صف النموذج',
+  'permWhere.fields.create': 'لوحة حقول المنشئ',
+  'permWhere.fields.edit': 'مفتش المنشئ',
+  'permWhere.fields.archive': 'إزالة الحقل ← أرشفة',
+  'permWhere.fields.remove': 'الحذف النهائي في قائمة الحقل',
+  'permWhere.maps.manage': 'رفع الخرائط دون اتصال وتبديل الطبقات',
+  'permWhere.maps.import': 'رفع MBTiles/GeoJSON',
+  'permWhere.maps.download': 'إجراء تثبيت/تنزيل الحزمة',
+  'permWhere.maps.delete': 'إزالة الحزمة المثبتة',
+  'permWhere.data.import': 'أداة الاستيراد / التصدير',
+  'permWhere.data.export': 'إجراءات التصدير، تصدير صورة الخريطة',
+  'permWhere.sync.manage': 'المزامنة الآن، إعادة المحاولة، حل التعارضات',
+  'permWhere.settings.view': 'شاشة الإعدادات',
+  'permWhere.settings.organization.manage': 'تبويب المؤسسة',
+  'permWhere.settings.users.manage': 'شاشة المستخدمين والأدوار',
+  'permWhere.settings.roles.manage': 'محرر الأدوار',
+  'permWhere.settings.categories.manage': 'شاشة الفئات',
+  'permWhere.settings.statuses.manage': 'الفئات ← الحالات',
+  'permWhere.settings.backup.manage': 'شاشة النسخ الاحتياطي',
+  'permWhere.backup.create': 'إجراء إنشاء نسخة احتياطية',
+  'permWhere.backup.restore': 'إجراء الاستعادة',
+  'permWhere.audit.view': 'شاشة سجل التدقيق',
+  'permWhere.settings.audit.view': 'سجل التدقيق مصفّى على أحداث الإعدادات',
+  'permWhere.settings.map.manage': 'إعدادات الخريطة الافتراضية في الإعدادات',
+  'permWhere.settings.sync.manage': 'جدول المزامنة في الإعدادات',
+  'permWhere.settings.appearance.manage': 'تخصيص المظهر، تبويبا التنقل والواجهة، المفتش داخل التطبيق',
+  'perm.settings.appearance.manage': 'تخصيص الواجهة والتنقل والتخطيط',
+  'settings.browser': 'متصفح',
+  'settings.resetBrowser': 'مسح بيانات هذا المتصفح',
+  'settings.resetBrowserTitle': 'مسح كل ما خُزّن في هذا المتصفح؟',
+  'settings.resetBrowserBody': 'يزيل البيانات التي خزّنها GeoCorp مؤقتًا في هذا المتصفح: نسخة السجلات، والخرائط المحفوظة في المتصفح، وذاكرة الطبقات، وتسجيل دخولك، وملفات التطبيق دون اتصال. لا تُمسّ البيانات الموجودة على خادم GeoCorp (مجلد data/‎) — فهي تُحمَّل من جديد فور إعادة تحميل الصفحة.',
+  'settings.resetBrowserConfirm': 'امسح وأعد التحميل',
+  'settings.resetBrowserBusy': 'جارٍ مسح بيانات هذا المتصفح…',
+  'raster.shareOnNetwork': 'مشاركة على الشبكة',
+  'raster.shareHint': 'ينسخ هذه الخريطة إلى خادم GeoCorp لتظهر على كل جهاز في الشبكة وتبقى بعد إعادة التحميل',
+  'raster.browserOnlyHint': 'لا يوجد خادم GeoCorp متاح — ستُحفظ الخريطة في هذا المتصفح فقط',
+  'settings.build': 'البناء',
 }
 
 export const dictionaries: Record<Lang, Record<string, string>> = { en, ar }
@@ -4597,6 +4790,30 @@ export const dictionaries: Record<Lang, Record<string, string>> = { en, ar }
  * caller's fallback text. `{name}`-style placeholders are substituted from
  * `vars`, and strings without placeholders are returned untouched.
  */
+/**
+ * Label for a user-editable built-in name (form section, seed field…): the
+ * default English name renders in the interface language, but a name the
+ * user typed (a rename) is shown exactly as written.
+ */
+export function builtinLabel(t: (key: string, fallback?: string) => string, key: string, current: string): string {
+  const english = dictionaries.en[key]
+  return english === undefined || english === current ? t(key, current) : current
+}
+
+/** Built-in choice values (seed categories, statuses, countries) shown in the
+ *  interface language; anything the user typed stays verbatim. */
+let optionIndex: Map<string, string> | null = null
+export function optionLabel(t: (key: string, fallback?: string) => string, value: string): string {
+  if (!optionIndex) {
+    optionIndex = new Map()
+    for (const [k, v] of Object.entries(dictionaries.en)) {
+      if (/^(cat|status|country)\.[a-z-]+$/.test(k) && !optionIndex.has(v)) optionIndex.set(v, k)
+    }
+  }
+  const key = optionIndex.get(value)
+  return key ? t(key, value) : value
+}
+
 export function translate(
   lang: Lang,
   key: string,
@@ -4654,6 +4871,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     } catch {
       /* the session keeps the choice in memory */
     }
+    activeLang = lang
+    /* Lists that localise names when they are built (map layers…) rebuild. */
+    try { window.dispatchEvent(new Event(RASTER_EVENT)) } catch { /* non-DOM */ }
   }, [lang])
 
   const setLang = useCallback((next: Lang) => setLangState(next), [])
