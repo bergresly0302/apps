@@ -68,6 +68,9 @@ import {
   adoptLegacyPending,
   applyServerConflicts,
   beaconQueued,
+  clearQueue,
+  dirtyEntry,
+  dirtyIds,
   getConflicts,
   getSyncStatus,
   mergePulled,
@@ -402,6 +405,8 @@ interface Store {
   conflicts: SyncConflict[]
   resolveConflict: (id: string, keep: 'local' | 'server') => Promise<{ ok: boolean; error?: string }>
   retrySync: () => void
+  /** Throw away this device's unsent edits and reload the saved (server) copy. */
+  discardPending: () => Promise<boolean>
   organization: Organization
   setOrganization: (next: Organization) => void
 
@@ -860,6 +865,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.clearInterval(id)
     }
   }, [pullJournalNow])
+  /* Another member (or role) signing in sees their own journal at once. */
+  useEffect(() => { void pullJournalNow() }, [actor.id, actor.roleId, pullJournalNow])
 
   const createCompany = useCallback((input: Partial<Company>, opts?: { silent?: boolean }) => {
     const actorSnapshot = actorRef.current
@@ -1292,6 +1299,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       .finally(() => setSyncing(false))
   }, [toast, runSync])
 
+  const discardPending = useCallback(async (): Promise<boolean> => {
+    const listing = await listServerRecords()
+    if (!listing) return false
+    const createdOnly = new Set(dirtyIds().filter((id) => dirtyEntry(id)?.created))
+    clearQueue()
+    const kept = companiesRef.current.filter((c) => !createdOnly.has(c.id))
+    const byId = new Map(listing.records.filter((r) => !r.deleted && r.data).map((r) => [r.data!.id, r.data as Company]))
+    const restored = kept.map((c) => byId.get(c.id) ?? c)
+    for (const [id, data] of byId) if (!restored.some((c) => c.id === id)) restored.push(data)
+    const next = relabel(restored.map((c) => ({ ...c, syncState: 'synced' as const })))
+    trackedRef.current = next
+    companiesRef.current = next
+    setCompanies(next)
+    recordAudit({ actor: actorRef.current.name, action: 'Discarded unsent changes', target: tx('sync.thisDeviceName', 'This device'), kind: 'system', tone: 'warning' })
+    return true
+  }, [])
+
   /** Retry sending now (the error banner's "Retry now" button). */
   const retrySync = useCallback(() => {
     pushFailures.current = 0
@@ -1587,6 +1611,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       conflicts,
       resolveConflict,
       retrySync,
+      discardPending,
       organization,
       setOrganization,
       form,
@@ -1626,7 +1651,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       canAny: (codes: PermissionCode[]) => canAny(actor, codes, roles),
     }),
     [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
-      archiveCompany, restoreCompany, deleteCompany, duplicateCompany, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, organization, setOrganization, form, fieldDefs,
+      archiveCompany, restoreCompany, deleteCompany, duplicateCompany, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
       addField, updateField, removeField, reorderField, addOption, removeOption, setFieldHidden,
       replaceFieldDefs, restoreDefaultFieldDefs,
       setTheme, toggleTheme, setSidebarCollapsed, setDensity, setFormLayout, setAppearance, setUiOverride, resetUiOverride, resetUiOverrides, setFormSections, resetFormSections, prefs.nav, setNav, resetNav, visibleNotifications, markAllRead, pushNotification, pendingUsers, reviewAccount, syncNow,

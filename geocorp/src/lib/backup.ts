@@ -1,5 +1,11 @@
 /**
- * Local backups of the registry — real snapshots, not a mock.
+ * Backups of the registry — real, verified snapshots.
+ *
+ * With a GeoCorp server (the normal case) every archive lives on the SERVER's
+ * disk (`/api/backups`): shared by every device, taken automatically once a
+ * day (14 kept), and restored for every device at once with a safety copy
+ * first. Without a server (static copy) the browser-only snapshots below are
+ * used instead.
  *
  * What a snapshot holds: every profile key (records, form fields,
  * categories, UI preferences, imagery tombstones/kind picks — PROFILE_KEYS),
@@ -21,6 +27,7 @@
  */
 import { PROFILE_KEYS, flushProfile, scheduleProfileSave } from './profileFile'
 import { browserStoreGet, browserStoreSet } from './browserStore'
+import { serverKnown, sessionHeaders } from './auth'
 
 export type BackupKind = 'Automatic' | 'Manual' | 'Safety' | 'Imported'
 
@@ -43,7 +50,11 @@ export interface BackupEntry {
   checksum: string
   verified: boolean
   records: number
-  payload: BackupPayload
+  /** Present for browser-only copies; server archives are fetched on demand. */
+  payload?: BackupPayload
+  createdBy?: string
+  /** Where the archive lives. */
+  where?: 'server' | 'device'
 }
 
 const LIST_KEY = 'geocorp.backups.v1'
@@ -87,7 +98,7 @@ const readList = async (): Promise<BackupEntry[]> => {
   if (!raw) return []
   try {
     const parsed = JSON.parse(raw) as BackupEntry[]
-    return Array.isArray(parsed) ? parsed.filter((b) => b && typeof b.id === 'string' && b.payload) : []
+    return Array.isArray(parsed) ? parsed.filter((b) => b && typeof b.id === 'string' && b.payload).map((b) => ({ ...b, where: 'device' as const })) : []
   } catch {
     return []
   }
@@ -116,7 +127,7 @@ const writeList = async (list: BackupEntry[]): Promise<void> => {
 const prune = (list: BackupEntry[]): BackupEntry[] =>
   [...list].sort((x, y) => y.at.localeCompare(x.at)).slice(0, BACKUP_RETENTION)
 
-export const listBackups = async (): Promise<BackupEntry[]> =>
+const localList = async (): Promise<BackupEntry[]> =>
   (await readList()).sort((a, b) => b.at.localeCompare(a.at))
 
 /* ------------------------------ snapshots ------------------------------ */
@@ -160,7 +171,7 @@ const store = async (entry: BackupEntry): Promise<BackupEntry> => {
   const list = await readList()
   await writeList(prune([entry, ...list.filter((b) => b.id !== entry.id)]))
   const back = (await readList()).find((b) => b.id === entry.id)
-  const verified = Boolean(back && (await checksumOf(back.payload)) === entry.checksum)
+  const verified = Boolean(back?.payload && (await checksumOf(back.payload)) === entry.checksum)
   const done = { ...entry, verified }
   const list2 = await readList()
   await writeList(list2.map((b) => (b.id === entry.id ? done : b)))
@@ -168,7 +179,7 @@ const store = async (entry: BackupEntry): Promise<BackupEntry> => {
   return done
 }
 
-export const createBackup = async (kind: BackupKind = 'Manual', mapPackages?: string[]): Promise<BackupEntry> => {
+const localCreate = async (kind: BackupKind = 'Manual', mapPackages?: string[]): Promise<BackupEntry> => {
   /* Make sure the newest edits are in the cache before snapshotting. */
   try { await flushProfile() } catch { /* offline file mirror — localStorage is still current */ }
   return store(await entryFrom(snapshotPayload(mapPackages), kind))
@@ -176,9 +187,9 @@ export const createBackup = async (kind: BackupKind = 'Manual', mapPackages?: st
 
 /* ------------------------------- settings ------------------------------ */
 
-export interface BackupSettings { auto: boolean }
+export interface BackupSettings { auto: boolean; keep?: number }
 
-export const getBackupSettings = (): BackupSettings => {
+const localSettings = (): BackupSettings => {
   try {
     const parsed = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Partial<BackupSettings>
     return { auto: parsed.auto !== false }
@@ -187,13 +198,13 @@ export const getBackupSettings = (): BackupSettings => {
   }
 }
 
-export const setBackupSettings = (next: BackupSettings): void => {
+const localSetSettings = (next: BackupSettings): void => {
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(next)) } catch { /* private mode */ }
 }
 
 /** Daily automatic snapshot — called once at app start. Skips when the data
  *  is unchanged since the last snapshot (no duplicate archives). */
-export const maybeAutoBackup = async (now = Date.now()): Promise<BackupEntry | null> => {
+const localAuto = async (now = Date.now()): Promise<BackupEntry | null> => {
   if (!getBackupSettings().auto) return null
   const list = await readList()
   const lastAuto = list.filter((b) => b.kind === 'Automatic').sort((a, b) => b.at.localeCompare(a.at))[0]
@@ -201,17 +212,17 @@ export const maybeAutoBackup = async (now = Date.now()): Promise<BackupEntry | n
   const payload = snapshotPayload()
   if (!countRecords(payload) && Object.values(payload.keys).every((v) => v == null)) return null
   const latest = list.sort((a, b) => b.at.localeCompare(a.at))[0]
-  if (latest && JSON.stringify(latest.payload.keys) === JSON.stringify(payload.keys)) return null
+  if (latest?.payload && JSON.stringify(latest.payload.keys) === JSON.stringify(payload.keys)) return null
   return store(await entryFrom(payload, 'Automatic'))
 }
 
 /* ------------------------------ file I/O ------------------------------- */
 
-export const backupFileBlob = (entry: BackupEntry): Blob =>
-  new Blob([JSON.stringify({ ...entry.payload, checksum: entry.checksum }, null, 1)], { type: 'application/json' })
+const localBlob = (entry: BackupEntry): Blob =>
+  new Blob([JSON.stringify({ ...(entry.payload as BackupPayload), checksum: entry.checksum }, null, 1)], { type: 'application/json' })
 
 /** Validate a downloaded archive and add it to the list. */
-export const importBackupFile = async (file: File): Promise<BackupEntry> => {
+const localImport = async (file: File): Promise<BackupEntry> => {
   let parsed: (BackupPayload & { checksum?: string }) | null = null
   try {
     parsed = JSON.parse(await file.text())
@@ -238,13 +249,13 @@ export const importBackupFile = async (file: File): Promise<BackupEntry> => {
 
 /** Restore a snapshot. Returns the safety snapshot taken first. The caller
  *  reloads the app afterwards so every view re-reads the restored data. */
-export const restoreBackup = async (id: string): Promise<{ safety: BackupEntry; restored: BackupEntry }> => {
+const localRestore = async (id: string): Promise<{ safety: BackupEntry; restored: BackupEntry }> => {
   const entry = (await readList()).find((b) => b.id === id)
-  if (!entry) throw new Error('That backup no longer exists.')
+  if (!entry?.payload) throw new Error('That backup no longer exists.')
   if ((await checksumOf(entry.payload)) !== entry.checksum) {
     throw new Error('This backup is damaged (checksum mismatch) — nothing was changed.')
   }
-  const safety = await createBackup('Safety')
+  const safety = await localCreate('Safety')
   const now = new Date().toISOString()
   const writes: [string, string | null][] = Object.entries(entry.payload.keys).map(([key, value]) => {
     if (key !== PROFILE_KEYS.records || !value) return [key, value]
@@ -271,4 +282,134 @@ export const restoreBackup = async (id: string): Promise<{ safety: BackupEntry; 
   scheduleProfileSave()
   try { await flushProfile({ force: true }) } catch { /* no file mirror — browser stores hold it */ }
   return { safety, restored: entry }
+}
+
+/* ============================ server archives ============================ */
+
+
+type Json = Record<string, unknown>
+/** JSON call to the backup server. Null = no GeoCorp server answered. */
+const call = async (method: string, url: string, body?: unknown): Promise<{ status: number; body: Json } | null> => {
+  try {
+    const res = await fetch(url, {
+      method,
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    if (!(res.headers.get('content-type') ?? '').includes('application/json')) return null
+    return { status: res.status, body: (await res.json()) as Json }
+  } catch {
+    return null
+  }
+}
+const failure = (r: { status: number; body: Json }): Error =>
+  new Error(
+    r.status === 401 ? 'Your session has ended — sign in again to manage backups.'
+      : r.status === 403 ? 'Only an administrator can do this.'
+        : r.status === 507 ? 'The server disk is full — the backup could not be written.'
+          : String(r.body.error ?? `The server refused the request (${r.status}).`),
+  )
+const offline = () => new Error('The GeoCorp server is not reachable — try again when the connection is back.')
+const changed = () => { try { window.dispatchEvent(new Event(BACKUP_EVENT)) } catch { /* non-browser */ } }
+const tagServer = (list: unknown): BackupEntry[] =>
+  (Array.isArray(list) ? (list as BackupEntry[]) : []).filter((b) => b && typeof b.id === 'string').map((b) => ({ ...b, where: 'server' as const }))
+
+/** True when backups are kept on the server (a GeoCorp server answered before). */
+export const backupsOnServer = (): boolean => serverKnown()
+
+let cachedSettings: BackupSettings | null = null
+
+/** Every archive, newest first: the server's when there is one, otherwise this browser's. */
+export const listBackups = async (): Promise<BackupEntry[]> => {
+  if (!serverKnown()) return localList()
+  const r = await call('GET', '/api/backups')
+  if (!r) throw offline()
+  if (r.status !== 200 || !r.body.ok) throw failure(r)
+  if (r.body.settings) cachedSettings = r.body.settings as BackupSettings
+  return tagServer(r.body.backups).sort((a, b) => b.at.localeCompare(a.at))
+}
+
+/** Take a backup now. On the server it snapshots the shared data every device sees. */
+export const createBackup = async (kind: BackupKind = 'Manual', mapPackages?: string[]): Promise<BackupEntry> => {
+  if (!serverKnown()) return localCreate(kind, mapPackages)
+  /* Send this device's newest edits first so the snapshot includes them. */
+  try { await flushProfile() } catch { /* the record sync sends them too */ }
+  const r = await call('POST', '/api/backups', { kind })
+  if (!r) throw offline()
+  if (r.status !== 200 || !r.body.ok) throw failure(r)
+  changed()
+  return { ...(r.body.backup as BackupEntry), where: 'server' }
+}
+
+export const getBackupSettings = (): BackupSettings => (serverKnown() ? cachedSettings ?? { auto: true, keep: 14 } : localSettings())
+
+/** Daily automatic backups / how many to keep. Server: for the whole installation (administrators). */
+export const setBackupSettings = async (next: BackupSettings): Promise<BackupSettings> => {
+  if (!serverKnown()) { localSetSettings(next); return next }
+  const r = await call('PUT', '/api/backups/settings', next)
+  if (!r) throw offline()
+  if (r.status !== 200 || !r.body.ok) throw failure(r)
+  cachedSettings = r.body.settings as BackupSettings
+  changed()
+  return cachedSettings
+}
+
+/** Browser-only copies: daily snapshot at app start. The server schedules its own. */
+export const maybeAutoBackup = async (now = Date.now()): Promise<BackupEntry | null> => (serverKnown() ? null : localAuto(now))
+
+/** The full archive (with its data) — for a download. */
+const fullEntry = async (entry: BackupEntry): Promise<BackupEntry> => {
+  if (entry.payload) return entry
+  const r = await call('GET', `/api/backups/${encodeURIComponent(entry.id)}`)
+  if (!r) throw offline()
+  if (r.status !== 200 || !r.body.ok) throw failure(r)
+  return r.body.backup as BackupEntry
+}
+
+/** A downloadable `.gcb.json` file of an archive. */
+export const backupFileBlob = async (entry: BackupEntry): Promise<Blob> => localBlob(await fullEntry(entry))
+
+/** Validate a downloaded archive and add it to the list (no duplicate when it is already there). */
+export const importBackupFile = async (file: File): Promise<BackupEntry> => {
+  if (!serverKnown()) return localImport(file)
+  let parsed: (BackupPayload & { checksum?: string }) | null = null
+  try { parsed = JSON.parse(await file.text()) } catch { throw new Error('This file is not a GeoCorp backup (not valid JSON).') }
+  if (!parsed || parsed.format !== 'geocorp-backup' || parsed.version !== 1 || typeof parsed.keys !== 'object') {
+    throw new Error('This file is not a GeoCorp backup (unknown format).')
+  }
+  const { checksum, ...payload } = parsed
+  const id = `bk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+  const r = await call('PUT', `/api/backups/${id}`, { id, name: file.name, kind: 'Imported', at: new Date().toISOString(), checksum, payload })
+  if (!r) throw offline()
+  if (r.status !== 200 || !r.body.ok) throw failure(r)
+  changed()
+  return { ...(r.body.backup as BackupEntry), where: 'server' }
+}
+
+/**
+ * Restore an archive. Server: a safety copy of the current data is taken
+ * first, then the archive becomes the data of EVERY device (they reload it
+ * live). Returns the safety copy's name. The caller reloads this app.
+ */
+export const restoreBackup = async (id: string): Promise<{ safety: { name: string } | null; restored: { id: string } }> => {
+  if (!serverKnown()) return localRestore(id)
+  const r = await call('POST', `/api/backups/${encodeURIComponent(id)}/restore`, {})
+  if (!r) throw offline()
+  if (r.status !== 200 || !r.body.ok) throw failure(r)
+  changed()
+  return { safety: (r.body.safety as { name: string } | null) ?? null, restored: { id } }
+}
+
+/** Remove an archive (administrators). */
+export const deleteBackup = async (id: string): Promise<void> => {
+  if (!serverKnown()) {
+    const list = await readList()
+    await writeList(list.filter((b) => b.id !== id))
+    return
+  }
+  const r = await call('DELETE', `/api/backups/${encodeURIComponent(id)}`)
+  if (!r) throw offline()
+  if (r.status !== 200 || !r.body.ok) throw failure(r)
+  changed()
 }

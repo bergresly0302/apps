@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Badge, Button, Card, ConfirmDialog, Field, Modal, PageHeader, Tabs, ToggleRow, useToast } from '../components/ui/primitives'
+import { Badge, Button, Card, ConfirmDialog, Field, IconButton, Modal, PageHeader, Tabs, ToggleRow, useToast } from '../components/ui/primitives'
 import { Icon } from '../components/ui/Icon'
 import { useStore } from '../lib/store'
 import { relative } from '../lib/format'
@@ -30,7 +30,7 @@ import { activateRaster, deactivateRaster, isRasterEnabled } from '../components
 import { useLayerStack } from '../components/map/useLayerStack'
 import { downloadBlob } from '../lib/dataExchange'
 import {
-  BACKUP_EVENT, BACKUP_RETENTION, backupFileBlob, createBackup, getBackupSettings, importBackupFile, listBackups, restoreBackup, setBackupSettings,
+  BACKUP_EVENT, BACKUP_RETENTION, backupFileBlob, backupsOnServer, createBackup, deleteBackup, getBackupSettings, importBackupFile, listBackups, restoreBackup, setBackupSettings,
   type BackupEntry,
 } from '../lib/backup'
 
@@ -1126,15 +1126,22 @@ export function Backup() {
   const t = useT()
   const toast = useToast()
   const guard = useGuardedAction()
+  const { actor } = useStore()
+  const onServer = backupsOnServer()
+  const isAdmin = actor.roleId === 'admin'
   const [settings, setSettings] = useState(getBackupSettings)
   const [backups, setBackups] = useState<BackupEntry[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
   const [restoreId, setRestoreId] = useState<string | null>(null)
+  const [deleteId, setDeleteId] = useState<string | null>(null)
   const [restoring, setRestoring] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const reload = useCallback(() => {
-    void listBackups().then(setBackups).catch(() => setBackups([]))
+    void listBackups()
+      .then((list) => { setBackups(list); setLoadError(null); setSettings(getBackupSettings()) })
+      .catch((e: unknown) => { setLoadError(e instanceof Error ? e.message : String(e)); setBackups((prev) => prev ?? []) })
   }, [])
   useEffect(() => {
     reload()
@@ -1159,7 +1166,11 @@ export function Backup() {
     }
   }
 
-  const download = (b: BackupEntry) => downloadBlob(backupFileBlob(b), b.name.endsWith('.json') ? b.name : `${b.name}.json`)
+  const download = async (b: BackupEntry) => {
+    try {
+      downloadBlob(await backupFileBlob(b), b.name.endsWith('.json') ? b.name : `${b.name}.json`)
+    } catch (e) { fail(e) }
+  }
 
   const onImport = async (file: File | undefined) => {
     if (!file) return
@@ -1178,7 +1189,7 @@ export function Backup() {
     setRestoring(true)
     try {
       const { safety } = await restoreBackup(restoreId)
-      toast(t('backup.restored', { name: safety.name }, 'Backup restored — previous state kept as {name}. Reloading…'))
+      toast(t('backup.restored', { name: safety?.name ?? '—' }, 'Backup restored — previous state kept as {name}. Reloading…'))
       window.setTimeout(() => window.location.reload(), 1200)
     } catch (e) {
       fail(e)
@@ -1187,39 +1198,72 @@ export function Backup() {
     setRestoreId(null)
   }
 
+  const doDelete = async () => {
+    const id = deleteId
+    setDeleteId(null)
+    if (!id) return
+    try { await deleteBackup(id); toast(t('backup.deleted', 'Backup deleted'), 'warning') } catch (e) { fail(e) } finally { reload() }
+  }
+
+  const saveSettings = async (next: { auto: boolean; keep?: number }) => {
+    const prev = settings
+    setSettings(next)
+    try { setSettings(await setBackupSettings(next)) } catch (e) { setSettings(prev); fail(e) }
+  }
+
   const latest = backups?.[0]
   const restoreTarget = backups?.find((b) => b.id === restoreId)
+  const deleteTarget = backups?.find((b) => b.id === deleteId)
   const kb = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
+  const canChangeSettings = !onServer || isAdmin
 
   return (
     <main className="page">
       <PageHeader
         eyebrow={t('nav.operations')}
         title={t('nav.backup')}
-        description={t('backup.descriptionLocal', 'Verified snapshots of records, form fields, categories and preferences, kept on this device. Map packages are listed by name — re-import their files after a restore on a new device.')}
+        description={onServer
+          ? t('backup.descriptionServer', 'Verified snapshots of all records, form fields, categories and settings, kept on the GeoCorp server and shared by every device. Map packages are listed by name.')
+          : t('backup.descriptionLocal', 'Verified snapshots of records, form fields, categories and preferences, kept on this device. Map packages are listed by name — re-import their files after a restore on a new device.')}
         actions={
-          <div className="row gap-2">
+          <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
             <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => { void onImport(e.target.files?.[0]); e.target.value = '' }} />
             <Button variant="secondary" icon="upload" onClick={() => guard('backup.restore', () => fileRef.current?.click())}>{t('backup.importFile', 'Import backup file')}</Button>
             <Button variant="primary" icon="backup" loading={running} onClick={() => guard('backup.create', () => { void runBackup() })}>{t('backup.create')}</Button>
           </div>
         }
       />
+      {loadError && (
+        <div className="banner" data-tone="danger" role="alert">
+          <Icon name="warning" size={15} />
+          <div className="flex-1">{loadError}</div>
+          <Button size="sm" variant="secondary" icon="refresh" onClick={reload}>{t('save.retryNow', 'Retry now')}</Button>
+        </div>
+      )}
       <div className="grid-dash-3">
         <Card title={t('backup.schedule')}>
           <div className="stack-2">
             <ToggleRow
               title={t('backup.daily', 'Daily automatic backup')}
-              description={t('backup.dailyDesc', 'Taken when the app starts, at most once a day, only if something changed')}
+              description={onServer
+                ? t('backup.dailyDescServer', 'Taken by the server once a day, whether or not any device is open')
+                : t('backup.dailyDesc', 'Taken when the app starts, at most once a day, only if something changed')}
               checked={settings.auto}
-              onChange={(auto) => { const next = { ...settings, auto }; setSettings(next); setBackupSettings(next) }}
+              disabled={!canChangeSettings}
+              onChange={(auto) => { void saveSettings({ ...settings, auto }) }}
             />
+            {!canChangeSettings && <div className="t-2xs t-subtle">{t('backup.adminOnly', 'Only an administrator can change backup settings.')}</div>}
           </div>
         </Card>
         <Card title={t('backup.retention')}>
           <div className="stack-3">
-            <div className="row-between t-xs"><span className="t-subtle">{t('backup.keptOnDevice', 'Kept on this device')}</span><span className="fw-550">{t('backup.copies', { n: BACKUP_RETENTION })}</span></div>
-            <div className="t-xs t-subtle">{t('backup.retentionDesc', 'Older snapshots are removed automatically. Download a copy to keep one permanently.')}</div>
+            <div className="row-between t-xs">
+              <span className="t-subtle">{onServer ? t('backup.keptOnServer', 'Automatic copies kept on the server') : t('backup.keptOnDevice', 'Kept on this device')}</span>
+              <span className="fw-550">{t('backup.copies', { n: onServer ? settings.keep ?? 14 : BACKUP_RETENTION })}</span>
+            </div>
+            <div className="t-xs t-subtle">{onServer
+              ? t('backup.retentionDescServer', 'Older automatic and safety copies are removed automatically. Manual and imported backups are kept until deleted.')
+              : t('backup.retentionDesc', 'Older snapshots are removed automatically. Download a copy to keep one permanently.')}</div>
           </div>
         </Card>
         <Card title={t('backup.lastResult')}>
@@ -1240,19 +1284,22 @@ export function Backup() {
       </div>
       <Card
         title={t('backup.history')}
-        actions={<Button size="sm" variant="ghost" icon="download" disabled={!latest} onClick={() => latest && download(latest)}>{t('backup.downloadLatest')}</Button>}
+        actions={<Button size="sm" variant="ghost" icon="download" disabled={!latest} onClick={() => { if (latest) void download(latest) }}>{t('backup.downloadLatest')}</Button>}
         flush
       >
         <div className="table-wrap">
           <table className="table">
-            <thead><tr><th>{t('backup.archive')}</th><th>{t('backup.type')}</th><th>{t('maps.size')}</th><th>{t('backup.createdCol')}</th><th>{t('backup.verified')}</th><th style={{ width: 170 }} /></tr></thead>
+            <thead><tr><th>{t('backup.archive')}</th><th>{t('backup.type')}</th><th>{t('maps.size')}</th><th>{t('backup.createdCol')}</th><th>{t('backup.verified')}</th><th style={{ width: 220 }} /></tr></thead>
             <tbody>
               {(backups ?? []).length === 0 && (
                 <tr><td colSpan={6} className="t-xs t-subtle" style={{ textAlign: 'center', padding: 'var(--sp-6)' }}>{backups ? t('backup.none', 'No backups yet — create one now.') : '…'}</td></tr>
               )}
               {(backups ?? []).map((b) => (
                 <tr key={b.id}>
-                  <td><code className="t-xs">{b.name}</code></td>
+                  <td>
+                    <code className="t-xs">{b.name}</code>
+                    {b.createdBy && <div className="t-2xs t-subtle">{b.createdBy === 'server' ? t('backup.byServer', 'by the server') : b.createdBy}</div>}
+                  </td>
                   <td><Badge tone={b.kind === 'Safety' ? 'warning' : 'neutral'}>{t(`backup.kind.${b.kind}`, b.kind === 'Safety' ? 'Before restore' : b.kind)}</Badge></td>
                   <td className="t-xs t-num">{kb(b.size)} · {b.records}</td>
                   <td className="t-xs t-muted">{relative(b.at)}</td>
@@ -1263,8 +1310,11 @@ export function Backup() {
                   </td>
                   <td>
                     <div className="row gap-1">
-                      <Button size="sm" variant="ghost" icon="download" onClick={() => download(b)} aria-label={t('backup.download', 'Download')}>{t('backup.download', 'Download')}</Button>
+                      <Button size="sm" variant="ghost" icon="download" onClick={() => { void download(b) }} aria-label={t('backup.download', 'Download')}>{t('backup.download', 'Download')}</Button>
                       <Button size="sm" variant="ghost" onClick={() => guard('backup.restore', () => setRestoreId(b.id))}>{t('archive.restore')}</Button>
+                      {(isAdmin || !onServer) && (
+                        <IconButton name="trash" size={14} label={t('backup.deleteOne', { name: b.name }, 'Delete {name}')} onClick={() => setDeleteId(b.id)} />
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -1276,10 +1326,18 @@ export function Backup() {
       <ConfirmDialog
         open={restoreId != null}
         title={t('backup.restoreTitle')}
-        body={`${t('backup.restoreBody')}${restoreTarget ? `\n\n${restoreTarget.name} · ${restoreTarget.records} records` : ''}`}
+        body={`${onServer ? t('backup.restoreBodyServer', 'A safety copy of the current data is taken first. Then this backup replaces the data on EVERY device — they reload it automatically. Unsent edits on other devices are kept as conflicts to choose from.') : t('backup.restoreBody')}${restoreTarget ? `\n\n${restoreTarget.name} · ${restoreTarget.records}` : ''}`}
         confirmLabel={t('backup.restoreConfirm')}
         onConfirm={() => { void doRestore() }}
         onCancel={() => setRestoreId(null)}
+      />
+      <ConfirmDialog
+        open={deleteId != null}
+        title={t('backup.deleteTitle', 'Delete this backup?')}
+        body={`${t('backup.deleteBody', 'The archive is removed for every device. This cannot be undone.')}${deleteTarget ? `\n\n${deleteTarget.name}` : ''}`}
+        confirmLabel={t('common.delete', 'Delete')}
+        onConfirm={() => { void doDelete() }}
+        onCancel={() => setDeleteId(null)}
       />
     </main>
   )

@@ -14,6 +14,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
 import { broadcast } from './live-events'
+import { sessionAccount } from './account-store'
 import { openDb, readBody, sendJson } from './profile-store'
 
 const CAPS: Record<string, number> = { audit: 5000, notification: 1000 }
@@ -76,11 +77,18 @@ export function journalMiddleware(root: string) {
     const params = new URLSearchParams(query)
     const d = db(root)
     const run = async () => {
+      /* Reading the shared log needs a signed-in member; writing stays open so
+         entries queued before sign-in (e.g. a registration) are not lost. */
+      const me = req.method === 'GET' || urlPath === '/api/journal/reads' ? sessionAccount(root, req) : null
+      if ((req.method === 'GET' || urlPath === '/api/journal/reads') && !me) return sendJson(res, 401, { ok: false, error: 'session' })
       if (urlPath === '/api/journal' && req.method === 'GET') {
         const since = Number.parseInt(params.get('since') ?? '0', 10) || 0
         const rows = d.prepare('SELECT seq, data FROM journal WHERE seq > ? ORDER BY seq ASC LIMIT 6000').all(since) as { seq: number; data: string }[]
         const max = Number((d.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM journal').get() as { m: number }).m)
+        const isAdmin = me!.roleId === 'admin'
         const entries = rows.flatMap((r) => { try { return [{ ...JSON.parse(r.data), seq: r.seq }] } catch { return [] } })
+          /* Notifications addressed to administrators reach administrators only. */
+          .filter((e) => isAdmin || !(e.kind === 'notification' && e.audience === 'admin'))
         return sendJson(res, 200, { ok: true, seq: max, entries })
       }
       if (urlPath === '/api/journal' && req.method === 'POST') {
@@ -90,15 +98,15 @@ export function journalMiddleware(root: string) {
         return sendJson(res, 200, { ok: true, added })
       }
       if (urlPath === '/api/journal/reads' && req.method === 'GET') {
-        const accountId = params.get('accountId') ?? ''
+        const accountId = me!.id
+        void params
         const ids = (d.prepare('SELECT entry_id FROM journal_reads WHERE account_id = ?').all(accountId) as { entry_id: string }[]).map((r) => r.entry_id)
         return sendJson(res, 200, { ok: true, ids })
       }
       if (urlPath === '/api/journal/reads' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)) || '{}') as { accountId?: unknown; ids?: unknown }
-        const accountId = typeof body.accountId === 'string' ? body.accountId : ''
+        const accountId = me!.id
         const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 5000) : []
-        if (!accountId) return sendJson(res, 400, { ok: false, error: 'accountId' })
         d.exec('BEGIN')
         try {
           for (const id of ids) d.prepare('INSERT OR IGNORE INTO journal_reads (account_id, entry_id) VALUES (?, ?)').run(accountId, id)

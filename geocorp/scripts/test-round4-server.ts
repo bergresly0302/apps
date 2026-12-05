@@ -89,7 +89,7 @@ async function main() {
     assert.equal(dup.json.error, 'exists')
     const pending = await call('POST', '/api/auth/login', { email: 'sara@example.org', password: 'Sara#2026x' })
     assert.equal(pending.json.error, 'pending')
-    const j = await call('GET', '/api/journal?since=0')
+    const j = await call('GET', '/api/journal?since=0', undefined, admin)
     assert.ok(j.json.entries.some((e: any) => e.kind === 'notification' && e.action?.accountId === userId))
   })
   await ok('only an administrator can approve', async () => {
@@ -248,10 +248,11 @@ async function main() {
     const e = { id: 'au-test-1', kind: 'audit', at: new Date().toISOString(), actor: 'Admin', action: 'Test', target: 'x' }
     await call('POST', '/api/journal', { entries: [e] })
     await call('POST', '/api/journal', { entries: [e] })
-    const j = await call('GET', '/api/journal?since=0')
+    assert.equal((await call('GET', '/api/journal?since=0')).status, 401, 'the shared log is not readable without signing in')
+    const j = await call('GET', '/api/journal?since=0', undefined, admin)
     assert.equal(j.json.entries.filter((x: any) => x.id === 'au-test-1').length, 1)
-    await call('POST', '/api/journal/reads', { accountId: adminId, ids: ['au-test-1'] })
-    assert.deepEqual((await call('GET', `/api/journal/reads?accountId=${adminId}`)).json.ids, ['au-test-1'])
+    await call('POST', '/api/journal/reads', { accountId: 'someone-else', ids: ['au-test-1'] }, admin)
+    assert.deepEqual((await call('GET', `/api/journal/reads?accountId=${adminId}`, undefined, admin)).json.ids, ['au-test-1'])
   })
 
   console.log('Files')
@@ -273,7 +274,7 @@ async function main() {
   let backupId = ''
   await ok('manual backup on the server is verified', async () => {
     await push('A', [{ id: 'c-4', base: 0, data: { id: 'c-4', name: 'Delta', photos: [{ id: 'p1', src: fileUrl }] }, changed: ['name', 'photos'] }])
-    const r = await call('POST', '/api/backups', { kind: 'Manual', createdBy: 'Admin' })
+    const r = await call('POST', '/api/backups', { kind: 'Manual' }, admin)
     assert.equal(r.json.backup.verified, true)
     assert.ok(r.json.backup.records >= 3)
     backupId = r.json.backup.id
@@ -285,14 +286,15 @@ async function main() {
     assert.ok(maybeAutoBackup(root, Date.now() + 25 * 3600_000))
   })
   await ok('retention keeps the configured number of automatic copies', async () => {
-    await call('PUT', '/api/backups/settings', { keep: 1 })
-    const list = (await call('GET', '/api/backups')).json.backups
+    assert.equal((await call('GET', '/api/backups')).status, 401, 'backups need a signed-in member')
+    await call('PUT', '/api/backups/settings', { keep: 1 }, admin)
+    const list = (await call('GET', '/api/backups', undefined, admin)).json.backups
     assert.equal(list.filter((b: any) => b.kind === 'Automatic').length, 1)
-    await call('PUT', '/api/backups/settings', { keep: 14 })
+    await call('PUT', '/api/backups/settings', { keep: 14 }, admin)
   })
   await ok('restore: safety copy first, then every device converges', async () => {
     await push('A', [{ id: 'c-5', base: 0, data: { id: 'c-5', name: 'Added after backup' }, changed: ['name'] }])
-    const r = await call('POST', `/api/backups/${backupId}/restore`, { createdBy: 'Admin' })
+    const r = await call('POST', `/api/backups/${backupId}/restore`, {}, admin)
     assert.equal(r.status, 200)
     assert.ok(r.json.safety)
     const pull = (await call('GET', '/api/sync?since=0')).json
@@ -300,9 +302,9 @@ async function main() {
     assert.equal(pull.companies.find((c: any) => c.id === 'c-4').deleted, false)
   })
   await ok('a damaged archive is refused', async () => {
-    const full = (await call('GET', `/api/backups/${backupId}`)).json.backup
+    const full = (await call('GET', `/api/backups/${backupId}`, undefined, admin)).json.backup
     full.payload.keys['geocorp.records.v1'] = '{"companies":[]}'
-    const r = await call('PUT', '/api/backups/bk-tampered', full)
+    const r = await call('PUT', '/api/backups/bk-tampered', full, admin)
     assert.equal(r.status, 409)
   })
   await ok('health and verification report real numbers', async () => {

@@ -40,7 +40,7 @@ ok((await browserStoreGet(PROFILE_KEYS.records)) === localStorage.getItem(PROFIL
 ok(localStorage.getItem(PROFILE_KEYS.categories)?.includes('Mining') === true, 'other keys restored')
 
 console.log('3. file round trip')
-const blob = bk.backupFileBlob(first)
+const blob = await bk.backupFileBlob(first)
 const file = new File([await blob.text()], 'export.gcb.json', { type: 'application/json' })
 const again = await bk.importBackupFile(file)
 ok(again.id === first.id, 'importing an archive that is already listed → no duplicate')

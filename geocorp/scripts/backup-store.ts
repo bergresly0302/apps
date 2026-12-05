@@ -34,6 +34,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { broadcast, liveClientCount } from './live-events'
 import { liveCompanies, openDb, readBody, readProfile, restoreSnapshot, sendJson, serverRev } from './profile-store'
 import { fileExists, listFileIds, removeFile } from './file-store'
+import { sessionAccount } from './account-store'
 
 export type BackupKind = 'Automatic' | 'Manual' | 'Safety' | 'Imported'
 export interface BackupPayload { format: 'geocorp-backup'; version: 1; createdAt: string; keys: Record<string, string | null>; mapPackages?: string[] }
@@ -258,6 +259,14 @@ export function backupMiddleware(root: string, version = '0') {
     }
     if (urlPath !== '/api/backups' && !urlPath.startsWith('/api/backups/')) return next()
     const run = async () => {
+      /* Backups hold every record: listing, downloading and changing them
+         needs a signed-in member (the role's backup permissions are checked
+         in the app; restoring and settings need an administrator). */
+      const me = sessionAccount(root, req)
+      if (!me) return sendJson(res, 401, { ok: false, error: 'session' })
+      const adminOnly = urlPath === '/api/backups/settings' ? req.method !== 'GET' : /\/restore$/.test(urlPath) || req.method === 'DELETE'
+      if (adminOnly && me.roleId !== 'admin') return sendJson(res, 403, { ok: false, error: 'admin' })
+      const by = me.name || me.email
       if (urlPath === '/api/backups' && req.method === 'GET') return sendJson(res, 200, { ok: true, backups: listBackups(root), settings: getSettings(root) })
       if (urlPath === '/api/backups/settings') {
         if (req.method === 'GET') return sendJson(res, 200, { ok: true, settings: getSettings(root) })
@@ -273,7 +282,8 @@ export function backupMiddleware(root: string, version = '0') {
       if (urlPath === '/api/backups' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)) || '{}') as { kind?: unknown; createdBy?: unknown }
         const kind: BackupKind = body.kind === 'Safety' ? 'Safety' : 'Manual'
-        const entry = snapshotServer(root, kind, typeof body.createdBy === 'string' ? body.createdBy : undefined)
+        void body.createdBy
+        const entry = snapshotServer(root, kind, by)
         if (!entry) return sendJson(res, 500, { ok: false, error: 'nothing to back up' })
         const { payload: _p, ...meta } = entry
         return sendJson(res, 200, { ok: true, backup: meta })
@@ -285,8 +295,7 @@ export function backupMiddleware(root: string, version = '0') {
         const entry = readBackup(root, id)
         if (!entry) return sendJson(res, 404, { ok: false, error: 'That backup no longer exists.' })
         if (checksumOf(entry.payload) !== entry.checksum) return sendJson(res, 409, { ok: false, error: 'This backup is damaged (checksum mismatch) — nothing was changed.' })
-        const body = JSON.parse((await readBody(req)) || '{}') as { createdBy?: unknown }
-        const safety = snapshotServer(root, 'Safety', typeof body.createdBy === 'string' ? body.createdBy : undefined)
+        const safety = snapshotServer(root, 'Safety', by)
         const result = restoreSnapshot(root, entry.payload.keys)
         broadcast({ type: 'records', rev: result.rev })
         broadcast({ type: 'restored', rev: result.rev })
@@ -314,7 +323,7 @@ export function backupMiddleware(root: string, version = '0') {
         const stored = storeBackup(root, {
           id, name: String(entry.name ?? `${id}.gcb.json`).slice(0, 200), kind, at: String(entry.at ?? new Date().toISOString()),
           size: Buffer.byteLength(canonical(entry.payload)), checksum, verified: false, records: countRecords(entry.payload),
-          payload: entry.payload, createdBy: entry.createdBy,
+          payload: entry.payload, createdBy: entry.createdBy ?? by,
         })
         const { payload: _p, ...meta } = stored
         return sendJson(res, 200, { ok: true, backup: meta })

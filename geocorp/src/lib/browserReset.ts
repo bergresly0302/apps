@@ -35,6 +35,13 @@ const WORKING_KEYS = [
   'geocorp.sync.lastAt.v1',
   'geocorp.view.knownRaster.v1',
   'geocorp.view.knownVector.v1',
+  /* Shared audit log / notifications belong to the server's data folder:
+     the cursor restarts so the new server's journal is pulled in full. */
+  'geocorp.journal.seq.v1',
+  'geocorp.journal.outbox.v1',
+  'geocorp.audit.v1',
+  'geocorp.notifications.v1',
+  'geocorp.sync.history.v1',
 ]
 
 /** Keys kept by a full reset: the interface language, the offline sign-in

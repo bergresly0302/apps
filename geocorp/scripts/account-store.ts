@@ -198,6 +198,11 @@ function createSession(d: DatabaseSync, accountId: string, device: string): Sess
   return row
 }
 
+/** The signed-in account behind a request's `x-geocorp-session` header (other stores use it to authorise reads). */
+export function sessionAccount(root: string, req: IncomingMessage): PublicAccount | null {
+  return sessionFrom(db(root), req)?.account ?? null
+}
+
 function sessionFrom(d: DatabaseSync, req: IncomingMessage): { session: SessionRow; account: PublicAccount } | null {
   const id = String(req.headers['x-geocorp-session'] ?? '')
   if (!/^[a-f0-9]{48}$/.test(id)) return null

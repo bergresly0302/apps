@@ -240,10 +240,12 @@ export function Toggle({
   checked,
   onChange,
   label,
+  disabled,
 }: {
   checked: boolean
   onChange: (v: boolean) => void
   label: string
+  disabled?: boolean
 }) {
   return (
     <button
@@ -252,7 +254,9 @@ export function Toggle({
       aria-checked={checked}
       aria-label={label}
       className="toggle"
-      onClick={() => onChange(!checked)}
+      disabled={disabled}
+      style={disabled ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+      onClick={() => { if (!disabled) onChange(!checked) }}
     />
   )
 }
@@ -262,11 +266,13 @@ export function ToggleRow({
   description,
   checked,
   onChange,
+  disabled,
 }: {
   title: string
   description?: string
   checked: boolean
   onChange: (v: boolean) => void
+  disabled?: boolean
 }) {
   return (
     <div className="toggle-row">
@@ -274,7 +280,7 @@ export function ToggleRow({
         <div className="t-sm" style={{ fontWeight: 550, color: 'var(--fg)' }}>{title}</div>
         {description && <div className="field__hint mt-1">{description}</div>}
       </div>
-      <Toggle checked={checked} onChange={onChange} label={title} />
+      <Toggle checked={checked} onChange={onChange} label={title} disabled={disabled} />
     </div>
   )
 }

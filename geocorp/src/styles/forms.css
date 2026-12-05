@@ -1060,3 +1060,7 @@
   .builder-page .builder { grid-template-columns: 216px minmax(0, 1fr) 244px; }
   .builder-page .builder__panel--right { grid-column: auto; max-width: none; }
 }
+
+/* App-wide save / conflict banner under the header (all screens, phones too). */
+.sync-banner { margin: var(--sp-3) var(--sp-5) 0; }
+@media (max-width: 640px) { .sync-banner { margin: var(--sp-2) var(--sp-3) 0; flex-wrap: wrap; } }

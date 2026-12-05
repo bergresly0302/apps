@@ -9,7 +9,7 @@
  *    "journal" event, on focus and with the regular sync.
  *  - Without a server the outbox simply stays local (browser-only copy).
  */
-import { serverKnown, sessionHeaders } from './auth'
+import { getSession, serverKnown, sessionHeaders } from './auth'
 
 const OUTBOX_KEY = 'geocorp.journal.outbox.v1'
 const SEQ_KEY = 'geocorp.journal.seq.v1'
@@ -60,8 +60,16 @@ export async function flushJournal(): Promise<boolean> {
   }
 }
 
+/* The cursor belongs to the signed-in member and role: what the server sends
+   depends on it (administrator-only notifications), so another member signing
+   in on this device starts from the beginning (merging is idempotent by id). */
+const viewer = (): string => { const s = getSession(); return s ? `${s.accountId}:${s.roleId}` : '' }
 const getSeq = (): number => {
-  try { return Number(localStorage.getItem(SEQ_KEY)) || 0 } catch { return 0 }
+  try {
+    const raw = localStorage.getItem(SEQ_KEY)
+    const v = raw ? (JSON.parse(raw) as { who?: string; seq?: number } | number) : 0
+    return typeof v === 'object' && v && v.who === viewer() ? Number(v.seq) || 0 : 0
+  } catch { return 0 }
 }
 
 /** Entries written by any device after our cursor. Null = no server. */
@@ -73,7 +81,7 @@ export async function pullJournal(): Promise<JournalEntry[] | null> {
     const body = (await res.json()) as { ok?: boolean; seq?: number; entries?: JournalEntry[] }
     if (!body.ok) return null
     if (typeof body.seq === 'number') {
-      try { localStorage.setItem(SEQ_KEY, String(body.seq)) } catch { /* private mode */ }
+      try { localStorage.setItem(SEQ_KEY, JSON.stringify({ who: viewer(), seq: body.seq })) } catch { /* private mode */ }
     }
     return Array.isArray(body.entries) ? body.entries.filter((e) => e && typeof e.id === 'string') : []
   } catch {

@@ -21,6 +21,7 @@
  */
 import type { Company } from './types'
 import { getSyncRev } from './profileFile'
+import { sessionHeaders } from './auth'
 
 const DIRTY_KEY = 'geocorp.sync.dirty.v2'
 const CONFLICTS_KEY = 'geocorp.sync.conflicts.v1'
@@ -239,7 +240,7 @@ export async function resolveConflictOnServer(id: string, keep: 'local' | 'serve
   try {
     const res = await fetch(`/api/conflicts/${encodeURIComponent(id)}/resolve`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...sessionHeaders() },
       body: JSON.stringify({ keep, device: deviceId(), actor }),
     })
     const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
@@ -349,7 +350,7 @@ export async function pushQueued(companies: Company[], actor: string): Promise<P
   try {
     res = await fetch('/api/sync', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...sessionHeaders() },
       body: JSON.stringify({ device: deviceId(), actor, changes }),
     })
   } catch (e) {

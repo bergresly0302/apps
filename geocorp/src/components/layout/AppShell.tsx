@@ -3,6 +3,7 @@ import { Outlet, useLocation } from 'react-router-dom'
 import { Sidebar, MobileDrawer } from './Sidebar'
 import { UiInspector } from '../inspector/UiInspector'
 import { Header } from './Header'
+import { SyncBanner } from './SyncBanner'
 import { useStore } from '../../lib/store'
 import { ErrorBoundary } from '../ui/ErrorBoundary'
 import { useT } from '../../lib/i18n'
@@ -25,6 +26,7 @@ export function AppShell() {
       <Sidebar />
       <div className="main-col">
         <Header onOpenDrawer={() => setDrawerOpen(true)} />
+        <SyncBanner />
         {/* Route content is contained: a screen that throws still leaves the
             navigation, header and account controls usable. The boundary resets
             when the route changes so one broken screen cannot poison the next. */}
