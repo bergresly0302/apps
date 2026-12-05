@@ -33,7 +33,7 @@ import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { broadcast, liveClientCount } from './live-events'
 import { liveCompanies, openDb, readBody, readProfile, restoreSnapshot, sendJson, serverRev } from './profile-store'
-import { fileExists, listFileIds, removeFile } from './file-store'
+import { fileAgeMs, fileExists, listFileIds, removeFile } from './file-store'
 import { sessionAccount } from './account-store'
 
 export type BackupKind = 'Automatic' | 'Manual' | 'Safety' | 'Imported'
@@ -188,7 +188,9 @@ export function verifyData(root: string, repair = false) {
       for (const m of JSON.stringify(full.payload).matchAll(FILE_URL_RE)) inBackups.add(m[1])
     }
   }
-  const removable = unused.filter((id) => !inBackups.has(id))
+  /* A file uploaded in the last 7 days may belong to an edit that is still
+     queued on a device (offline) — never remove it yet. */
+  const removable = unused.filter((id) => !inBackups.has(id) && fileAgeMs(root, id) > 7 * 86_400_000)
   if (repair) removable.forEach((id) => removeFile(root, id))
   const openConflicts = Number((db.prepare('SELECT COUNT(*) AS n FROM conflicts WHERE resolved = 0').get() as { n: number }).n)
   return {
@@ -254,7 +256,11 @@ export function backupMiddleware(root: string, version = '0') {
     const [urlPath, query = ''] = (req.url ?? '').split('?')
     if (urlPath === '/api/health' && req.method === 'GET') { sendJson(res, 200, healthReport(root, version)); return }
     if (urlPath === '/api/verify' && req.method === 'POST') {
-      try { sendJson(res, 200, verifyData(root, new URLSearchParams(query).get('repair') === '1')) } catch (e) { sendJson(res, 500, { ok: false, error: (e as Error).message }) }
+      const repair = new URLSearchParams(query).get('repair') === '1'
+      const me = sessionAccount(root, req)
+      if (!me) { sendJson(res, 401, { ok: false, error: 'session' }); return }
+      if (repair && me.roleId !== 'admin') { sendJson(res, 403, { ok: false, error: 'admin' }); return }
+      try { sendJson(res, 200, verifyData(root, repair)) } catch (e) { sendJson(res, 500, { ok: false, error: (e as Error).message }) }
       return
     }
     if (urlPath !== '/api/backups' && !urlPath.startsWith('/api/backups/')) return next()

@@ -58,6 +58,8 @@ void (async () => {
   /* Accounts live on the server: learn whether the first administrator must
      still be created, and bring browser-only accounts of older builds over. */
   await initAccounts().catch(() => undefined)
+  /* Autosaved form drafts older than 30 days are dropped. */
+  void import('./lib/drafts').then((m) => m.pruneDrafts()).catch(() => undefined)
 })().finally(() => {
   createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

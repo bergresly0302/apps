@@ -1,8 +1,11 @@
 /**
- * Local photo store.
+ * Photo intake.
  *
- * Uploaded images are normalised to a data URL and kept with the record, so
- * they are available offline, survive a reload, and travel with an export.
+ * Picked images are normalised (BMP → PNG) and uploaded to the GeoCorp
+ * server's file store; the record keeps the short `/api/files/<sha256>` URL
+ * and this browser keeps a cached copy for offline viewing. Without a
+ * connection the image is kept inside the record (data URL) and moved to the
+ * server automatically once it is back (see fileStore.ts).
  * Formats the browser renders natively (PNG/JPEG/WebP/GIF/AVIF) are stored
  * as-is; BMP (and its MIME aliases) is decoded and re-encoded to PNG so the
  * record renders everywhere.
@@ -13,6 +16,11 @@
  * the pick — and the profile API keeps its own large server-side ceiling.
  */
 import type { AttachedFile } from './types'
+import { uploadInline } from './fileStore'
+
+/** Server copy when reachable (record keeps a short URL); otherwise the
+ *  picture stays inline and moves to the server automatically later. */
+const toServer = async (src: string): Promise<string> => (await uploadInline(src)) ?? src
 
 /** Formats accepted as-is: they render directly from a data URL. */
 const ACCEPTED = /^image\/(png|jpe?g|webp|gif|avif)$/
@@ -89,7 +97,7 @@ export async function fileToAttachment(file: File, position: number): Promise<Ph
       } catch {
         return { error: 'the file is not a readable image' }
       }
-      return { photo: asAttachment(file, position, src) }
+      return { photo: asAttachment(file, position, await toServer(src)) }
     }
 
     let src: string
@@ -98,7 +106,7 @@ export async function fileToAttachment(file: File, position: number): Promise<Ph
     } catch {
       return { error: 'the file could not be read' }
     }
-    return { photo: asAttachment(file, position, src) }
+    return { photo: asAttachment(file, position, await toServer(src)) }
   } catch {
     return { error: 'the file could not be read' }
   }

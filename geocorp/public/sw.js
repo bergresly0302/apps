@@ -14,6 +14,9 @@
  * answered from the cache directly.
  */
 const CACHE = 'geocorp-shell-v2'
+/* Photos and documents from the server file store: content-addressed, so a
+   cached copy is always correct — kept across app updates for offline use. */
+const FILES = 'geocorp-files-v1'
 const SHELL = ['/', '/index.html', '/icon.svg', '/manifest.webmanifest']
 
 self.addEventListener('install', (event) => {
@@ -28,7 +31,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== FILES).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   )
 })
@@ -43,6 +46,16 @@ self.addEventListener('fetch', (event) => {
   const { request } = event
   const url = new URL(request.url)
   if (request.method !== 'GET' || url.origin !== self.location.origin) return
+  /* Server files never change behind their URL: cache first, then network. */
+  if (/^\/api\/files\/[a-f0-9]{64}$/.test(url.pathname)) {
+    event.respondWith(
+      caches.open(FILES).then((cache) => cache.match(request).then((hit) => hit || fetch(request).then((res) => {
+        if (res && res.ok) cache.put(request, res.clone()).catch(() => {})
+        return res
+      }))),
+    )
+    return
+  }
   /* Data APIs and live events: always straight to the server. */
   if (url.pathname.startsWith('/api/')) return
 

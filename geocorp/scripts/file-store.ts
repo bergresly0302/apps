@@ -17,6 +17,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { sessionAccount } from './account-store'
 
 export const MAX_FILE_BYTES = 200 * 1024 * 1024
 const SHA_RE = /^[a-f0-9]{64}$/
@@ -47,6 +48,11 @@ export function listFileIds(root: string): string[] {
 
 export const fileExists = (root: string, sha: string) => SHA_RE.test(sha) && fs.existsSync(filePath(root, sha))
 
+/** Age of a stored file in ms (Infinity when unknown) — fresh uploads may not be referenced yet. */
+export function fileAgeMs(root: string, sha: string): number {
+  try { return Date.now() - fs.statSync(filePath(root, sha)).mtimeMs } catch { return Number.POSITIVE_INFINITY }
+}
+
 export function removeFile(root: string, sha: string): void {
   if (!SHA_RE.test(sha)) return
   try { fs.unlinkSync(filePath(root, sha)) } catch { /* already gone */ }
@@ -59,6 +65,9 @@ export function fileStoreMiddleware(root: string) {
     if (urlPath !== '/api/files' && !urlPath.startsWith('/api/files/')) return next()
 
     if (urlPath === '/api/files' && (req.method === 'PUT' || req.method === 'POST')) {
+      /* Uploading needs a signed-in member. Reading stays open: <img> tags
+         cannot send headers, and the id is an unguessable SHA-256. */
+      if (!sessionAccount(root, req)) { json(res, 401, { ok: false, error: 'session' }); req.resume(); return }
       const type = String(req.headers['x-file-type'] ?? req.headers['content-type'] ?? 'application/octet-stream').slice(0, 120)
       const tmpDir = path.join(filesDir(root), 'tmp')
       fs.mkdirSync(tmpDir, { recursive: true })

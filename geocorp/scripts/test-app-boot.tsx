@@ -22,6 +22,7 @@ import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { accountMiddleware } from './account-store'
 import { journalMiddleware } from './journal-store'
+import { fileStoreMiddleware } from './file-store'
 import { profileMiddleware } from './profile-store'
 import { instanceMiddleware } from './shared-store'
 import { liveEventsMiddleware } from './live-events'
@@ -48,7 +49,7 @@ localStorage.setItem('geocorp.lang.v1', 'en')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'geocorp-boot-'))
 type MW = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => void
-const chain: MW[] = [liveEventsMiddleware(), instanceMiddleware(root), accountMiddleware(root), journalMiddleware(root), profileMiddleware(root)]
+const chain: MW[] = [liveEventsMiddleware(), instanceMiddleware(root), accountMiddleware(root), journalMiddleware(root), fileStoreMiddleware(root), profileMiddleware(root)]
 const server = http.createServer((req, res) => {
   let i = 0
   const next = () => { const mw = chain[i++]; if (mw) mw(req, res, next); else { res.statusCode = 404; res.setHeader('content-type', 'text/html'); res.end('<!doctype html>') } }
@@ -85,7 +86,7 @@ const setValue = async (el: HTMLInputElement, value: string) => {
 }
 const serverCompanies = async () => {
   const res = await nodeFetch(base + '/api/sync?since=0')
-  return ((await res.json()) as { companies: { id: string; data: Record<string, unknown>; deleted: boolean }[] }).companies.filter((c) => !c.deleted)
+  return ((await res.json()) as { companies: { id: string; data: Record<string, any>; deleted: boolean }[] }).companies.filter((c) => !c.deleted)
 }
 
 const { initAccounts, getSession } = await import('../src/lib/auth')
@@ -151,6 +152,24 @@ const arrived = await waitFor(() => store!.companies.find((c) => c.id === target
 check('another device\'s change arrives in the app', arrived)
 check('…and this device\'s own edit is kept', store!.companies.find((c) => c.id === target.id)?.phone === '+20 2 5555 0101')
 check('no conflict for edits of different fields', store!.conflictCount === 0)
+
+/* A photo still stored inside a record (older version / offline pick) moves
+   to the server file store by itself; the record keeps only a short URL. */
+const inline = `data:image/png;base64,${Buffer.from('PNG-legacy-photo-'.repeat(200)).toString('base64')}`
+const photoTarget = store!.companies[1]
+await act(async () => { store!.updateCompany(photoTarget.id, { photos: [{ id: 'p-legacy', name: 'old.png', src: inline, kind: 'photo' }] }) })
+const moved = await waitFor(async () => {
+  const src = (await serverCompanies()).find((c) => c.id === photoTarget.id)?.data.photos?.[0]?.src ?? ''
+  return /^\/api\/files\/[a-f0-9]{64}$/.test(src)
+}, 12000)
+check('an inline photo moves to the server file store automatically', moved)
+const showsServer = await waitFor(() => /^\/api\/files\//.test(store!.companies.find((c) => c.id === photoTarget.id)?.photos?.[0]?.src ?? ''), 4000)
+const localSrc = store!.companies.find((c) => c.id === photoTarget.id)?.photos?.[0]?.src ?? ''
+check('…and this device shows the server copy', showsServer, localSrc.slice(0, 40))
+if (moved) {
+  const fileRes = await nodeFetch(base + localSrc)
+  check('…which serves the original bytes', fileRes.ok && Buffer.from(await fileRes.arrayBuffer()).toString().startsWith('PNG-legacy-photo-'))
+}
 
 /* Signed out from another device. */
 const token = getSession()!.token!

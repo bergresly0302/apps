@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button, ConfirmDialog, Field, Modal, useToast } from './ui/primitives'
 import { Icon } from './ui/Icon'
@@ -11,6 +11,9 @@ import { FieldManager } from './FieldManager'
 import { ManageOptionsDialog } from './ManageOptionsDialog'
 import { ManageCategoriesDialog } from './ManageCategoriesDialog'
 import { useT } from '../lib/i18n'
+import { clearDraft, readDraft, writeDraft, type StoredDraft } from '../lib/drafts'
+import { findDuplicate } from '../lib/duplicates'
+import { relative } from '../lib/format'
 import { categoryLabel } from '../lib/categoryLabels'
 import {
   defaultFromDef,
@@ -24,6 +27,8 @@ import {
 
 /** Values are held as strings (or arrays / files for the richer types). */
 type Draft = Record<string, FieldValue>
+/** What an autosaved draft holds: the values typed, and the values the form opened with (three-way restore). */
+type FormDraft = { values: Draft; initial: Draft; photos: AttachedFile[]; primaryPhotoId: string | null }
 
 const asText = (value: FieldValue): string =>
   value === null || value === undefined ? '' : Array.isArray(value) ? value.join(', ') : String(value)
@@ -76,6 +81,11 @@ export function CompanyForm({
   const [managingField, setManagingField] = useState<CustomFieldDef | null>(null)
   const [managingCategories, setManagingCategories] = useState(false)
   const canManageCategories = can('settings.categories.manage')
+  /* Autosaved draft (C1): offered back when this form reopens. */
+  const draftId = company?.id ?? 'new'
+  const [offered, setOffered] = useState<StoredDraft<FormDraft> | null>(null)
+  const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null)
+  const initialRef = useRef<Draft>({})
 
   useEffect(() => {
     if (!open) return
@@ -90,6 +100,9 @@ export function CompanyForm({
     for (const def of fieldDefs) seed[def.id] = company ? readField(company, def) : defaultFromDef(def)
     seed.cat = company?.categoryId ?? 'technology'
     setValues(seed)
+    initialRef.current = seed
+    setDraftSavedAt(null)
+    setOffered(readDraft<FormDraft>('company', company?.id ?? 'new'))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, company])
 
@@ -111,6 +124,62 @@ export function CompanyForm({
   const setValue = (id: string) => (next: FieldValue) => {
     setValues((v) => ({ ...v, [id]: next }))
     setDirty(true)
+  }
+
+  /* Write the draft a moment after typing stops, and at once when the page
+     is hidden or closed — an unfinished form is never lost. */
+  const latestDraft = useRef<FormDraft | null>(null)
+  latestDraft.current = open && dirty ? { values, initial: initialRef.current, photos, primaryPhotoId } : null
+  const saveDraftNow = () => {
+    const d = latestDraft.current
+    if (!d) return
+    const stored = writeDraft('company', draftId, d, {
+      base: company?.updatedAt,
+      /* Storage full: keep the typed values, drop pictures still held inline. */
+      lighten: (x) => ({ ...x, photos: x.photos.filter((p) => !p.src.startsWith('data:')) }),
+    })
+    if (stored) setDraftSavedAt(new Date().toISOString())
+  }
+  useEffect(() => {
+    if (!open || !dirty) return
+    const timer = window.setTimeout(saveDraftNow, 1500)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, dirty, values, photos, primaryPhotoId])
+  useEffect(() => {
+    if (!open) return
+    const onHide = () => { if (document.visibilityState === 'hidden') saveDraftNow() }
+    const onPageHide = () => saveDraftNow()
+    document.addEventListener('visibilitychange', onHide)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', onPageHide)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, draftId])
+
+  /* Restore: fields the user changed in the draft win; fields left alone take
+     the record's CURRENT value (it may have changed on another device). */
+  const restoreDraft = () => {
+    if (!offered) return
+    const { values: dv, initial, photos: dp, primaryPhotoId: dprim } = offered.data
+    setValues((current) => {
+      const next = { ...current }
+      for (const [k, v] of Object.entries(dv)) {
+        if (JSON.stringify(v ?? null) !== JSON.stringify(initial?.[k] ?? null)) next[k] = v
+      }
+      return next
+    })
+    if (JSON.stringify(dp) !== JSON.stringify(company?.photos ?? [])) setPhotos(dp)
+    if (dprim !== undefined) setPrimaryPhotoId(dprim)
+    setDirty(true)
+    setOffered(null)
+    toast(t('draft.restored', 'Draft restored — review and save.'), 'info')
+  }
+  const discardOffered = () => {
+    clearDraft('company', draftId)
+    setOffered(null)
   }
 
   /* Editing an existing company shows EVERY field — including ones hidden
@@ -223,6 +292,8 @@ export function CompanyForm({
     patch.categoryId = String(values.cat ?? company?.categoryId ?? 'technology') || 'technology'
     if (!patch.statusId) patch.statusId = company?.statusId ?? 'active'
 
+    clearDraft('company', draftId)
+    setDraftSavedAt(null)
     if (company) {
       updateCompany(company.id, patch)
       toast(t('form.updated').replace('{name}', String(patch.name ?? company.name)))
@@ -237,18 +308,23 @@ export function CompanyForm({
     }
   }
 
-  /* Non-blocking guard: warn when an active record already carries the same
-     name + city pair (the same rule the importer uses for duplicates). */
-  const duplicateOf = useMemo(() => {
-    if (company) return null
-    const nameDef = fieldDefs.find((d) => d.key === 'name')
-    const cityDef = fieldDefs.find((d) => d.key === 'city')
-    const nameVal = (nameDef ? asText(values[nameDef.id]) : '').trim().toLowerCase()
-    const cityVal = (cityDef ? asText(values[cityDef.id]) : '').trim().toLowerCase()
-    if (!nameVal) return null
-    return companies.find((c) => !c.archived
-      && c.name.trim().toLowerCase() === nameVal
-      && (!cityVal || c.city.trim().toLowerCase() === cityVal)) ?? null
+  /* Non-blocking duplicate warning (C3): same name + city, or the same
+     registration code, as another active record. When editing, only values
+     the user actually changed are checked. */
+  const duplicate = useMemo(() => {
+    const val = (key: string) => {
+      const def = fieldDefs.find((d) => d.key === key)
+      return def ? asText(values[def.id]).trim() : ''
+    }
+    const name = val('name'), city = val('city'), registerCode = val('registerCode')
+    const same = (a: unknown, b: string) => String(a ?? '').trim() === b
+    const nameCityChanged = !company || !same(company.name, name) || !same(company.city, city)
+    const regChanged = !company || !same(company.registerCode, registerCode)
+    return findDuplicate(companies, {
+      name: nameCityChanged ? name : '',
+      city: nameCityChanged ? city : '',
+      registerCode: regChanged ? registerCode : '',
+    }, company?.id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [company, fieldDefs, values, companies])
 
@@ -317,6 +393,9 @@ export function CompanyForm({
           <span className="t-xs t-subtle" style={{ marginRight: 'auto' }}>
             <span className="t-num" style={{ color: 'var(--fg-muted)' }}>{pct}%</span> {t('form.progress')}
           </span>
+          {draftSavedAt && dirty && (
+            <span className="t-2xs t-subtle hide-sm" role="status">{t('draft.saved', 'Draft saved')}</span>
+          )}
           <Button variant="ghost" onClick={requestClose}>{t('action.cancel')}</Button>
           <Button variant="primary" icon="check" onClick={submit}>
             {company ? t('action.saveChanges') : t('action.createCompany')}
@@ -327,10 +406,32 @@ export function CompanyForm({
       <form onSubmit={submit} className="stack-4" noValidate>
         <div className="form-progress"><span style={{ width: `${pct}%` }} /></div>
 
-        {duplicateOf && (
-          <p className="banner" data-tone="warning" role="status">
-            <Icon name="warning" size={14} /> {t('form.duplicateWarning', 'A record with this name and city already exists — {name}. Saving will create a duplicate.').replace('{name}', duplicateOf.name)}
-          </p>
+        {offered && (
+          <div className="banner" data-tone="info" role="status" style={{ flexWrap: 'wrap' }}>
+            <Icon name="history" size={14} />
+            <div className="flex-1" style={{ minWidth: 200 }}>
+              <strong>{t('draft.found', 'Unsaved draft from {when}').replace('{when}', relative(offered.at))}</strong>
+              {company && offered.base && offered.base !== company.updatedAt && (
+                <div className="t-2xs">{t('draft.changedSince', 'The record changed since — only the fields you edited are restored.')}</div>
+              )}
+            </div>
+            <Button size="sm" variant="primary" onClick={restoreDraft}>{t('draft.restore', 'Restore draft')}</Button>
+            <Button size="sm" variant="ghost" onClick={discardOffered}>{t('draft.discard', 'Discard')}</Button>
+          </div>
+        )}
+
+        {duplicate && (
+          <div className="banner" data-tone="warning" role="status" style={{ flexWrap: 'wrap' }}>
+            <Icon name="warning" size={14} />
+            <span className="flex-1" style={{ minWidth: 200 }}>
+              {duplicate.reason === 'register'
+                ? t('form.duplicateRegister', 'Another record already has this registration code — {name}.').replace('{name}', duplicate.company.name)
+                : t('form.duplicateWarning', 'A record with this name and city already exists — {name}. Saving will create a duplicate.').replace('{name}', duplicate.company.name)}
+            </span>
+            <Button size="sm" variant="ghost" icon="arrowRight" onClick={() => { const id = duplicate.company.id; saveDraftNow(); onClose(); navigate(`/companies/${id}`) }}>
+              {t('form.openExisting', 'Open it')}
+            </Button>
+          </div>
         )}
 
         {/* Persistent, clickable list of what needs fixing — the toast alone
@@ -544,7 +645,7 @@ export function CompanyForm({
       body={t('form.discardBody', 'Your edits to this company will be lost. This cannot be undone.')}
       confirmLabel={t('fields.discard', 'Discard')}
       tone="danger"
-      onConfirm={() => { setConfirmDiscard(false); onClose() }}
+      onConfirm={() => { setConfirmDiscard(false); clearDraft('company', draftId); onClose() }}
       onCancel={() => setConfirmDiscard(false)}
     />
     </>

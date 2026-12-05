@@ -413,3 +413,15 @@ export const deleteBackup = async (id: string): Promise<void> => {
   if (r.status !== 200 || !r.body.ok) throw failure(r)
   changed()
 }
+
+/**
+ * Safety copy before a bulk change (import, delete sample data…). Best
+ * effort and quick: it never blocks the change for long — when the server
+ * cannot be reached in a few seconds, the change goes ahead (every record
+ * edit is still queued and conflict-safe). Returns the archive name or null.
+ */
+export async function createSafetyBackup(timeoutMs = 6000): Promise<string | null> {
+  const job = createBackup('Safety').then((b) => b.name).catch(() => null)
+  const timer = new Promise<null>((r) => setTimeout(() => r(null), timeoutMs))
+  return Promise.race([job, timer])
+}

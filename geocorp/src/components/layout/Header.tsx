@@ -13,7 +13,7 @@ export function Header({ onOpenDrawer }: { onOpenDrawer: () => void }) {
   const {
     online, syncing, lastSyncAt, pendingCount, conflictCount, syncStatus,
     theme, toggleTheme, notifications, markAllRead,
-    actor, roles, switchRole, signOut, permissions, canManageAccounts,
+    actor, roles, switchRole, signOut, permissions, canManageAccounts, organization,
   } = useStore()
   const { syncNow } = useStore() as unknown as { syncNow: () => void }
   const { t, lang, setLang } = useI18n()
@@ -53,7 +53,7 @@ export function Header({ onOpenDrawer }: { onOpenDrawer: () => void }) {
       </button>
 
       <div className="hide-sm" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <Badge tone="neutral">{t('app.org')}</Badge>
+        <Badge tone="neutral">{organization.name || t('app.org')}</Badge>
       </div>
 
       <form className="header__search" onSubmit={submit} role="search">

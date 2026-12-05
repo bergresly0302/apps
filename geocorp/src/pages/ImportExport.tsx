@@ -25,6 +25,7 @@ import {
   bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue,
 } from '../lib/dataExchange'
 import { categoryLabel } from '../lib/categoryLabels'
+import { createSafetyBackup } from '../lib/backup'
 import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
@@ -405,6 +406,7 @@ export function ImportExport() {
     }, 80)
   }
 
+  const [safetyBusy, setSafetyBusy] = useState(false)
   const commit = () => {
     /* Snapshot first: a failure mid-loop must leave the registry exactly as it
        was, not half-applied. `restoreCompanies` reverts via a single state set. */
@@ -801,7 +803,22 @@ export function ImportExport() {
                 </div>
                 <div className="card__foot">
                   <div className="row gap-3 flex-wrap">
-                    <Button variant="primary" icon="check" onClick={() => guard('data.import', commit)}>{t('io.commit', { n: validRows.length })}</Button>
+                    <Button
+                      variant="primary"
+                      icon="check"
+                      loading={safetyBusy}
+                      onClick={() => guard('data.import', () => {
+                        /* Safety copy of the current data first, then the import. */
+                        setSafetyBusy(true)
+                        void createSafetyBackup().then((name) => {
+                          setSafetyBusy(false)
+                          if (name) toast(t('io.safetyTaken', 'Safety backup taken first — {name}').replace('{name}', name), 'info')
+                          commit()
+                        })
+                      })}
+                    >
+                      {t('io.commit', { n: validRows.length })}
+                    </Button>
                     <Button variant="secondary" icon="download" onClick={() => {
                       const report = issues.map((i) => `${t('io.row')} ${i.row}: ${i.field} — ${i.message}`).join('\n') || t('io.noIssues', 'No issues found')
                       downloadBlob(new Blob([report], { type: 'text/plain;charset=utf-8' }), 'import-validation-report.txt')

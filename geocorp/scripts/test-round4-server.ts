@@ -259,7 +259,8 @@ async function main() {
   let fileUrl = ''
   await ok('upload is content-addressed and de-duplicated', async () => {
     const bytes = Buffer.from('hello geocorp photo')
-    const put = async () => (await fetch(base + '/api/files', { method: 'PUT', headers: { 'x-file-type': 'image/png' }, body: bytes })).json() as Promise<any>
+    const put = async () => (await fetch(base + '/api/files', { method: 'PUT', headers: { 'x-file-type': 'image/png', 'x-geocorp-session': admin }, body: bytes })).json() as Promise<any>
+    assert.equal((await fetch(base + '/api/files', { method: 'PUT', body: bytes })).status, 401, 'uploading needs a signed-in member')
     const a = await put()
     const b = await put()
     assert.equal(a.id, b.id)
@@ -311,7 +312,7 @@ async function main() {
     const h = (await call('GET', '/api/health')).json
     assert.equal(h.ok, true)
     assert.ok(h.records >= 3 && h.accounts === 2)
-    const v = (await call('POST', '/api/verify')).json
+    const v = (await call('POST', '/api/verify', undefined, admin)).json
     assert.equal(v.database, 'ok')
     assert.equal(v.files.missing.length, 0)
     assert.ok(v.files.referenced >= 1)

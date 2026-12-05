@@ -205,6 +205,46 @@ async function main() {
   await edit.unmount()
 }
 
+/* 6 — autosaved draft: typed values survive a closed tab / reload and are
+   offered back; discarding removes the draft. */
+{
+  const m = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  const name = m.container.querySelector<HTMLInputElement>('#cf-name')
+  if (name) await typeInto(name, 'Draft Survivor Ltd')
+  await act(async () => { await new Promise((r) => setTimeout(r, 1900)) })
+  ok('draft: "Draft saved" shown while typing', (doc.body.textContent ?? '').includes('Draft saved'))
+  await m.unmount() /* tab closed without saving */
+
+  const m2 = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  ok('draft: offered when the form reopens', (doc.body.textContent ?? '').includes('Unsaved draft'))
+  const restore = byText(doc, 'Restore draft')
+  if (restore) await click(restore)
+  const name2 = m2.container.querySelector<HTMLInputElement>('#cf-name')
+  ok('draft: restore brings the typed value back', name2?.value === 'Draft Survivor Ltd', String(name2?.value))
+  const cancel = byText(doc, 'Cancel')
+  if (cancel) await click(cancel)
+  const discard = byText(dialogs()[dialogs().length - 1] ?? doc, 'Discard')
+  if (discard) await click(discard)
+  await m2.unmount()
+  const m3 = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  ok('draft: discarding the form removes the draft', !(doc.body.textContent ?? '').includes('Unsaved draft'))
+  await m3.unmount()
+}
+
+/* 7 — duplicate warning: the same name + city as an existing record. */
+{
+  const m = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  const name = m.container.querySelector<HTMLInputElement>('#cf-name')
+  const city = m.container.querySelector<HTMLInputElement>('#cf-city')
+  if (name) await typeInto(name, 'acme  holding')
+  if (city) await typeInto(city, 'SOFIA')
+  ok('duplicate: warning shown for the same name + city', (doc.body.textContent ?? '').includes('already exists'))
+  ok('duplicate: offers to open the existing record', Boolean(byText(doc, 'Open it')))
+  if (city) await typeInto(city, 'Plovdiv')
+  ok('duplicate: other city → no warning', !(doc.body.textContent ?? '').includes('already exists'))
+  await m.unmount()
+}
+
 if (failed) {
   console.log(`\nFAIL cancel/interaction: ${failed} check(s)`)
   process.exitCode = 1

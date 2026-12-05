@@ -8,6 +8,7 @@ import { useI18n, useT, LANGS, translate, currentLang } from '../lib/i18n'
 import { InterfaceEditor } from '../components/inspector/InterfaceEditor'
 import { NavigationEditor } from '../components/inspector/NavigationEditor'
 import { SectionManager } from '../components/SectionManager'
+import { VerifyDataButton } from '../components/VerifyData'
 import { flushProfile, getProfileStatus, onProfileStatus, PROFILE_KEYS } from '../lib/profileFile'
 import { requestPersistentStorage, storageInfo, deviceDiskInfo } from '../lib/rasterLayers'
 
@@ -94,7 +95,7 @@ export function Settings() {
   const {
     theme, setTheme, density, setDensity, online, setOnline, companies,
     formLayout, setFormLayout, appearance, setAppearance,
-    canAny, resetFormSections, categories, form,
+    canAny, resetFormSections, categories, form, organization, setOrganization,
   } = useStore()
   /* Whole-app customization is permission-gated; without the permission the
      two advanced tabs are not shown at all. */
@@ -105,7 +106,15 @@ export function Settings() {
   /* Fall back to Appearance if the current tab was hidden by a role change. */
   const setSection = (next: Section) => setSectionState(next)
   const activeSection: Section = (section === 'interface' || section === 'navigation') && !canCustomize ? 'appearance' : section
-  const [org, setOrg] = useState({ name: 'Acme Holding', country: 'Bulgaria', currency: 'EUR', units: 'metric' as 'metric' | 'imperial', dateFormat: 'DD MMM YYYY' })
+  /* Organization profile — stored on the server and shared by every device
+     (C5). The form edits a copy; "Save changes" applies it everywhere. */
+  const orgFromStore = () => ({
+    name: organization.name, country: organization.country, currency: organization.currency || 'USD',
+    units: organization.units ?? ('metric' as 'metric' | 'imperial'), dateFormat: organization.dateFormat ?? 'DD MMM YYYY',
+  })
+  const [org, setOrg] = useState(orgFromStore)
+  useEffect(() => { setOrg(orgFromStore()) /* another device saved */ // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [organization])
   const [storage, setStorage] = useState({ autoCache: true, limit: 78, usage: 0, quota: 0, persisted: null as boolean | null })
   const [confirmClear, setConfirmClear] = useState(false)
   const [prefs, setPrefs] = useState({
@@ -508,7 +517,7 @@ export function Settings() {
                     </Field>
                     <Field label={t('settings.currency')} htmlFor="org-cur">
                       <select id="org-cur" className="select" value={org.currency} onChange={(e) => setOrg({ ...org, currency: e.target.value })}>
-                        {['EUR', 'USD', 'GBP', 'CHF'].map((c) => <option key={c}>{c}</option>)}
+                        {[...new Set(['USD', 'EUR', 'GBP', 'CHF', 'EGP', 'SAR', 'AED', 'JOD', 'ILS', org.currency].filter(Boolean))].map((c) => <option key={c}>{c}</option>)}
                       </select>
                     </Field>
                   </div>
@@ -523,8 +532,11 @@ export function Settings() {
                     </Field>
                   </div>
                   <div className="row gap-3">
-                    <Button variant="primary" icon="check" onClick={() => guard('settings.organization.manage', () => toast(t('settings.saved')))}>{t('action.saveChanges')}</Button>
-                    <Button variant="ghost" onClick={() => toast(t('settings.discarded'), 'info')}>{t('action.reset')}</Button>
+                    <Button variant="primary" icon="check" onClick={() => guard('settings.organization.manage', () => {
+                      setOrganization({ ...organization, ...org, name: org.name.trim(), country: org.country.trim() })
+                      toast(t('settings.orgSavedEverywhere', 'Saved — every device uses these settings'))
+                    })}>{t('action.saveChanges')}</Button>
+                    <Button variant="ghost" onClick={() => { setOrg(orgFromStore()); toast(t('settings.discarded'), 'info') }}>{t('action.reset')}</Button>
                   </div>
                 </div>
               </Card>
@@ -629,7 +641,7 @@ export function Settings() {
                   </p>
                   <div className="row gap-3">
                     <Button variant="secondary" icon="trash" onClick={() => setConfirmClear(true)}>{t('settings.resetBrowser', 'Clear this browser’s data')}</Button>
-                    <Button variant="ghost" icon="database" onClick={() => toast(t('settings.storageAudit'))}>{t('settings.storageAudit')}</Button>
+                    <VerifyDataButton />
                   </div>
                 </div>
               </Card>

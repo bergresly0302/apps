@@ -90,6 +90,7 @@ import {
 } from './recordSync'
 import { DEVICE_VIEW_KEYS } from './deviceView'
 import { BACKUP_EVENT } from './backup'
+import { collectInline, offloadInline, replaceInline } from './fileStore'
 import { fetchReads, markReadOnServer, pullJournal, queueJournal, type JournalEntry } from './journal'
 import { browserStoreSet } from './browserStore'
 import { DEFAULT_SECTIONS, type FormSectionDef } from './customFields'
@@ -499,7 +500,7 @@ const syncEnabled = (): boolean => getProfileStatus().mode === 'file' || serverK
 /** New ids never collide across devices (two devices offline could pick the same 4-digit id before). */
 export const newCompanyId = (): string => `c-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 
-export interface Organization { name: string; country: string; currency: string; timezone: string }
+export interface Organization { name: string; country: string; currency: string; timezone: string; units?: 'metric' | 'imperial'; dateFormat?: string }
 export const DEFAULT_ORGANIZATION: Organization = { name: '', country: '', currency: 'USD', timezone: '' }
 const readOrganization = (): Organization => {
   try {
@@ -675,6 +676,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       schedulePushRef.current(400)
     }
   }, [companies])
+
+  /* Photos / documents still stored inside records (older versions, offline
+     uploads, archive imports) move to the server file store automatically:
+     uploaded once, then the record keeps only the short /api/files URL. The
+     replacement is applied to the CURRENT list, so an edit made meanwhile is
+     never overwritten; it syncs like any other field change. */
+  const offloadBusy = useRef(false)
+  useEffect(() => {
+    if (!syncEnabled() || !getSession()?.token || offloadBusy.current) return
+    const timer = window.setTimeout(() => {
+      if (!navigator.onLine) return
+      const candidates = companiesRef.current.filter((c) => collectInline(c).size > 0)
+      if (!candidates.length) return
+      offloadBusy.current = true
+      void offloadInline(candidates)
+        .then((map) => {
+          if (!map.size) return
+          setCompanies((list) => list.map((c) => replaceInline(c, map)))
+        })
+        .catch(() => { /* retried on the next change */ })
+        .finally(() => { offloadBusy.current = false })
+    }, 2500)
+    return () => window.clearTimeout(timer)
+  }, [companies, online])
 
   useEffect(() => {
     const json = JSON.stringify({ companies, form })
