@@ -60,8 +60,6 @@ interface Props {
   placeLabels?: boolean
   /** Stackable vector overlays (GeoJSON-family), drawn above the basemap in order. */
   vectorOverlays?: { layer: { id: string; name: string; color: string; text: string }; opacity: number }[]
-  /** The device position (Locate me): drawn as a blue dot; the map recentres when `token` changes. */
-  locate?: { lat: number; lng: number; token: number; accuracyPx?: number } | null
 }
 
 export function WorldMap({
@@ -69,7 +67,7 @@ export function WorldMap({
   showMarkers = true, height = 560, variant = 'full', focusToken = 0,
   onDetails, onEdit, canEdit = true, suppressPopup = false,
   controlPoints = [], captureMode = false, onCapture, controls,
-  boundaries = true, placeLabels = true, vectorOverlays = [], locate = null,
+  boundaries = true, placeLabels = true, vectorOverlays = [],
 }: Props) {
   const t = useT()
   const hostRef = useRef<HTMLDivElement>(null)
@@ -279,12 +277,6 @@ export function WorldMap({
     if (c && c.lat !== null && c.lng !== null) centerOn(c.lat, c.lng)
   }, [focusToken, selectedId, byId, centerOn])
 
-  const lastLocate = useRef(0)
-  useEffect(() => {
-    if (!locate || locate.token === lastLocate.current) return
-    lastLocate.current = locate.token
-    centerOn(locate.lat, locate.lng, Math.max(view.k, 24))
-  }, [locate, centerOn, view.k])
 
   /* -------------------------------- Panning -------------------------------- */
   const onPointerDown = (e: React.PointerEvent) => {
@@ -515,17 +507,6 @@ export function WorldMap({
           })()}
         </div>
       )}
-
-      {/* ------------------------- Device location ------------------------- */}
-      {locate && (() => {
-        const [x, y] = toScreen(...project(locate.lat, locate.lng))
-        return (
-          <div className="you-are-here" style={{ left: x, top: y, ['--acc' as string]: `${Math.min(80, Math.max(14, locate.accuracyPx ?? 14))}px` }} role="img" aria-label={t('map.youAreHere', 'You are here')}>
-            <span className="you-are-here__halo" />
-            <span className="you-are-here__dot" />
-          </div>
-        )
-      })()}
 
       {/* ------------------------- Control-point pins ------------------------- */}
       <GcpPins

@@ -221,8 +221,6 @@ interface Props {
   controls?: React.ReactNode
   /** A single location pin (e.g. the form's chosen coordinate), screen-projected. */
   pin?: { lat: number; lng: number } | null
-  /** The device position (Locate me): drawn as a blue dot; the map recentres when `token` changes. */
-  locate?: { lat: number; lng: number; token: number; accuracyPx?: number } | null
   /** Control points captured on the canvas (persisted by the caller). */
   controlPoints?: ControlPoint[]
   /** When true, a canvas click drops a control point instead of clearing selection. */
@@ -242,7 +240,7 @@ export function TileMap({
   layer, companies, categories, statuses, selectedId, onSelect, labels,
   showMarkers = true, height = 560, variant = 'full', focusToken = 0,
   suppressPopup = false, onDetails, onEdit, canEdit = true,
-  controlPoints = [], captureMode = false, onCapture, pin = null, locate = null, controls,
+  controlPoints = [], captureMode = false, onCapture, pin = null, controls,
   overlays = [], vectorBoundaries = false, vectorLabels = false, exportRef,
 }: Props) {
   const t = useT()
@@ -968,12 +966,6 @@ export function TileMap({
     if (c && c.lat !== null && c.lng !== null) centerOn(c.lng, c.lat)
   }, [focusToken, selectedId, byId, centerOn])
 
-  const lastLocate = useRef(0)
-  useEffect(() => {
-    if (!locate || locate.token === lastLocate.current) return
-    lastLocate.current = locate.token
-    centerOn(locate.lng, locate.lat, Math.max(viewRef.current.zoom, Math.min(12, zoomBoundsRef.current.max)))
-  }, [locate, centerOn])
 
   const localPoint = (e: { clientX: number; clientY: number }) => {
     const rect = hostRef.current!.getBoundingClientRect()
@@ -1239,17 +1231,6 @@ export function TileMap({
         return (
           <div className="location-pin" style={{ left: x, top: y }} aria-hidden="true">
             <Icon name="pin" size={22} strokeWidth={2} />
-          </div>
-        )
-      })()}
-
-      {/* ------------------------- Device location ------------------------- */}
-      {locate && (() => {
-        const [x, y] = toScreen(locate.lng, locate.lat)
-        return (
-          <div className="you-are-here" style={{ left: x, top: y, ['--acc' as string]: `${Math.min(80, Math.max(14, locate.accuracyPx ?? 14))}px` }} role="img" aria-label={t('map.youAreHere', 'You are here')}>
-            <span className="you-are-here__halo" />
-            <span className="you-are-here__dot" />
           </div>
         )
       })()}

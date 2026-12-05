@@ -42,7 +42,7 @@ export function MapView() {
   const toast = useToast()
   const t = useT()
   const guard = useGuardedAction()
-  const { companies, categories, fieldDefs, can } = useStore()
+  const { companies, categories, fieldDefs } = useStore()
   const [params] = useSearchParams()
 
   const [selectedId, setSelectedId] = useState<string | null>(params.get('focus'))
@@ -57,10 +57,6 @@ export function MapView() {
   const [type, setType] = useState('all')
   const [status, setStatus] = useState('all')
   const [focusToken, setFocusToken] = useState(0)
-  /* Locate me / Add company here (mobile-first, works on desktop too). */
-  const [here, setHere] = useState<{ lat: number; lng: number; accuracy: number; token: number } | null>(null)
-  const [locating, setLocating] = useState(false)
-  const [addAt, setAddAt] = useState<{ lat: number; lng: number } | null>(null)
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<Company | null>(null)
   const [gcpOpen, setGcpOpen] = useState(false)
@@ -168,35 +164,6 @@ export function MapView() {
     setFocusToken((t) => t + 1)
   }
 
-  const locateMe = () => {
-    if (!('geolocation' in navigator)) { toast(t('map.locateUnsupported', 'This browser cannot share its location.'), 'error'); return }
-    if (!window.isSecureContext) { toast(t('map.locateInsecure', 'Location needs a secure (https) connection.'), 'error'); return }
-    setLocating(true)
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLocating(false)
-        const { latitude: lat, longitude: lng, accuracy } = pos.coords
-        setHere((prev) => ({ lat, lng, accuracy, token: (prev?.token ?? 0) + 1 }))
-      },
-      (err) => {
-        setLocating(false)
-        const msg = err.code === err.PERMISSION_DENIED
-          ? t('map.locateDenied', 'Location permission is off. Allow it for this site in the browser settings, then try again.')
-          : err.code === err.TIMEOUT
-            ? t('map.locateTimeout', 'Finding your location took too long. Move to open sky and try again.')
-            : t('map.locateFailed', 'Your location is not available right now.')
-        toast(msg, 'error', { action: { label: t('action.retry', 'Retry'), onClick: () => locateMe() } })
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 },
-    )
-  }
-  const addHere = () => guard('companies.create', () => {
-    if (!here) return
-    setEditing(null)
-    setAddAt({ lat: here.lat, lng: here.lng })
-    setFormOpen(true)
-  })
-
   const openEdit = (company: Company) => {
     setEditing(company)
     setFormOpen(true)
@@ -215,17 +182,6 @@ export function MapView() {
   const viewerControls = (
     <div className="map-hud" role="toolbar" aria-label={t('map.displayControls', 'Map display controls')}>
       <BasemapToggle />
-      <button
-        className="map-hud__pill"
-        data-on={Boolean(here)}
-        onClick={locateMe}
-        disabled={locating}
-        aria-label={t('map.locateMe', 'Locate me')}
-        title={t('map.locateMe', 'Locate me')}
-      >
-        <Icon name="target" size={14} className={locating ? 'spin' : undefined} />
-        <span className="map-hud__label">{locating ? t('map.locating', 'Locating…') : t('map.locateMe', 'Locate me')}</span>
-      </button>
       <button
         className="map-hud__pill"
         data-on={markersOn}
@@ -263,7 +219,7 @@ export function MapView() {
             <Badge tone="neutral">{t('map.onMap', { n: located.length })}</Badge>
             {unlocated.length > 0 && <Badge tone="warning">{t('map.unlocatedCount', { n: unlocated.length })}</Badge>}
             <Button variant="secondary" icon="download" loading={exporting} onClick={() => guard('data.export', () => { void exportImage() })}>{t('map.exportImage')}</Button>
-            <Button variant="primary" icon="plus" onClick={() => guard('companies.create', () => { setEditing(null); setAddAt(null); setFormOpen(true) })}>{t('action.addCompany')}</Button>
+            <Button variant="primary" icon="plus" onClick={() => guard('companies.create', () => { setEditing(null); setFormOpen(true) })}>{t('action.addCompany')}</Button>
           </>
         }
       />
@@ -431,7 +387,6 @@ export function MapView() {
               vectorBoundaries={stack.boundaries}
               vectorLabels={stack.labels}
               exportRef={exportRef}
-              locate={here}
             />
           ) : (
           <WorldMap
@@ -458,24 +413,9 @@ export function MapView() {
             boundaries={stack.boundaries}
             placeLabels={stack.labels}
             vectorOverlays={vectorOverlayItems}
-            locate={here}
           />
           )}
           </ErrorBoundary>
-
-          {here && (
-            <div className="map-here-card" role="status">
-              <Icon name="target" size={14} style={{ color: '#2563eb' }} />
-              <span className="t-xs" style={{ flex: 1, minWidth: 0 }}>
-                <span className="fw-600" style={{ display: 'block' }}>{t('map.youAreHere', 'You are here')}</span>
-                <span className="t-subtle t-num">{here.lat.toFixed(5)}, {here.lng.toFixed(5)} · ±{Math.round(here.accuracy)} m</span>
-              </span>
-              {can('companies.create') && (
-                <Button size="sm" variant="primary" icon="plus" onClick={addHere}>{t('map.addHere', 'Add company here')}</Button>
-              )}
-              <IconButton name="x" label={t('action.close')} size={13} onClick={() => setHere(null)} />
-            </div>
-          )}
 
           {/* ------------------ Control points workbench ------------------- */}
           {gcpOpen && (
@@ -532,8 +472,7 @@ export function MapView() {
       <CompanyForm
         open={formOpen}
         company={editing}
-        at={editing ? null : addAt}
-        onClose={() => { setFormOpen(false); setEditing(null); setAddAt(null) }}
+        onClose={() => { setFormOpen(false); setEditing(null) }}
         onSaved={(saved) => {
           setSelectedId(saved.id)
           setDetailsOpen(true)
