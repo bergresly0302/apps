@@ -3,7 +3,8 @@ import { useDevicePrefs } from '../../lib/devicePrefs'
 import clsx from 'clsx'
 import { geoMercator, geoPath } from 'd3-geo'
 import { feature } from 'topojson-client'
-import world50 from 'world-atlas/countries-50m.json'
+import { projectPoints, clusterWorld, clusterZoom, screenNodes } from '../../lib/markerCluster'
+import { worldTopo, subscribeWorld, loadDetailedWorld, type WorldTopo } from '../../lib/worldAtlas'
 import { Icon } from '../ui/Icon'
 import { MapPopup } from './MapPopup'
 import { initialOf, markerColor } from './geo'
@@ -69,13 +70,16 @@ interface CountryEntry {
   cx: number; cy: number
 }
 let countryEntries: CountryEntry[] | null = null
+let countryTopo: WorldTopo | null = null
 /** Country polygons with zoom-0 boxes, computed once — per frame the
  *  boundaries are culled to the viewport and labels placed by scaling,
  *  instead of re-measuring 240 polygons with d3 on every animation frame. */
 const getCountries = (): CountryEntry[] => {
-  if (countryEntries) return countryEntries
+  /* Rebuilt once when the detailed 1:50m geography replaces the 1:110m one. */
+  const topo = worldTopo()
+  if (countryEntries && countryTopo === topo) return countryEntries
+  countryTopo = topo
   try {
-    const topo = world50 as unknown as { objects: { countries: object } }
     const fc = feature(topo as never, topo.objects.countries as never) as unknown as { features: CountryFeature[] }
     const proj = geoMercator().scale(TILE / (2 * Math.PI)).translate([TILE / 2, TILE / 2]).precision(0)
     const path = geoPath(proj)
@@ -97,7 +101,9 @@ const deviceMemory = typeof navigator !== 'undefined'
   : undefined
 /** One LRU for every viewer (main map, dashboard, detail page, pickers) —
  *  remounting a map or opening a second one reuses decoded tiles. */
-const tileCache = new TileImageCache<TileImage>(defaultCacheCapacity(deviceMemory))
+const isPhone = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  && window.matchMedia('(pointer: coarse)').matches && Math.min(window.screen?.width ?? 0, window.screen?.height ?? 0) < 820
+const tileCache = new TileImageCache<TileImage>(defaultCacheCapacity(deviceMemory, isPhone))
 const baseCacheCapacity = tileCache.limit
 /** Addresses that returned no data. Re-probed after any layer change
  *  (a reconnected file, a finished download) or when the network returns. */
@@ -323,7 +329,10 @@ export function TileMap({
        reset by the shared listener — repaint so they are asked for again. */
     window.addEventListener(RASTER_EVENT, requestPaint)
     window.addEventListener('online', requestPaint)
+    const offWorld = subscribeWorld(requestPaint)
+    loadDetailedWorld().catch(() => { /* offline, never cached: 1:110m stays */ })
     return () => {
+      offWorld()
       loader.dispose()
       if (loaderRef.current === loader) loaderRef.current = null
       window.removeEventListener(RASTER_EVENT, requestPaint)
@@ -860,27 +869,14 @@ export function TileMap({
   )
 
   const { clustering } = useDevicePrefs()
-  const nodes = useMemo(() => {
-    const placed = located.map((c) => {
-      const [x, y] = toScreen(c.lng, c.lat)
-      return { id: c.id, lat: c.lat, lng: c.lng, x, y }
-    })
-    if (variant === 'preview' || !clustering) return placed.map((p) => ({ key: p.id, x: p.x, y: p.y, members: [p] }))
-    /* Screen-space grid clustering (56 px cells) */
-    const grid = new Map<string, { x: number; y: number; members: typeof placed }>()
-    for (const p of placed) {
-      const key = `${Math.floor(p.x / 56)}:${Math.floor(p.y / 56)}`
-      const cell = grid.get(key)
-      if (cell) {
-        cell.x += (p.x - cell.x / cell.members.length) / (cell.members.length + 1)
-        cell.y += (p.y - cell.y / cell.members.length) / (cell.members.length + 1)
-        cell.members.push(p)
-      } else {
-        grid.set(key, { x: p.x, y: p.y, members: [p] })
-      }
-    }
-    return [...grid.entries()].map(([key, cell]) => ({ key, x: cell.x, y: cell.y, members: cell.members }))
-  }, [located, toScreen, variant, clustering])
+  /* D4: project once, cluster per (quantised) zoom, cull per frame. */
+  const worldPoints = useMemo(() => projectPoints(located), [located])
+  const zoomBucket = clusterZoom(view.zoom)
+  const clusters = useMemo(
+    () => clusterWorld(worldPoints, zoomBucket, { enabled: variant !== 'preview' && clustering }),
+    [worldPoints, zoomBucket, variant, clustering],
+  )
+  const nodes = useMemo(() => screenNodes(clusters, view, size), [clusters, view, size])
 
   const byId = useMemo(() => new Map(companies.map((c) => [c.id, c])), [companies])
   const catById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories])

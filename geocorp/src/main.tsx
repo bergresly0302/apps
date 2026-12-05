@@ -4,7 +4,7 @@ import { BrowserRouter } from 'react-router-dom'
 import { App } from './App'
 import { ToastProvider } from './components/ui/primitives'
 import { StoreProvider } from './lib/store'
-import { I18nProvider } from './lib/i18n'
+import { I18nProvider, loadLanguage, preferredLang } from './lib/i18n'
 import { ErrorBoundary } from './components/ui/ErrorBoundary'
 import { prepareProfileStorage, PROFILE_KEYS } from './lib/profileFile'
 import { browserStoreHydrate } from './lib/browserStore'
@@ -52,6 +52,8 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
       the delta sync brings other devices' changes; without a server the
       app runs from the browser cache alone (offline). */
 void (async () => {
+  /* The Arabic dictionary is its own chunk: fetch it alongside the boot work. */
+  const lang = loadLanguage(preferredLang()).catch(() => undefined)
   const mode = await reconcileBrowserWithServer()
   const fromBrowser = mode === 'server' ? false : await browserStoreHydrate(Object.values(PROFILE_KEYS))
   await prepareProfileStorage({ apply: !fromBrowser })
@@ -60,6 +62,7 @@ void (async () => {
   await initAccounts().catch(() => undefined)
   /* Autosaved form drafts older than 30 days are dropped. */
   void import('./lib/drafts').then((m) => m.pruneDrafts()).catch(() => undefined)
+  await lang
 })().finally(() => {
   createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
@@ -77,6 +80,11 @@ void (async () => {
     </BrowserRouter>
   </React.StrictMode>,
   )
+  /* Production: fetch every page chunk once in the background so the whole
+     app opens offline (the service worker caches what is fetched). */
+  if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+    window.setTimeout(() => { void import('./lib/warmCache').then((m) => m.warmOfflineCache()).catch(() => undefined) }, 8000)
+  }
   /* Daily automatic backup — off the critical path, after the first paint. */
   window.setTimeout(() => {
     void import('./lib/backup').then((m) => m.maybeAutoBackup()).catch(() => { /* reported in Backup page on next manual run */ })

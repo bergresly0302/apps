@@ -11,6 +11,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { dictionaries } from '../src/lib/i18n'
+import arDict from '../src/lib/i18n-ar'
 
 const srcDir = path.join(import.meta.dirname, '..', 'src')
 const files: string[] = []
@@ -43,7 +44,8 @@ for (const file of files) {
   }
 }
 
-const { en, ar } = dictionaries
+const { en } = dictionaries
+const ar = arDict
 const missingAr = [...uses.values()].filter((u) => !(u.key in ar))
 const missingEn = [...uses.values()].filter((u) => !(u.key in en))
 const noText = missingEn.filter((u) => !u.fallback)

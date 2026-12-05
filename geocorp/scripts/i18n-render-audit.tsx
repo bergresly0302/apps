@@ -47,7 +47,9 @@ const restoreStorage = () => { localStorage.clear(); for (const [k, v] of snapsh
 
 const { App } = await import('../src/App')
 const { StoreProvider } = await import('../src/lib/store')
-const { I18nProvider } = await import('../src/lib/i18n')
+const { I18nProvider, loadLanguage } = await import('../src/lib/i18n')
+/* Arabic is code-split: the app's boot awaits it, so does the audit. */
+await loadLanguage('ar')
 const { ToastProvider } = await import('../src/components/ui/primitives')
 const { companies } = await import('../src/lib/seed')
 

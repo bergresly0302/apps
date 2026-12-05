@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import { geoGraticule10, geoPath } from 'd3-geo'
 import { feature } from 'topojson-client'
 import type { FeatureCollection, Geometry } from 'geojson'
-import world from 'world-atlas/countries-50m.json'
+import { useWorldTopo } from '../../lib/worldAtlas'
 import { Icon } from '../ui/Icon'
 import { MapPopup } from './MapPopup'
 import {
@@ -114,6 +114,7 @@ export function WorldMap({
   useMemo(() => setBaseProjection(customFc ? basemapProjection : null), [basemapProjection, customFc])
 
   /* ------------------------------ Basemap paths ----------------------------- */
+  const world = useWorldTopo()
   const { land, borders, graticule, labelCandidates } = useMemo(() => {
     const topo = world as unknown as { objects: { countries: TopoObject } }
     const bundled = feature(topo as never, topo.objects.countries as never) as unknown as FeatureCollection<Geometry & { properties?: { name?: string } }>
@@ -138,7 +139,7 @@ export function WorldMap({
       graticule: path(geoGraticule10()) ?? '',
       labelCandidates,
     }
-  }, [customFc, basemapProjection])
+  }, [customFc, basemapProjection, world])
 
   /* Country labels: only those wide enough to read at the current zoom — an
      atlas-style hierarchy that scales from world view (only big countries) to

@@ -94,7 +94,7 @@ import { DEVICE_VIEW_KEYS } from './deviceView'
 import { BACKUP_EVENT } from './backup'
 import { collectInline, offloadInline, replaceInline } from './fileStore'
 import { fetchReads, markReadOnServer, pullJournal, queueJournal, type JournalEntry } from './journal'
-import { browserStoreSet } from './browserStore'
+import { browserStoreSet, readCached, keepOversized } from './browserStore'
 import { DEFAULT_SECTIONS, type FormSectionDef } from './customFields'
 
 const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
@@ -335,7 +335,7 @@ function readCategories(): Category[] {
 
 function readData(): { companies: Company[]; form: FormDef } | null {
   try {
-    const raw = localStorage.getItem(DATA_KEY)
+    const raw = readCached(DATA_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as { companies?: Company[]; form?: FormDef }
     if (!parsed.companies?.length || !parsed.form) return null
@@ -725,7 +725,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       localStorage.setItem(DATA_KEY, json)
     } catch {
-      /* quota exceeded — the session continues in memory */
+      /* Quota exceeded (large registries): IndexedDB below keeps the data;
+         the older localStorage copy is removed so a reload never shows it. */
+      keepOversized(DATA_KEY, json)
     }
     void browserStoreSet(DATA_KEY, json)
     scheduleProfileSave()

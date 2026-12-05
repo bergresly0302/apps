@@ -882,3 +882,5 @@ a.icon-btn { display: inline-grid; place-items: center; color: inherit; text-dec
 .file-input-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 fieldset.field-readonly { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset.field-readonly :is(input, select, textarea) { opacity: .75; cursor: not-allowed; }
+/* D3 windowed lists: invisible stand-ins for rows that are not rendered. */
+.win-spacer, .win-spacer > td { padding: 0 !important; border: 0 !important; background: none !important; box-shadow: none !important; }

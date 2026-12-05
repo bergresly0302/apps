@@ -4,7 +4,6 @@ import { useStore } from '../../lib/store'
 import { useToast } from '../ui/primitives'
 import { useT } from '../../lib/i18n'
 import { useDevicePrefs } from '../../lib/devicePrefs'
-import { storageInfo } from '../../lib/rasterLayers'
 
 const ACTIVITY_KEY = 'geocorp.lastActivity.v1'
 
@@ -41,7 +40,8 @@ export function DeviceWatchers() {
     if (!prefs.storageWarn || warned.current) return
     const id = window.setTimeout(async () => {
       try {
-        const info = await storageInfo()
+        /* Loaded on demand — the map storage code is not part of the first screen. */
+        const info = await (await import('../../lib/rasterLayers')).storageInfo()
         if (info.usage && info.quota && info.usage / info.quota >= 0.8) {
           warned.current = true
           toast(t('notif.storageHigh', 'This browser’s storage is {pct}% full — free space or move maps to the device disk').replace('{pct}', String(Math.round((info.usage / info.quota) * 100))), 'warning', {

@@ -23,6 +23,9 @@ const {
   buildExport, parseImportFile, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
+const { loadLanguage } = await import('../src/lib/i18n')
+/* The app loads the Arabic dictionary before importing (parseImportFile / Import page). */
+await loadLanguage('ar')
 type Company = import('../src/lib/types').Company
 type CustomFieldDef = import('../src/lib/customFields').CustomFieldDef
 

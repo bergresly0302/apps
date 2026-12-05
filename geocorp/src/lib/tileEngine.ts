@@ -286,7 +286,10 @@ export class TileImageCache<T extends Closable | object = Closable> {
 }
 
 /** Default decoded-tile budget from the device's memory class (256² RGBA ≈ 256 KB each). */
-export const defaultCacheCapacity = (deviceMemoryGB?: number): number => {
+export const defaultCacheCapacity = (deviceMemoryGB?: number, phone = false): number => {
+  /* A decoded 256-px tile is ≈256 KB of (often GPU) memory. Phones — iPhones
+     do not report deviceMemory at all — get a tighter budget (D5). */
+  if (phone) return deviceMemoryGB !== undefined && deviceMemoryGB >= 6 ? 500 : 320
   const mem = deviceMemoryGB ?? 4
   if (mem >= 8) return 1400
   if (mem >= 4) return 900

@@ -8,7 +8,8 @@ import {
 } from '../components/ui/primitives'
 import { HealthRing } from '../components/ui/charts'
 import { Icon } from '../components/ui/Icon'
-import { CompanyForm } from '../components/CompanyForm'
+import { useWindowedList } from '../lib/useWindowedList'
+import { LazyCompanyForm as CompanyForm } from '../components/LazyCompanyForm'
 import { EXPORT_FIELDS, EXPORT_SELECTION_KEY, type ExportFormat } from '../lib/dataExchange'
 import { money as fmtMoney, num, dateTime } from '../lib/format'
 import { useStore } from '../lib/store'
@@ -275,6 +276,9 @@ export function Companies() {
   }
 
   const colSpan = 3 + orderedColumns.length
+  /* D3: with thousands of records only the rows near the screen are rendered. */
+  const tableWin = useWindowedList(rows, { estimate: 64 })
+  const gridWin = useWindowedList(rows, { estimate: 170 })
   const allSelected = rows.length > 0 && selected.length === rows.length
   /* Property filters read the LIVE field definitions — editing an option list
      in the field editor updates this filter (and every other screen) at once. */
@@ -505,12 +509,13 @@ export function Companies() {
                   <th style={{ width: 76 }} />
                 </tr>
               </thead>
-              <tbody>
-                {rows.map((c) => {
+              <tbody ref={tableWin.containerRef}>
+                {tableWin.padTop > 0 && <tr aria-hidden="true" className="win-spacer" style={{ height: tableWin.padTop }}><td colSpan={colSpan} /></tr>}
+                {tableWin.visible.map((c) => {
                   const isSel = selected.includes(c.id)
                   return (
                     <Fragment key={c.id}>
-                    <tr className={clsx('is-clickable', isSel && 'is-selected')} onClick={() => navigate(`/companies/${c.id}`)}>
+                    <tr data-row className={clsx('is-clickable', isSel && 'is-selected')} onClick={() => navigate(`/companies/${c.id}`)}>
                       <td className="cell-check" onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
@@ -594,16 +599,18 @@ export function Companies() {
                     </Fragment>
                   )
                 })}
+                {tableWin.padBottom > 0 && <tr aria-hidden="true" className="win-spacer" style={{ height: tableWin.padBottom }}><td colSpan={colSpan} /></tr>}
               </tbody>
             </table>
           </div>
         ) : (
-          <div className="card-grid">
-            {rows.map((c) => {
+          <div className="card-grid" ref={gridWin.containerRef}>
+            {gridWin.padTop > 0 && <div aria-hidden="true" className="win-spacer" style={{ height: gridWin.padTop, gridColumn: '1 / -1' }} />}
+            {gridWin.visible.map((c) => {
               const category = categories.find((x) => x.id === c.categoryId)
               const st = statuses.find((s) => s.id === c.statusId)
               return (
-                <button key={c.id} className="company-card" onClick={() => navigate(`/companies/${c.id}`)}>
+                <button key={c.id} data-row className="company-card" onClick={() => navigate(`/companies/${c.id}`)}>
                   <div className="row-between" style={{ marginBottom: 10 }}>
                     <span className="company-card__mark" style={{ background: `color-mix(in oklab, ${category?.color} 18%, transparent)`, color: category?.color }}>
                       <Icon name={category?.icon as 'building'} size={15} />
@@ -626,6 +633,7 @@ export function Companies() {
                 </button>
               )
             })}
+            {gridWin.padBottom > 0 && <div aria-hidden="true" className="win-spacer" style={{ height: gridWin.padBottom, gridColumn: '1 / -1' }} />}
           </div>
         )}
 

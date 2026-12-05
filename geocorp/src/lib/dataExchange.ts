@@ -9,7 +9,7 @@ import type { AttachedFile, Company } from './types'
 import { toCsv, parseCsv, toXlsx, parseXlsx } from './spreadsheet'
 import { createZip, readZip, entryToDataUrl } from './zip'
 import { formatFieldValue, optionPairs, readField, type CustomFieldDef } from './customFields'
-import { currentLang, translate } from './i18n'
+import { loadLanguage, currentLang, translate } from './i18n'
 
 export type ExportFormat = 'csv' | 'xlsx' | 'json' | 'geojson' | 'kml' | 'kmz' | 'zip'
 
@@ -912,6 +912,9 @@ export function autoMapColumns(columns: string[], defs: CustomFieldDef[] = []): 
 
 /** Reads any supported import file into columns + rows. */
 export async function parseImportFile(file: File): Promise<ParsedImport> {
+  /* Column headers and option labels are matched in English AND Arabic —
+     the Arabic dictionary is code-split, so make sure it is here. */
+  await loadLanguage('ar').catch(() => undefined)
   const name = file.name.toLowerCase()
 
   if (name.endsWith('.zip') || name.endsWith('.kmz')) {

@@ -607,7 +607,39 @@ const getSql = () => {
 }
 
 const dbCache = new Map<string, Promise<Database>>()
+/* D5: an opened pack is a full in-memory copy of the file. Packs nobody has
+   read for DB_IDLE_MS are closed (they reopen on the next tile request), and
+   no more than DB_MAX_OPEN stay open. Callers use the database synchronously
+   right after awaiting it, so a close from this timer can never cut a query. */
+const DB_IDLE_MS = 3 * 60_000
+const DB_MAX_OPEN = 2
+const dbUsed = new Map<string, number>()
+let dbSweepTimer: ReturnType<typeof setTimeout> | null = null
+const closePack = (id: string) => {
+  dbCache.get(id)?.then((db) => { try { db.close() } catch { /* already closed */ } }).catch(() => {})
+  dbCache.delete(id)
+  dbUsed.delete(id)
+}
+export const sweepOpenPacks = (now = Date.now()): string[] => {
+  const closed: string[] = []
+  for (const [id, at] of dbUsed) if (now - at > DB_IDLE_MS) { closePack(id); closed.push(id) }
+  /* Too many open: close the least recently used, never one read in the last 30 s. */
+  const byAge = [...dbUsed.entries()].sort((a, b) => a[1] - b[1])
+  while (byAge.length > DB_MAX_OPEN && now - byAge[0][1] > 30_000) { const [id] = byAge.shift()!; closePack(id); closed.push(id) }
+  return closed
+}
+export const openPackCount = (): number => dbCache.size
+const scheduleSweep = () => {
+  if (dbSweepTimer || typeof setTimeout === 'undefined') return
+  dbSweepTimer = setTimeout(() => {
+    dbSweepTimer = null
+    sweepOpenPacks()
+    if (dbUsed.size) scheduleSweep()
+  }, 60_000)
+}
 const openMbtiles = (id: string, bytes: () => Promise<Uint8Array>): Promise<Database> => {
+  dbUsed.set(id, Date.now())
+  scheduleSweep()
   let cached = dbCache.get(id)
   if (!cached) {
     cached = (async () => {
@@ -693,8 +725,7 @@ export const removeLayer = async (id: string) => {
     sessionFiles.delete(id)
     openedFiles.delete(id)
     pmtilesOpen.delete(id)
-    dbCache.get(id)?.then((db) => { try { db.close() } catch { /* already closed */ } }).catch(() => {})
-    dbCache.delete(id)
+    closePack(id)
     if (!existing) {
       /* No IndexedDB record and not bundled → a manifest streaming layer
          (GIBS / OpenTopoMap …). Tombstone it so the manifest list stops

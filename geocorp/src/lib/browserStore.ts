@@ -95,6 +95,26 @@ export const browserStoreGet = async (key: string): Promise<string | undefined> 
  * when this device already has an expanded working set and the profile file
  * must not overwrite it.
  */
+/* Values too large for localStorage (≈5 MB — about 4,000 companies) are kept
+   here after hydration, so the synchronous first read still finds them. */
+const oversized = new Map<string, string>()
+
+/** Synchronous read: localStorage first, then a value hydrated from IndexedDB that did not fit. */
+export const readCached = (key: string): string | null => {
+  try {
+    const v = localStorage.getItem(key)
+    if (v !== null) return v
+  } catch { /* storage blocked */ }
+  return oversized.get(key) ?? null
+}
+
+/** Remember a value that the localStorage cache refused (the IndexedDB copy is authoritative). */
+export const keepOversized = (key: string, value: string): void => {
+  oversized.set(key, value)
+  /* A stale smaller copy must never be read back after a reload. */
+  try { localStorage.removeItem(key) } catch { /* blocked */ }
+}
+
 export const browserStoreHydrate = async (keys: readonly string[]): Promise<boolean> => {
   const db = await openDb()
   if (!db) return false
@@ -102,11 +122,14 @@ export const browserStoreHydrate = async (keys: readonly string[]): Promise<bool
   for (const key of keys) {
     const value = await idbGet(db, key)
     if (typeof value !== 'string') continue
+    found = true
     try {
       localStorage.setItem(key, value)
-      found = true
+      oversized.delete(key)
     } catch {
-      /* cache write failed — keep going, next layer still has the data */
+      /* Too big for the localStorage cache: keep it in memory for the first
+         read, and drop any older copy so it cannot shadow the real data. */
+      keepOversized(key, value)
     }
   }
   return found

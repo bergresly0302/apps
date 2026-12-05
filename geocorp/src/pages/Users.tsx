@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useWindowedList } from '../lib/useWindowedList'
 import { Badge, Button, Card, ConfirmDialog, EmptyState, Field, IconButton, Menu, Modal, PageHeader, Toggle, useToast } from '../components/ui/primitives'
 import { Icon } from '../components/ui/Icon'
 import { ProfileAvatar } from '../components/ui/ProfileAvatar'
@@ -473,6 +474,7 @@ export function AuditHistory() {
   const [filter, setFilter] = useState('all')
   const events = audit
   const filtered = filter === 'all' ? events : events.filter((e) => e.kind === filter)
+  const auditWin = useWindowedList(filtered, { estimate: 52 })
 
   return (
     <main className="page">
@@ -502,9 +504,10 @@ export function AuditHistory() {
           </select>
           <span className="t-xs t-subtle">{t('audit.events', { n: filtered.length })}</span>
         </div>
-        <div className="timeline" style={{ padding: 'var(--sp-4) var(--sp-5)' }}>
-          {filtered.map((e, i) => (
-            <div key={i} className="timeline__item">
+        <div className="timeline" style={{ padding: 'var(--sp-4) var(--sp-5)' }} ref={auditWin.containerRef}>
+          {auditWin.padTop > 0 && <div aria-hidden="true" className="win-spacer" style={{ height: auditWin.padTop }} />}
+          {auditWin.visible.map((e, i) => (
+            <div key={auditWin.start + i} data-row className="timeline__item">
               <span className="timeline__dot" data-tone={e.tone} />
               <div className="flex-1">
                 <div className="t-sm">
@@ -517,6 +520,7 @@ export function AuditHistory() {
               <Badge tone="neutral">{t(`audit.kind.${e.kind}`, e.kind)}</Badge>
             </div>
           ))}
+          {auditWin.padBottom > 0 && <div aria-hidden="true" className="win-spacer" style={{ height: auditWin.padBottom }} />}
         </div>
       </Card>
     </main>
@@ -541,6 +545,7 @@ export function Archive() {
       reason: t('archive.byUser'),
     }))
   const allSelected = rows.length > 0 && selected.length === rows.length
+  const archiveWin = useWindowedList(rows, { estimate: 52 })
   const toggleRow = (id: string, on: boolean) =>
     setSelected(on ? [...selected, id] : selected.filter((x) => x !== id))
   const bulkRestore = () => {
@@ -607,11 +612,12 @@ export function Archive() {
                     <th style={{ width: 190 }} />
                   </tr>
                 </thead>
-                <tbody>
-                  {rows.map((r) => {
+                <tbody ref={archiveWin.containerRef}>
+                  {archiveWin.padTop > 0 && <tr aria-hidden="true" className="win-spacer" style={{ height: archiveWin.padTop }}><td colSpan={6} /></tr>}
+                  {archiveWin.visible.map((r) => {
                     const isSel = selected.includes(r.id)
                     return (
-                      <tr key={r.id} className={isSel ? 'is-selected' : undefined}>
+                      <tr key={r.id} data-row className={isSel ? 'is-selected' : undefined}>
                         <td className="cell-check">
                           <input
                             type="checkbox"
@@ -640,6 +646,7 @@ export function Archive() {
                       </tr>
                     )
                   })}
+                  {archiveWin.padBottom > 0 && <tr aria-hidden="true" className="win-spacer" style={{ height: archiveWin.padBottom }}><td colSpan={6} /></tr>}
                 </tbody>
               </table>
             </div>

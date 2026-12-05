@@ -4,7 +4,7 @@ import { Icon } from '../components/ui/Icon'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import type { Company } from '../lib/types'
 import { useStore } from '../lib/store'
-import { useT } from '../lib/i18n'
+import { loadLanguage, useT } from '../lib/i18n'
 import { isCategoryCustomized } from '../lib/categoryLabels'
 import {
   DEFAULT_EXPORT_FIELDS,
@@ -163,6 +163,8 @@ export function ImportExport() {
   const guard = useGuardedAction()
   const { createCompany, updateCompany, restoreCompanies, companies, fieldDefs, categories, pushNotification, actor } = useStore()
   const t = useT()
+  /* Imports match Arabic headers/labels too: fetch that dictionary up front. */
+  useEffect(() => { void loadLanguage('ar').catch(() => undefined) }, [])
 
   /* Custom fields are import targets too: `custom:<key>` in the mapping. */
   /* Targets are labelled in the interface language, the same as export columns. */

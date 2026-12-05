@@ -65,4 +65,20 @@ export default defineConfig({
     watch: { usePolling: true, interval: 400, ignored: ['**/data/**'] },
   },
   preview: { host: '0.0.0.0', port: 4173, allowedHosts: true },
+  /* Large JSON (world geography) is emitted as JSON.parse("…"), which engines
+     parse much faster than the equivalent object literal. */
+  json: { stringify: true },
+  build: {
+    /* dist/.vite/manifest.json — read by scripts/bundle-report.ts (size budget). */
+    manifest: true,
+    rollupOptions: {
+      output: {
+        /* React + router change only on upgrades: their own long-cached chunk. */
+        manualChunks(id) {
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom|@remix-run)[\\/]/.test(id)) return 'vendor-react'
+          return undefined
+        },
+      },
+    },
+  },
 })
