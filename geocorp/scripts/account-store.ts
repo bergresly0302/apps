@@ -239,6 +239,28 @@ const noteFailure = (email: string) => {
 
 /* ------------------------------- helpers -------------------------------- */
 const newId = () => `acc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+
+/**
+ * Recovery from the server computer (npm run admin): create an administrator,
+ * or make an existing account an active administrator with a new password.
+ * Its other sessions are signed out. Never reachable over the network.
+ */
+export function upsertAdministrator(root: string, input: { email: string; password: string; name?: string }): { account: PublicAccount; created: boolean } {
+  const email = normEmail(input.email)
+  if (!validEmail(email)) throw new Error('Enter a valid e-mail address.')
+  const policy = passwordPolicyError(input.password)
+  if (policy) throw new Error(policy)
+  const d = db(root)
+  const row = getRowByEmail(d, email)
+  const now = nowIso()
+  const account: PublicAccount = row
+    ? { ...toPublic(row), roleId: 'admin', status: 'active', passwordChangedAt: now, ...(input.name ? { name: input.name } : {}) }
+    : { id: newId(), email, name: input.name || email.split('@')[0], roleId: 'admin', status: 'active', createdAt: now, hasPhoto: false, photoVisibility: 'public', passwordChangedAt: now } as PublicAccount
+  saveAccount(d, account, hashPassword(input.password))
+  if (row) d.prepare('DELETE FROM sessions WHERE account_id = ?').run(account.id)
+  d.prepare('DELETE FROM reset_codes WHERE email = ?').run(email)
+  return { account, created: !row }
+}
 const changed = (kind: 'accounts' | 'sessions', id?: string) => broadcast({ type: kind, id })
 
 function notifyAdmins(title: string, body: string, action?: Record<string, unknown>) {

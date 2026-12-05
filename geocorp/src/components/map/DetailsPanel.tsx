@@ -1,4 +1,5 @@
 import { permissionLabel } from '../../lib/permissions'
+import { downloadAttachment } from '../../lib/recordActions'
 import { useMemo, useState } from 'react'
 import { Icon } from '../ui/Icon'
 import { Badge, Button, IconButton, ConfirmDialog, useToast } from '../ui/primitives'
@@ -46,7 +47,7 @@ export function DetailsPanel({
 }) {
   const toast = useToast()
   const t = useT()
-  const { archiveCompany, online, can, updateCompany, fieldDefs, addOption, removeOption, formSections } = useStore()
+  const { archiveCompany, restoreCompany, online, can, updateCompany, fieldDefs, addOption, removeOption, formSections } = useStore()
   const [tab, setTab] = useState<'overview' | 'media' | 'record'>('overview')
   const [confirmArchive, setConfirmArchive] = useState(false)
 
@@ -174,7 +175,7 @@ export function DetailsPanel({
                     const choice = fieldTypeMeta(def.type).choice
                     /* Choice fields are editable in place: that is how the user
                        adds an option while looking at a real record. */
-                    if (choice && editable && def.type !== 'multiselect') {
+                    if (choice && editable && !def.readOnly && def.type !== 'multiselect') {
                       return (
                         <div key={def.id} className="dp-field dp-field--edit">
                           <span className="dp-field__label">
@@ -264,7 +265,7 @@ export function DetailsPanel({
                       name="download"
                       label={t('details.download', { name: d.name })}
                       size={14}
-                      onClick={() => toast(`${d.name} download started`)}
+                      onClick={() => { if (!downloadAttachment(d)) toast(t('detail.fileMissing', '{name} has no stored file to download').replace('{name}', d.name), 'warning') }}
                     />
                   </div>
                 ))}
@@ -312,7 +313,8 @@ export function DetailsPanel({
           if (!can('companies.archive')) { setConfirmArchive(false); toast(t('perm.denied', { code: permissionLabel(t, 'companies.archive') }), 'warning'); return }
           archiveCompany(company.id)
           setConfirmArchive(false)
-          toast(t('details.archived', { name: company.name }))
+          const cid = company.id
+          toast(t('details.archived', { name: company.name }), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => restoreCompany(cid) } })
           onClose()
         }}
         onCancel={() => setConfirmArchive(false)}

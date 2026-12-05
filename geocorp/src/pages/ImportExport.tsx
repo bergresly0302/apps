@@ -26,6 +26,9 @@ import {
 } from '../lib/dataExchange'
 import { categoryLabel } from '../lib/categoryLabels'
 import { createSafetyBackup } from '../lib/backup'
+import { recordAudit } from '../lib/audit'
+import { readDevicePrefs } from '../lib/devicePrefs'
+import { SampleDataCard } from '../components/SampleData'
 import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
@@ -158,7 +161,7 @@ const toggleValue = (list: string[], value: string) =>
 export function ImportExport() {
   const toast = useToast()
   const guard = useGuardedAction()
-  const { createCompany, updateCompany, restoreCompanies, companies, fieldDefs, categories } = useStore()
+  const { createCompany, updateCompany, restoreCompanies, companies, fieldDefs, categories, pushNotification, actor } = useStore()
   const t = useT()
 
   /* Custom fields are import targets too: `custom:<key>` in the mapping. */
@@ -575,8 +578,13 @@ export function ImportExport() {
     }
     setLastCommit(frozen)
     setStage('done')
-    toast(t('io.importSummary', '{created} companies imported, {updated} updated')
-      .replace('{created}', String(created)).replace('{updated}', String(updated)))
+    const summary = t('io.importSummary', '{created} companies imported, {updated} updated')
+      .replace('{created}', String(created)).replace('{updated}', String(updated))
+    toast(summary)
+    recordAudit({ actor: actor.name, action: `Imported ${created + updated} records`, target: fileName || 'Companies', kind: 'data', tone: 'success' })
+    if (readDevicePrefs().importNotify) {
+      pushNotification({ title: t('notif.importDone', 'Import finished'), body: `${actor.name}: ${summary}${fileName ? ` (${fileName})` : ''}` })
+    }
   }
 
   const reset = () => {
@@ -652,6 +660,8 @@ export function ImportExport() {
           />
         }
       />
+
+      {tab === 'import' && <SampleDataCard compact />}
 
       {tab === 'import' ? (
         <div className="detail-layout">

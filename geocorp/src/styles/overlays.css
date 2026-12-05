@@ -57,6 +57,11 @@
   border: 1px solid var(--line); box-shadow: var(--shadow-md);
   animation: toast-in var(--dur-3) var(--ease-out);
 }
+.toast__action {
+  flex: none; align-self: center; border: 1px solid var(--line); background: var(--bg-raised);
+  color: var(--accent); font: inherit; font-weight: 600; font-size: 12px; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+}
+.toast__action:hover { background: color-mix(in oklab, var(--accent) 10%, transparent); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
 .toast__icon {
   flex: 0 0 auto; width: 20px; height: 20px; border-radius: var(--r-xs);

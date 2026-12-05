@@ -1513,3 +1513,27 @@
 .row-opacity { display: flex; align-items: center; gap: 6px; margin-top: 5px; max-width: 220px; color: var(--fg-subtle); }
 .row-opacity input[type='range'] { width: 120px; accent-color: var(--accent); height: 12px; }
 .row-opacity .t-num { min-width: 32px; }
+
+/* Locate me — the device position. */
+.you-are-here { position: absolute; width: 0; height: 0; pointer-events: none; z-index: 4; }
+.you-are-here__halo {
+  position: absolute; left: calc(var(--acc) / -2); top: calc(var(--acc) / -2);
+  width: var(--acc); height: var(--acc); border-radius: 50%;
+  background: color-mix(in oklab, #2563eb 22%, transparent);
+  animation: you-are-here-pulse 2s ease-out infinite;
+}
+.you-are-here__dot {
+  position: absolute; left: -7px; top: -7px; width: 14px; height: 14px; border-radius: 50%;
+  background: #2563eb; border: 2.5px solid #fff; box-shadow: 0 1px 4px rgb(0 0 0 / .35);
+}
+@keyframes you-are-here-pulse { 0% { transform: scale(.6); opacity: 1 } 100% { transform: scale(1.6); opacity: 0 } }
+@media (prefers-reduced-motion: reduce) { .you-are-here__halo { animation: none; } }
+
+.map-here-card {
+  position: absolute; inset-inline: 12px; bottom: 12px; z-index: 6; max-width: 460px; margin-inline: auto;
+  display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4);
+  background: var(--bg-raised); border: 1px solid var(--line); border-radius: var(--r-md, 10px);
+  box-shadow: 0 6px 24px rgb(0 0 0 / .18);
+}
+.map-hud__pill .spin { animation: map-locate-spin 1s linear infinite; }
+@keyframes map-locate-spin { to { transform: rotate(360deg) } }

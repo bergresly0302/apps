@@ -160,6 +160,19 @@ export interface FormDef {
   sections: SectionDef[];
   fields: FieldDef[];
   updatedAt: string;
+  /** Published versions, oldest first (kept for preview and roll back; last 20). */
+  history?: FormVersion[];
+}
+
+export interface FormVersion {
+  v: number;
+  at: string;
+  author: string;
+  name: string;
+  sections: SectionDef[];
+  fields: FieldDef[];
+  /** e.g. "Rolled back to v2". */
+  note?: string;
 }
 
 export interface FieldTypeMeta {

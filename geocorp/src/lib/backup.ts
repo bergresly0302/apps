@@ -367,6 +367,20 @@ const fullEntry = async (entry: BackupEntry): Promise<BackupEntry> => {
   return r.body.backup as BackupEntry
 }
 
+/** One company as it was saved in an archive (null when the archive does not hold it). */
+export const recordFromBackup = async (entry: BackupEntry, id: string): Promise<Record<string, unknown> | null> => {
+  const full = await fullEntry(entry)
+  try {
+    const raw = full.payload?.keys['geocorp.records.v1']
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null
+    const list = Array.isArray(parsed) ? parsed : Array.isArray((parsed as { companies?: unknown })?.companies) ? (parsed as { companies: unknown[] }).companies : []
+    const hit = (list as Record<string, unknown>[]).find((c) => c && c.id === id)
+    return hit && hit.deleted !== true ? hit : null
+  } catch {
+    return null
+  }
+}
+
 /** A downloadable `.gcb.json` file of an archive. */
 export const backupFileBlob = async (entry: BackupEntry): Promise<Blob> => localBlob(await fullEntry(entry))
 

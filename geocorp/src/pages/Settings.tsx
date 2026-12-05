@@ -4,13 +4,17 @@ import { Icon } from '../components/ui/Icon'
 import { useStore, DEFAULT_APPEARANCE, DEFAULT_FORM_LAYOUT } from '../lib/store'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { resetThisBrowser } from '../lib/browserReset'
-import { useI18n, useT, LANGS, translate, currentLang } from '../lib/i18n'
+import { useI18n, useT, LANGS } from '../lib/i18n'
 import { InterfaceEditor } from '../components/inspector/InterfaceEditor'
 import { NavigationEditor } from '../components/inspector/NavigationEditor'
 import { SectionManager } from '../components/SectionManager'
 import { VerifyDataButton } from '../components/VerifyData'
 import { flushProfile, getProfileStatus, onProfileStatus, PROFILE_KEYS } from '../lib/profileFile'
 import { requestPersistentStorage, storageInfo, deviceDiskInfo } from '../lib/rasterLayers'
+import { useDevicePrefs, setDevicePrefs } from '../lib/devicePrefs'
+import { SessionsList } from '../components/SessionsList'
+import { buildDiagnostics, testConnection, type ConnectionReport } from '../lib/diagnostics'
+import { SampleDataCard } from '../components/SampleData'
 
 type Section = 'appearance' | 'formLayout' | 'interface' | 'navigation' | 'organization' | 'offline' | 'notifications' | 'security' | 'about'
 
@@ -81,19 +85,11 @@ function ProfileStorageStatus() {
   )
 }
 
-/** A readable name for this browser + device (the real current session). */
-const describeThisDevice = (): string => {
-  const ua = navigator.userAgent
-  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : translate(currentLang(), 'settings.browser', undefined, 'Browser')
-  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : ''
-  return os ? `${browser} · ${os}` : browser
-}
-
 export function Settings() {
   const toast = useToast()
   const guard = useGuardedAction()
   const {
-    theme, setTheme, density, setDensity, online, setOnline, companies,
+    theme, setTheme, density, setDensity, online, companies,
     formLayout, setFormLayout, appearance, setAppearance,
     canAny, resetFormSections, categories, form, organization, setOrganization,
   } = useStore()
@@ -102,7 +98,10 @@ export function Settings() {
   const canCustomize = canAny(['settings.appearance.manage'])
   const visibleSectionList = sections.filter((sec) => (sec.id === 'interface' || sec.id === 'navigation') ? canCustomize : true)
   const { t, lang, setLang, dir } = useI18n()
-  const [section, setSectionState] = useState<Section>('appearance')
+  const [section, setSectionState] = useState<Section>(() => {
+    const wanted = new URLSearchParams(window.location.search).get('section')
+    return sections.some((x) => x.id === wanted) ? (wanted as Section) : 'appearance'
+  })
   /* Fall back to Appearance if the current tab was hidden by a role change. */
   const setSection = (next: Section) => setSectionState(next)
   const activeSection: Section = (section === 'interface' || section === 'navigation') && !canCustomize ? 'appearance' : section
@@ -117,10 +116,30 @@ export function Settings() {
   }, [organization])
   const [storage, setStorage] = useState({ autoCache: true, limit: 78, usage: 0, quota: 0, persisted: null as boolean | null })
   const [confirmClear, setConfirmClear] = useState(false)
-  const [prefs, setPrefs] = useState({
-    syncOnWifi: true, backgroundSync: true, conflictNotify: true, digest: false,
-    twoFactor: true, sessionTimeout: '30' as '15' | '30' | '60' | 'never',
-  })
+  const devicePrefs = useDevicePrefs()
+  const [conn, setConn] = useState<ConnectionReport | null>(null)
+  const [testing, setTesting] = useState(false)
+  const runConnectionTest = async () => {
+    setTesting(true)
+    try {
+      const r = await testConnection()
+      setConn(r)
+      toast(r.ok
+        ? t('settings.connOk', 'Server reachable in {ms} ms').replace('{ms}', String(r.ms))
+        : t('settings.connFail', 'The GeoCorp server is not reachable from this device'), r.ok ? 'success' : 'error')
+    } finally { setTesting(false) }
+  }
+  const downloadDiagnostics = async () => {
+    const report = await buildDiagnostics()
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `geocorp-diagnostics-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`
+    document.body.appendChild(a); a.click(); a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 4000)
+    toast(t('settings.diagnosticsSaved', 'Diagnostics saved — no passwords or record contents are included'))
+  }
 
   /* Real device estimate — usage, quota and eviction-protection status. */
   const refreshStorageInfo = async () => {
@@ -562,14 +581,16 @@ export function Settings() {
             <>
               <Card title={t('settings.connectivity')}>
                 <div className="stack-2">
+                  <div className="row-between t-sm" style={{ padding: '6px 0' }}>
+                    <span className="t-muted">{t('settings.connection', 'Connection')}</span>
+                    <Badge tone={online ? 'success' : 'warning'} dot>{online ? t('header.online') : t('header.offline', 'Offline')}</Badge>
+                  </div>
                   <ToggleRow
-                    title={t('settings.offlineMode')}
-                    description={t('settings.offlineModeDesc')}
-                    checked={!online}
-                    onChange={(v) => setOnline(!v)}
+                    title={t('settings.backgroundSync')}
+                    description={t('settings.autoSyncDesc2', 'Send and receive changes automatically. When off, changes stay safely on this device until you press Sync now.')}
+                    checked={devicePrefs.autoSync}
+                    onChange={(v) => setDevicePrefs({ autoSync: v })}
                   />
-                  <ToggleRow title={t('settings.wifiOnly')} description={t('settings.wifiOnlyDesc')} checked={prefs.syncOnWifi} onChange={(v) => setPrefs({ ...prefs, syncOnWifi: v })} />
-                  <ToggleRow title={t('settings.backgroundSync')} description={t('settings.backgroundSyncDesc')} checked={prefs.backgroundSync} onChange={(v) => setPrefs({ ...prefs, backgroundSync: v })} />
                 </div>
               </Card>
               <Card title={t('settings.storage')}>
@@ -645,16 +666,17 @@ export function Settings() {
                   </div>
                 </div>
               </Card>
+              <SampleDataCard />
             </>
           )}
 
           {activeSection === 'notifications' && (
             <Card title={t('settings.notifications')}>
               <div className="stack-2">
-                <ToggleRow title={t('settings.syncConflicts')} description={t('settings.syncConflictsDesc')} checked={prefs.conflictNotify} onChange={(v) => setPrefs({ ...prefs, conflictNotify: v })} />
-                <ToggleRow title={t('settings.dailyDigest')} description={t('settings.dailyDigestDesc')} checked={prefs.digest} onChange={(v) => setPrefs({ ...prefs, digest: v })} />
-                <ToggleRow title={t('settings.importCompletion')} description={t('settings.importCompletionDesc')} checked={true} onChange={() => toast(t('settings.saved'))} />
-                <ToggleRow title={t('settings.storageWarnings')} description={t('settings.storageWarningsDesc', 'Warn at 80% of the device quota')} checked={true} onChange={() => toast(t('settings.saved'))} />
+                <p className="t-xs t-subtle">{t('settings.notifDeviceHint', 'These choices apply to this device.')}</p>
+                <ToggleRow title={t('settings.syncConflicts')} description={t('settings.syncConflictsDesc')} checked={devicePrefs.conflictNotify} onChange={(v) => setDevicePrefs({ conflictNotify: v })} />
+                <ToggleRow title={t('settings.importCompletion')} description={t('settings.importCompletionDesc')} checked={devicePrefs.importNotify} onChange={(v) => setDevicePrefs({ importNotify: v })} />
+                <ToggleRow title={t('settings.storageWarnings')} description={t('settings.storageWarningsDesc', 'Warn at 80% of the device quota')} checked={devicePrefs.storageWarn} onChange={(v) => setDevicePrefs({ storageWarn: v })} />
               </div>
             </Card>
           )}
@@ -663,12 +685,11 @@ export function Settings() {
             <>
               <Card title={t('settings.session')}>
                 <div className="stack-4">
-                  <ToggleRow title={t('settings.twoFactor')} description={t('settings.twoFactorDesc')} checked={prefs.twoFactor} onChange={(v) => { setPrefs({ ...prefs, twoFactor: v }); toast(v ? t('settings.twoFactorOn', 'Two-factor enabled') : t('settings.twoFactorOff', 'Two-factor disabled'), v ? 'success' : 'warning') }} />
                   <Field label={t('settings.autoSignout')} hint={t('settings.autoSignoutDesc')}>
                     <Segmented
                       ariaLabel={t('settings.sessionTimeout', 'Session timeout')}
-                      value={prefs.sessionTimeout}
-                      onChange={(v) => setPrefs({ ...prefs, sessionTimeout: v })}
+                      value={devicePrefs.idleSignOut}
+                      onChange={(v) => setDevicePrefs({ idleSignOut: v })}
                       options={[
                         { value: '15', label: t('settings.min15', '15 min') }, { value: '30', label: t('settings.min30', '30 min') },
                         { value: '60', label: t('settings.hour1', '1 hour') }, { value: 'never', label: t('settings.never', 'Never') },
@@ -677,22 +698,9 @@ export function Settings() {
                   </Field>
                 </div>
               </Card>
-              <Card title={t('settings.activeSessions')} flush>
-                {[
-                  /* The real current session — this browser on this device. */
-                  { device: describeThisDevice(), ip: window.location.host, at: t('settings.activeNow', 'Active now'), current: true },
-                ].map((s) => (
-                  <div key={s.device} className="doc-row">
-                    <span className="doc-row__icon"><Icon name="command" size={15} /></span>
-                    <div className="flex-1">
-                      <div className="t-sm fw-550">{s.device}</div>
-                      <div className="t-xs t-subtle">{s.ip} · {s.at}</div>
-                    </div>
-                    {s.current
-                      ? <Badge tone="success" dot>{t('settings.thisDevice')}</Badge>
-                      : <Button size="sm" variant="ghost" onClick={() => toast(t('settings.signedOutDevice', 'Signed out {device}').replace('{device}', s.device))}>{t('header.signOutCta')}</Button>}
-                  </div>
-                ))}
+              <Card title={t('settings.activeSessions')}>
+                <p className="t-xs t-subtle" style={{ marginBottom: 'var(--sp-3)' }}>{t('settings.sessionsHint', 'Every device signed in to your account. Sign out one you no longer use — it returns to the sign-in page within moments.')}</p>
+                <SessionsList />
               </Card>
             </>
           )}
@@ -719,13 +727,21 @@ export function Settings() {
               <Card title={t('settings.diagnostics')}>
                 <div className="stack-3">
                   <div className="row gap-3 flex-wrap">
-                    <Button variant="secondary" icon="download" onClick={() => toast(t('settings.diagnosticsDone', 'Diagnostic bundle generated'))}>{t('settings.downloadDiagnostics')}</Button>
-                    <Button variant="ghost" icon="refresh" onClick={() => toast(t('settings.testConnectionDone', 'Connectivity re-tested'), 'info')}>{t('settings.testConnection')}</Button>
+                    <Button variant="secondary" icon="download" onClick={() => void downloadDiagnostics()}>{t('settings.downloadDiagnostics')}</Button>
+                    <Button variant="ghost" icon="refresh" loading={testing} onClick={() => void runConnectionTest()}>{t('settings.testConnection')}</Button>
                   </div>
-                  <div className="row-between t-xs">
-                    <span className="t-subtle">{t('settings.specCompliance')}</span>
-                    <Badge tone="success">{t('settings.specCovered', 'F-01 … F-60 covered')}</Badge>
-                  </div>
+                  {conn && (
+                    <div className="stack-1 t-xs">
+                      {[
+                        [t('settings.connServer', 'GeoCorp server'), conn.ok ? t('settings.connOkShort', 'Reachable · {ms} ms').replace('{ms}', String(conn.ms)) : t('settings.connDown', 'Not reachable')],
+                        [t('settings.connLive', 'Live updates'), conn.live === null ? '—' : conn.live ? t('settings.connLiveOk', 'Connected · {ms} ms').replace('{ms}', String(conn.liveMs ?? 0)) : t('settings.connLiveDown', 'Not connected (changes still arrive every 30 s)')],
+                        [t('settings.connSession', 'Your sign-in'), conn.session === null ? '—' : conn.session ? t('settings.connSessionOk', 'Valid') : t('settings.connSessionBad', 'Ended — sign in again')],
+                        [t('settings.connDisk', 'Server disk free'), conn.diskFree ?? '—'],
+                      ].map(([k, v]) => (
+                        <div key={k} className="row-between"><span className="t-subtle">{k}</span><span className="fw-550">{v}</span></div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </Card>
             </>

@@ -864,3 +864,21 @@
   text-underline-offset: 2px; margin-inline-start: 6px;
 }
 .linkish:hover { color: var(--accent-strong, var(--accent)); }
+
+/* Company page: tag editor (Round 4 · Phase 3) */
+.tag-add {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 9px;
+  border: 1px dashed var(--line-strong, var(--line)); border-radius: 999px; background: none;
+  color: var(--fg-muted); font: inherit; font-size: 11.5px; cursor: pointer;
+}
+.tag-add:hover { color: var(--accent); border-color: var(--accent); }
+.tag-remove {
+  display: inline-grid; place-items: center; width: 14px; height: 14px; margin-inline-start: 4px;
+  border: none; border-radius: 999px; background: none; color: inherit; opacity: .6; cursor: pointer; padding: 0;
+}
+.tag-remove:hover { opacity: 1; background: color-mix(in oklab, currentColor 14%, transparent); }
+a.icon-btn { display: inline-grid; place-items: center; color: inherit; text-decoration: none; }
+.btn[aria-disabled="true"] { opacity: .5; pointer-events: none; }
+.file-input-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+fieldset.field-readonly { border: 0; padding: 0; margin: 0; min-width: 0; }
+fieldset.field-readonly :is(input, select, textarea) { opacity: .75; cursor: not-allowed; }

@@ -56,6 +56,8 @@ import {
   getProfilePhotoUrl,
   saveProfilePhoto,
 } from './profilePicture'
+import { recordHistory, flushHistory } from './recordHistory'
+import { readDevicePrefs, subscribeDevicePrefs } from './devicePrefs'
 import { mergeAudit, recordAudit, readAudit, subscribeAudit, type AuditEntry } from './audit'
 import { currentLang, translate } from './i18n'
 import { applyUiOverrides, pruneOverrides, type UiOverrides, type ElementStyleOverride } from './uiOverrides'
@@ -393,6 +395,12 @@ interface Store {
   /** Permanent, irreversible removal — offered only on the archive screen. */
   deleteCompany: (id: string) => void
   duplicateCompany: (id: string) => void
+  /** Put deleted records back exactly as they were (Undo). Records still present are left alone. */
+  reinstateCompanies: (records: Company[]) => void
+  /** True while any shipped sample company is still in the registry. */
+  hasSampleData: boolean
+  /** Remove every shipped sample company (archived ones too). Returns what was removed, for Undo. */
+  deleteSampleData: () => Company[]
   categories: Category[]
   addCategory: (draft: { name: string; description?: string; color: string; icon: Category['icon'] }) => Category
   updateCategory: (id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon'>>) => void
@@ -525,6 +533,9 @@ const readRoles = (): RoleDef[] => {
     return sanitizeRoles(raw ? (JSON.parse(raw) as RoleDef[]) : null)
   } catch { return SEEDED_ROLES }
 }
+
+/** Ids of the companies that ship with the app (sample data until real data is imported). */
+export const SAMPLE_IDS: ReadonlySet<string> = new Set(seedCompanies.map((c) => c.id))
 
 const StoreCtx = createContext<Store | null>(null)
 
@@ -662,6 +673,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* Queue every user edit for the field-level sync (all mutation paths land
      here), relabel the badges and schedule the automatic send. */
   const trackedRef = useRef<Company[]>(companies)
+  const historyReady = useRef(false)
+  useEffect(() => {
+    const flush = () => flushHistory()
+    window.addEventListener('pagehide', flush)
+    return () => window.removeEventListener('pagehide', flush)
+  }, [])
   const legacyAdopted = useRef(false)
   useEffect(() => {
     if (!legacyAdopted.current) {
@@ -670,6 +687,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     const prev = trackedRef.current
     trackedRef.current = companies
+    if (historyReady.current) { try { recordHistory(prev, companies, actorRef.current.name) } catch { /* history is best effort */ } }
+    historyReady.current = true
     if (!syncEnabled()) return
     if (trackChanges(prev, companies)) {
       setCompanies((list) => relabel(list))
@@ -1001,6 +1020,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setCompanies((prev) => prev.filter((c) => c.id !== id))
   }, [])
 
+  const reinstateCompanies = useCallback((records: Company[]) => {
+    if (!records.length) return
+    const now = new Date().toISOString()
+    setCompanies((prev) => {
+      const present = new Set(prev.map((c) => c.id))
+      const back = records.filter((c) => !present.has(c.id)).map((c) => ({ ...c, updatedAt: now, syncState: 'pending' as const }))
+      return back.length ? [...back, ...prev] : prev
+    })
+  }, [])
+
+  const hasSampleData = useMemo(() => companies.some((c) => SAMPLE_IDS.has(c.id)), [companies])
+  const deleteSampleData = useCallback(() => {
+    const removed = companiesRef.current.filter((c) => SAMPLE_IDS.has(c.id))
+    if (removed.length) {
+      setCompanies((prev) => prev.filter((c) => !SAMPLE_IDS.has(c.id)))
+      recordAudit({ actor: actorRef.current.name, action: 'Deleted sample data', target: `${removed.length} records`, kind: 'data', tone: 'warning' })
+    }
+    return removed
+  }, [])
+
   const duplicateCompany = useCallback((id: string) => {
     setCompanies((prev) => {
       const src = prev.find((c) => c.id === id)
@@ -1134,6 +1173,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const runPushRef = useRef<() => Promise<boolean>>(async () => true)
   const schedulePush = useCallback((delay = 400) => {
     window.clearTimeout(pushTimer.current)
+    /* Automatic sync switched off on this device: edits stay safely queued
+       until “Sync now” (or the switch goes back on). */
+    if (!readDevicePrefs().autoSync) return
     pushTimer.current = window.setTimeout(() => { void runPushRef.current() }, delay)
   }, [])
   schedulePushRef.current = schedulePush
@@ -1291,6 +1333,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         default: break
       }
       if (msg.type !== 'records' && msg.type !== 'hello' && msg.type !== 'restored') return
+      if (!readDevicePrefs().autoSync && msg.type !== 'restored') return
       if (msg.type === 'records' && typeof msg.rev === 'number' && msg.rev <= getSyncRev()) return
       window.clearTimeout(timer)
       timer = window.setTimeout(() => { void runSyncRef.current?.({ push: false }) }, 120)
@@ -1367,7 +1410,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   /* One silent pull shortly after mount (brings other devices' changes in). */
   useEffect(() => {
-    if (!navigator.onLine) return
+    if (!navigator.onLine || !readDevicePrefs().autoSync) return
     const id = window.setTimeout(() => {
       setSyncing(true)
       void runSync().finally(() => setSyncing(false))
@@ -1384,6 +1427,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const tick = async (wake = false) => {
       if (wake) { failures = 0; nextAllowedAt = 0; pushFailures.current = 0 }
       if (disposed || Date.now() < nextAllowedAt) return
+      if (!readDevicePrefs().autoSync) return
       if (document.visibilityState === 'hidden' || !navigator.onLine) {
         if (!navigator.onLine && queuedCount()) setSyncState('offline')
         return
@@ -1397,7 +1441,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const interval = window.setInterval(() => void tick(), 30_000)
     const wake = () => { if (document.visibilityState === 'visible') void tick(true) }
     const offline = () => { if (queuedCount()) setSyncState('offline') }
-    const closing = () => beaconQueued(companiesRef.current, actorRef.current.name)
+    const closing = () => { if (readDevicePrefs().autoSync) beaconQueued(companiesRef.current, actorRef.current.name) }
     window.addEventListener('focus', wake)
     window.addEventListener('online', wake)
     window.addEventListener('offline', offline)
@@ -1412,6 +1456,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('pagehide', closing)
       document.removeEventListener('visibilitychange', wake)
     }
+  }, [runSync])
+
+  /* Automatic sync switched back on → send and receive right away. */
+  useEffect(() => {
+    let last = readDevicePrefs().autoSync
+    return subscribeDevicePrefs(() => {
+      const now = readDevicePrefs().autoSync
+      if (now && !last) { pushFailures.current = 0; void runSync() }
+      last = now
+    })
   }, [runSync])
 
   const pendingCount = syncStatus.pending
@@ -1622,6 +1676,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       archiveCompany,
       restoreCompany,
       deleteCompany,
+      reinstateCompanies,
+      hasSampleData,
+      deleteSampleData,
       duplicateCompany,
       categories: categoryList.map((cat) => ({
         ...cat,
@@ -1676,7 +1733,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       canAny: (codes: PermissionCode[]) => canAny(actor, codes, roles),
     }),
     [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
-      archiveCompany, restoreCompany, deleteCompany, duplicateCompany, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
+      archiveCompany, restoreCompany, deleteCompany, duplicateCompany, reinstateCompanies, hasSampleData, deleteSampleData, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
       addField, updateField, removeField, reorderField, addOption, removeOption, setFieldHidden,
       replaceFieldDefs, restoreDefaultFieldDefs,
       setTheme, toggleTheme, setSidebarCollapsed, setDensity, setFormLayout, setAppearance, setUiOverride, resetUiOverride, resetUiOverrides, setFormSections, resetFormSections, prefs.nav, setNav, resetNav, visibleNotifications, markAllRead, pushNotification, pendingUsers, reviewAccount, syncNow,

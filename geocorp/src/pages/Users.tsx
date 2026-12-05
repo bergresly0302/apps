@@ -13,6 +13,8 @@ import { recordAudit } from '../lib/audit'
 import { PendingApprovalRow } from '../components/ApprovalButtons'
 import { useT, useLabels, useI18n, currentLang } from '../lib/i18n'
 import { localizeMessage } from '../lib/messages'
+import { ExportMenu } from '../components/ExportMenu'
+import { downloadTable } from '../lib/recordActions'
 
 interface Member {
   id: string; name: string; email: string; roleId: string
@@ -478,7 +480,15 @@ export function AuditHistory() {
         eyebrow={t('nav.operations')}
         title={t('nav.audit')}
         description={t('audit.description')}
-        actions={<Button variant="secondary" icon="download" onClick={() => toast(t('audit.exportedLog'))}>{t('audit.exportLog')}</Button>}
+        actions={<ExportMenu label={t('audit.exportLog')} disabled={!filtered.length} onExport={async (format) => {
+          const lang = currentLang()
+          await downloadTable(
+            [t('audit.col.time', 'Time'), t('audit.col.actor', 'User'), t('audit.col.action', 'Action'), t('audit.col.target', 'Target'), t('audit.col.kind', 'Type'), t('audit.col.fields', 'Fields'), t('audit.col.record', 'Record ID')],
+            filtered.map((e) => [new Date(e.at).toLocaleString(locale), e.actor, localizeMessage(e.action, lang), localizeMessage(e.target, lang), t(`audit.kind.${e.kind}`, e.kind), (e.fields ?? []).join(', '), e.recordId ?? '']),
+            'geocorp-audit-log', format, t('nav.audit'),
+          )
+          toast(t('audit.exportedLogN', '{n} events exported').replace('{n}', String(filtered.length)))
+        }} />}
       />
       <Card flush>
         <div className="toolbar">
@@ -516,7 +526,7 @@ export function AuditHistory() {
 export function Archive() {
   const t = useT()
   const toast = useToast()
-  const { companies, restoreCompany, deleteCompany, can } = useStore()
+  const { companies, restoreCompany, deleteCompany, reinstateCompanies, can } = useStore()
   const [selected, setSelected] = useState<string[]>([])
   const [deleteOne, setDeleteOne] = useState<{ id: string; name: string } | null>(null)
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
@@ -528,7 +538,7 @@ export function Archive() {
       name: c.name,
       city: c.city,
       at: c.updatedAt,
-      reason: c.id === 'c-139' ? t('archive.divestment') : c.id === 'c-110' ? t('archive.contractEnded') : t('archive.byUser'),
+      reason: t('archive.byUser'),
     }))
   const allSelected = rows.length > 0 && selected.length === rows.length
   const toggleRow = (id: string, on: boolean) =>
@@ -539,8 +549,9 @@ export function Archive() {
     setSelected([])
   }
   const bulkDelete = () => {
+    const removed = companies.filter((c) => selected.includes(c.id))
     selected.forEach(deleteCompany)
-    toast(t('archive.deletedBulk').replace('{n}', String(selected.length)))
+    toast(t('archive.deletedBulk').replace('{n}', String(selected.length)), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => reinstateCompanies(removed) } })
     setSelected([])
     setBulkDeleteOpen(false)
   }
@@ -551,7 +562,15 @@ export function Archive() {
         eyebrow={t('nav.operations')}
         title={t('nav.archive')}
         description={t('archive.description')}
-        actions={<Button variant="secondary" icon="download" onClick={() => toast(t('archive.manifestExported'))}>{t('archive.exportManifest')}</Button>}
+        actions={<ExportMenu label={t('archive.exportManifest')} disabled={!rows.length} onExport={async (format) => {
+          const archived = companies.filter((c) => c.archived)
+          await downloadTable(
+            [t('detail.recordId'), t('field.name', 'Name'), t('field.city', 'City'), t('field.country', 'Country'), t('archive.col.archivedAt', 'Archived / last change'), t('detail.created'), t('detail.owner'), t('common.photographs'), t('details.documents')],
+            archived.map((c) => [c.id, c.name, c.city, c.country, new Date(c.updatedAt).toLocaleString(), new Date(c.createdAt).toLocaleString(), c.createdBy ?? '', c.photos.length, c.documents.length]),
+            'geocorp-archive-manifest', format, t('nav.archive'),
+          )
+          toast(t('archive.manifestExportedN', 'Manifest of {n} archived records exported').replace('{n}', String(archived.length)))
+        }} />}
       />
       <Card flush>
         {rows.length === 0 ? (
@@ -632,8 +651,9 @@ export function Archive() {
         onCancel={() => setDeleteOne(null)}
         onConfirm={() => {
           if (!deleteOne) return
+          const removed = companies.filter((c) => c.id === deleteOne.id)
           deleteCompany(deleteOne.id)
-          toast(t('archive.deleted', { name: deleteOne.name }))
+          toast(t('archive.deleted', { name: deleteOne.name }), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => reinstateCompanies(removed) } })
           setSelected((s) => s.filter((id) => id !== deleteOne.id))
           setDeleteOne(null)
         }}

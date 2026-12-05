@@ -134,7 +134,7 @@ export function Companies() {
   const toast = useToast()
   const t = useT()
   const guard = useGuardedAction()
-  const { companies, categories, fieldDefs, archiveCompany, duplicateCompany, can } = useStore()
+  const { companies, categories, fieldDefs, archiveCompany, restoreCompany, duplicateCompany, can } = useStore()
   const [params, setParams] = useSearchParams()
 
   const [q, setQ] = useState(params.get('q') ?? '')
@@ -143,6 +143,8 @@ export function Companies() {
   const [status, setStatus] = useState('all')
   const [importance, setImportance] = useState('all')
   const [type, setType] = useState('all')
+  /* ?health=low (Dashboard → Action required): records below 60/100. */
+  const [lowHealth, setLowHealth] = useState(params.get('health') === 'low')
   const [sort, setSort] = useState<SortKey>('updatedAt')
   const [dir, setDir] = useState<'asc' | 'desc'>('desc')
   const [view, setView] = useState<View>('table')
@@ -253,6 +255,7 @@ export function Companies() {
     if (status !== 'all') out = out.filter((c) => c.statusId === status)
     if (importance !== 'all') out = out.filter((c) => c.importance === importance)
     if (type !== 'all') out = out.filter((c) => c.type === type)
+    if (lowHealth) out = out.filter((c) => c.healthScore < 60)
     const factor = dir === 'asc' ? 1 : -1
     out = [...out].sort((a, b) => {
       switch (sort) {
@@ -264,7 +267,7 @@ export function Companies() {
       }
     })
     return out
-  }, [companies, debouncedQ, cat, status, importance, type, sort, dir])
+  }, [companies, debouncedQ, cat, status, importance, type, lowHealth, sort, dir])
 
   const toggleSort = (key: SortKey) => {
     if (sort === key) setDir(dir === 'asc' ? 'desc' : 'asc')
@@ -285,14 +288,19 @@ export function Companies() {
       ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
     [fieldDefs, companies],
   )
-  const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all'
+  const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all' || lowHealth
 
-  const clearFilters = () => { setQ(''); setCat('all'); setStatus('all'); setImportance('all'); setType('all') }
+  const dropHealth = () => {
+    setLowHealth(false)
+    if (params.has('health')) { params.delete('health'); setParams(params, { replace: true }) }
+  }
+  const clearFilters = () => { setQ(''); setCat('all'); setStatus('all'); setImportance('all'); setType('all'); dropHealth() }
 
   const [bulkArchiveOpen, setBulkArchiveOpen] = useState(false)
   const bulkArchive = () => {
-    selected.forEach(archiveCompany)
-    toast(`${selected.length} record${selected.length === 1 ? '' : 's'} moved to archive`)
+    const ids = [...selected]
+    ids.forEach(archiveCompany)
+    toast(t('list.bulkArchived', '{n} records moved to the archive').replace('{n}', String(ids.length)), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => ids.forEach(restoreCompany) } })
     setSelected([])
     setBulkArchiveOpen(false)
   }
@@ -356,6 +364,11 @@ export function Companies() {
             <option value="all">{t('filter.allType', 'All types')}</option>
             {typeOptions.map((v) => <option key={v} value={v}>{t(`type.${v}`, v)}</option>)}
           </select>
+          {lowHealth && (
+            <Button size="sm" variant="secondary" iconRight="x" onClick={dropHealth} aria-label={t('list.lowHealthClear', 'Remove filter: health below 60')}>
+              {t('list.lowHealth', 'Health below 60')}
+            </Button>
+          )}
           {hasFilters && (
             <Button size="sm" variant="ghost" icon="x" onClick={clearFilters}>{t('action.clear')}</Button>
           )}
@@ -545,7 +558,7 @@ export function Companies() {
                                 <Icon name="copy" size={14} /> {t('action.duplicate')}
                               </button>
                               <div className="menu__sep" />
-                              <button className="menu__item menu__item--danger" onClick={() => { close(); archiveCompany(c.id); toast(t('details.archived', { name: c.name })) }}>
+                              <button className="menu__item menu__item--danger" onClick={() => { close(); archiveCompany(c.id); toast(t('details.archived', { name: c.name }), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => restoreCompany(c.id) } }) }}>
                                 <Icon name="archive" size={14} /> {t('action.archive')}
                               </button>
                             </>

@@ -12,7 +12,7 @@ import path from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { liveEventsMiddleware } from './live-events'
 import { profileMiddleware } from './profile-store'
-import { accountMiddleware } from './account-store'
+import { accountMiddleware, upsertAdministrator } from './account-store'
 import { journalMiddleware } from './journal-store'
 import { fileStoreMiddleware } from './file-store'
 import { backupMiddleware, maybeAutoBackup } from './backup-store'
@@ -164,6 +164,18 @@ async function main() {
     assert.equal((await call('POST', '/api/sessions/ping', {}, s)).json.valid, false)
     assert.equal((await call('POST', '/api/auth/login', { email: 'sara@example.org', password: 'Admin#Set2026' })).json.error, 'suspended')
     await call('PATCH', `/api/accounts/${userId}`, { status: 'active' }, admin)
+  })
+  await ok('server-side recovery (npm run admin) creates or restores an administrator', async () => {
+    assert.throws(() => upsertAdministrator(root, { email: 'rescue@x.org', password: 'weak' }))
+    const made = upsertAdministrator(root, { email: 'Rescue@X.org', password: 'Rescue#2026x', name: 'Rescue' })
+    assert.equal(made.created, true)
+    const login = await call('POST', '/api/auth/login', { email: 'rescue@x.org', password: 'Rescue#2026x' })
+    assert.equal(login.json.account.roleId, 'admin')
+    const again = upsertAdministrator(root, { email: 'rescue@x.org', password: 'Rescue#2027y' })
+    assert.equal(again.created, false)
+    assert.equal((await call('POST', '/api/sessions/ping', {}, login.json.session.id)).json.valid, false, 'old sessions signed out')
+    assert.equal((await call('POST', '/api/auth/login', { email: 'rescue@x.org', password: 'Rescue#2027y' })).json.ok, true)
+    assert.equal((await call('DELETE', `/api/accounts/${made.account.id}`, undefined, admin)).json.ok, true)
   })
   await ok('the last administrator cannot be demoted, suspended or removed', async () => {
     const r = await call('PATCH', `/api/accounts/${adminId}`, { roleId: 'viewer' }, admin)

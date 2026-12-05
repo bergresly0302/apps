@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useDevicePrefs } from '../../lib/devicePrefs'
 import clsx from 'clsx'
 import { geoMercator, geoPath } from 'd3-geo'
 import { feature } from 'topojson-client'
@@ -220,6 +221,8 @@ interface Props {
   controls?: React.ReactNode
   /** A single location pin (e.g. the form's chosen coordinate), screen-projected. */
   pin?: { lat: number; lng: number } | null
+  /** The device position (Locate me): drawn as a blue dot; the map recentres when `token` changes. */
+  locate?: { lat: number; lng: number; token: number; accuracyPx?: number } | null
   /** Control points captured on the canvas (persisted by the caller). */
   controlPoints?: ControlPoint[]
   /** When true, a canvas click drops a control point instead of clearing selection. */
@@ -239,7 +242,7 @@ export function TileMap({
   layer, companies, categories, statuses, selectedId, onSelect, labels,
   showMarkers = true, height = 560, variant = 'full', focusToken = 0,
   suppressPopup = false, onDetails, onEdit, canEdit = true,
-  controlPoints = [], captureMode = false, onCapture, pin = null, controls,
+  controlPoints = [], captureMode = false, onCapture, pin = null, locate = null, controls,
   overlays = [], vectorBoundaries = false, vectorLabels = false, exportRef,
 }: Props) {
   const t = useT()
@@ -858,12 +861,13 @@ export function TileMap({
     [companies],
   )
 
+  const { clustering } = useDevicePrefs()
   const nodes = useMemo(() => {
     const placed = located.map((c) => {
       const [x, y] = toScreen(c.lng, c.lat)
       return { id: c.id, lat: c.lat, lng: c.lng, x, y }
     })
-    if (variant === 'preview') return placed.map((p) => ({ key: p.id, x: p.x, y: p.y, members: [p] }))
+    if (variant === 'preview' || !clustering) return placed.map((p) => ({ key: p.id, x: p.x, y: p.y, members: [p] }))
     /* Screen-space grid clustering (56 px cells) */
     const grid = new Map<string, { x: number; y: number; members: typeof placed }>()
     for (const p of placed) {
@@ -878,7 +882,7 @@ export function TileMap({
       }
     }
     return [...grid.entries()].map(([key, cell]) => ({ key, x: cell.x, y: cell.y, members: cell.members }))
-  }, [located, toScreen, variant])
+  }, [located, toScreen, variant, clustering])
 
   const byId = useMemo(() => new Map(companies.map((c) => [c.id, c])), [companies])
   const catById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories])
@@ -963,6 +967,13 @@ export function TileMap({
     const c = selectedId ? byId.get(selectedId) : undefined
     if (c && c.lat !== null && c.lng !== null) centerOn(c.lng, c.lat)
   }, [focusToken, selectedId, byId, centerOn])
+
+  const lastLocate = useRef(0)
+  useEffect(() => {
+    if (!locate || locate.token === lastLocate.current) return
+    lastLocate.current = locate.token
+    centerOn(locate.lng, locate.lat, Math.max(viewRef.current.zoom, Math.min(12, zoomBoundsRef.current.max)))
+  }, [locate, centerOn])
 
   const localPoint = (e: { clientX: number; clientY: number }) => {
     const rect = hostRef.current!.getBoundingClientRect()
@@ -1228,6 +1239,17 @@ export function TileMap({
         return (
           <div className="location-pin" style={{ left: x, top: y }} aria-hidden="true">
             <Icon name="pin" size={22} strokeWidth={2} />
+          </div>
+        )
+      })()}
+
+      {/* ------------------------- Device location ------------------------- */}
+      {locate && (() => {
+        const [x, y] = toScreen(locate.lng, locate.lat)
+        return (
+          <div className="you-are-here" style={{ left: x, top: y, ['--acc' as string]: `${Math.min(80, Math.max(14, locate.accuracyPx ?? 14))}px` }} role="img" aria-label={t('map.youAreHere', 'You are here')}>
+            <span className="you-are-here__halo" />
+            <span className="you-are-here__dot" />
           </div>
         )
       })()}

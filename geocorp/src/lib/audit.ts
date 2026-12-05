@@ -21,6 +21,10 @@ export interface AuditEntry {
   at: string
   kind: AuditKind
   tone: AuditTone
+  /** Company the entry is about (record history on the company page). */
+  recordId?: string
+  /** Field keys an edit changed. */
+  fields?: string[]
 }
 
 const KEY = 'geocorp.audit.v1'
@@ -79,6 +83,8 @@ export function mergeAudit(entries: Array<Record<string, unknown>>): boolean {
       at: String(e.at ?? new Date().toISOString()),
       kind: (e.auditKind as AuditKind) ?? 'system',
       tone: (e.tone as AuditTone) ?? 'neutral',
+      ...(typeof e.recordId === 'string' ? { recordId: e.recordId } : {}),
+      ...(Array.isArray(e.fields) ? { fields: (e.fields as unknown[]).map(String).slice(0, 40) } : {}),
     })
   }
   if (!fresh.length) return false

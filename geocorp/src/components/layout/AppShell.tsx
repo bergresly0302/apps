@@ -4,6 +4,7 @@ import { Sidebar, MobileDrawer } from './Sidebar'
 import { UiInspector } from '../inspector/UiInspector'
 import { Header } from './Header'
 import { SyncBanner } from './SyncBanner'
+import { DeviceWatchers } from './DeviceWatchers'
 import { useStore } from '../../lib/store'
 import { ErrorBoundary } from '../ui/ErrorBoundary'
 import { useT } from '../../lib/i18n'
@@ -38,6 +39,7 @@ export function AppShell() {
       </div>
       <MobileDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} />
       <UiInspector />
+      <DeviceWatchers />
     </div>
   )
 }

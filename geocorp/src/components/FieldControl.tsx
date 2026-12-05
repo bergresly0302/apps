@@ -18,7 +18,17 @@ import { optionDisplayLabel, optionPairs, withOption, type CustomFieldDef, type 
  * on the spot (persisted through `onAddOption`), which is the behaviour the
  * Add Company panel asks for.
  */
-export function FieldControl({
+/** Read-only fields (field editor → “Read-only”) render locked: every control inside is disabled. */
+export function FieldControl(props: Parameters<typeof FieldControlInner>[0]) {
+  if (!props.def.readOnly) return <FieldControlInner {...props} />
+  return (
+    <fieldset disabled className="field-readonly" title={(props.t ?? ((_k: string, f: string) => f))('fields.readOnlyTitle', 'Read-only field')}>
+      <FieldControlInner {...props} onAddOption={undefined} onRemoveOption={undefined} onManageOptions={undefined} />
+    </fieldset>
+  )
+}
+
+function FieldControlInner({
   def,
   value,
   onChange,

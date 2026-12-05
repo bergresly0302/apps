@@ -52,10 +52,12 @@ const MANAGEABLE = (type: string) => type === 'select' || type === 'radio' || ty
  * removing the gallery/logo definitions can never make uploads disappear.
  */
 export function CompanyForm({
-  open, company, onClose, onSaved,
+  open, company, onClose, onSaved, at = null,
 }: {
   open: boolean
   company: Company | null
+  /** New record only: start with these coordinates (map → “Add company here”). */
+  at?: { lat: number; lng: number } | null
   onClose: () => void
   onSaved?: (company: Company) => void
 }) {
@@ -99,6 +101,12 @@ export function CompanyForm({
     /* New records start from the field's default value when one is set. */
     for (const def of fieldDefs) seed[def.id] = company ? readField(company, def) : defaultFromDef(def)
     seed.cat = company?.categoryId ?? 'technology'
+    if (!company && at) {
+      for (const def of fieldDefs) {
+        if (def.key === 'lat') seed[def.id] = at.lat.toFixed(6)
+        if (def.key === 'lng') seed[def.id] = at.lng.toFixed(6)
+      }
+    }
     setValues(seed)
     initialRef.current = seed
     setDraftSavedAt(null)
@@ -217,6 +225,7 @@ export function CompanyForm({
     e.preventDefault()
     const next: Record<string, string> = {}
     for (const def of visible) {
+      if (def.readOnly) continue /* locked — the person filling the form cannot change it */
       const message = validateValue(def, values[def.id], (key, fallback) => t(key, fallback), t(`field.${def.key}`, def.label))
       if (message) next[def.id] = message
     }

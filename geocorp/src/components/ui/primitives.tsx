@@ -590,9 +590,13 @@ interface ToastItem {
   id: number
   message: string
   tone: ToastTone
+  action?: ToastAction
 }
+/** Optional button inside a toast — e.g. Undo after a delete (shown for 10 s). */
+export interface ToastAction { label: string; onClick: () => void }
+export interface ToastOptions { action?: ToastAction; duration?: number }
 
-const ToastCtx = createContext<(message: string, tone?: ToastTone) => void>(() => {})
+const ToastCtx = createContext<(message: string, tone?: ToastTone, options?: ToastOptions) => void>(() => {})
 export const useToast = () => useContext(ToastCtx)
 
 const toneIcon: Record<ToastTone, IconName> = {
@@ -608,10 +612,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])
   const seq = useRef(0)
 
-  const push = useCallback((message: string, tone: ToastTone = 'success') => {
+  const push = useCallback((message: string, tone: ToastTone = 'success', options?: ToastOptions) => {
     const id = ++seq.current
-    setItems((prev) => [...prev, { id, message, tone }])
-    window.setTimeout(() => setItems((prev) => prev.filter((t) => t.id !== id)), 4200)
+    setItems((prev) => [...prev, { id, message, tone, action: options?.action }])
+    window.setTimeout(() => setItems((prev) => prev.filter((t) => t.id !== id)), options?.duration ?? (options?.action ? 10_000 : 4200))
   }, [])
 
   const value = useMemo(() => push, [push])
@@ -626,6 +630,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               <Icon name={toneIcon[item.tone]} size={12} strokeWidth={2.4} />
             </span>
             <div className="toast__body">{localizeMessage(item.message, lang)}</div>
+            {item.action && (
+              <button
+                type="button"
+                className="toast__action"
+                onClick={() => { setItems((prev) => prev.filter((x) => x.id !== item.id)); item.action?.onClick() }}
+              >
+                {item.action.label}
+              </button>
+            )}
             <IconButton
               name="x"
               label={t('toast.dismiss')}

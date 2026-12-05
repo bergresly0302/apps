@@ -95,6 +95,8 @@ export interface CustomFieldDef {
   sectionId?: string
   /** Never included in an export (secrets). */
   private?: boolean
+  /** Shown but locked in the Add / Edit forms (its default value still applies to new records). */
+  readOnly?: boolean
   /** Pre-filled value for newly created records (stored as text; see defaultFromDef). */
   defaultValue?: string
 }
@@ -314,6 +316,10 @@ export interface FieldDraft {
   sectionId?: string
   /** Pre-filled value for new records, stored as text. */
   defaultValue?: string
+  /** Locked in the forms. */
+  readOnly?: boolean
+  /** Left out of every export. */
+  private?: boolean
 }
 
 /** Validates a draft before it is committed; returns messages per field. */
@@ -348,6 +354,8 @@ export function makeField(draft: FieldDraft, existing: CustomFieldDef[]): Custom
     defaultValue: defaultValue && options && !options.includes(defaultValue) ? undefined : defaultValue,
     span: draft.span,
     sectionId: draft.sectionId,
+    ...(draft.readOnly ? { readOnly: true } : {}),
+    ...(draft.private ? { private: true } : {}),
   }
 }
 
