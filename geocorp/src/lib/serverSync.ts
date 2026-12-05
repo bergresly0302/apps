@@ -16,6 +16,7 @@
  * its previous behaviour.
  */
 import type { Company } from './types'
+import type { PulledRecord, SyncConflict } from './recordSync'
 import { advanceSyncRevAfterWrite, getSyncRev, setSyncRev } from './profileFile'
 
 export type PullMeta = { key: string; value: unknown; updatedAt: string; writeRev: number }
@@ -47,6 +48,58 @@ export async function pullServerChanges(): Promise<PullResult | null> {
        after this resolves, so nothing can be lost in between. */
     setSyncRev(body.rev)
     return { rev: body.rev, companies, meta: Array.isArray(body.meta) ? body.meta : [], deleted }
+  } catch {
+    return null
+  }
+}
+
+export type PullResultV2 = { rev: number; records: PulledRecord[]; meta: PullMeta[]; conflicts: SyncConflict[] }
+
+/**
+ * Field-level pull: every record written after our cursor (deleted ones
+ * included, with their write revision) plus conflict updates. Null = no server.
+ */
+export async function pullChanges(): Promise<PullResultV2 | null> {
+  try {
+    const res = await fetch(`/api/sync?since=${getSyncRev()}`, { headers: { accept: 'application/json' } })
+    if (!res.ok) return null
+    const body = (await res.json()) as {
+      ok?: boolean
+      rev?: number
+      companies?: { id?: string; data?: unknown; deleted?: boolean; writeRev?: number }[]
+      meta?: PullMeta[]
+      conflicts?: SyncConflict[]
+    }
+    if (!body.ok || typeof body.rev !== 'number') return null
+    const records: PulledRecord[] = (Array.isArray(body.companies) ? body.companies : []).map((e) => {
+      const data = (e.data && typeof e.data === 'object' ? e.data : { id: e.id }) as Company
+      if (!data.id && e.id) (data as { id: string }).id = e.id
+      return { data, deleted: e.deleted === true, writeRev: e.writeRev }
+    }).filter((r) => typeof r.data?.id === 'string')
+    setSyncRev(body.rev)
+    return { rev: body.rev, records, meta: Array.isArray(body.meta) ? body.meta : [], conflicts: Array.isArray(body.conflicts) ? body.conflicts : [] }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Full listing (since 0) — every record id the server knows, deleted ones
+ * included. Used once per device + server to find records only this device
+ * has. Does not move the incremental cursor.
+ */
+export async function listServerRecords(): Promise<{ rev: number; records: PulledRecord[]; instance: string | null } | null> {
+  try {
+    const res = await fetch('/api/sync?since=0', { headers: { accept: 'application/json' } })
+    if (!res.ok) return null
+    const body = (await res.json()) as { ok?: boolean; rev?: number; instance?: string; companies?: { id?: string; data?: unknown; deleted?: boolean; writeRev?: number }[] }
+    if (!body.ok || typeof body.rev !== 'number') return null
+    const records: PulledRecord[] = (Array.isArray(body.companies) ? body.companies : []).map((e) => {
+      const data = (e.data && typeof e.data === 'object' ? e.data : { id: e.id }) as Company
+      if (!data.id && e.id) (data as { id: string }).id = e.id
+      return { data, deleted: e.deleted === true, writeRev: e.writeRev }
+    }).filter((r) => typeof r.data?.id === 'string')
+    return { rev: body.rev, records, instance: typeof body.instance === 'string' ? body.instance : null }
   } catch {
     return null
   }

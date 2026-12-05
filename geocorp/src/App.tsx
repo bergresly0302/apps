@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { AppShell } from './components/layout/AppShell'
 import { Button, EmptyState, Skeleton } from './components/ui/primitives'
@@ -26,7 +26,8 @@ const Backup = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Backu
 const Notifications = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Notifications })))
 const Help = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Help })))
 import { Login } from './pages/Login'
-import { getSession } from './lib/auth'
+import { getSession, setupRequired } from './lib/auth'
+import { Setup } from './pages/Setup'
 import { ROUTE_PERMISSIONS, type PermissionCode } from './lib/permissions'
 import { useT, translate, currentLang } from './lib/i18n'
 
@@ -107,6 +108,7 @@ export function App() {
   useShortcuts()
   const { pathname } = useLocation()
   const session = getSession()
+  const [needsSetup, setNeedsSetup] = useState(() => !session && setupRequired())
   /* Re-evaluated on every navigation: signing in/out flips the gate at once. */
   void pathname
   return (
@@ -124,7 +126,7 @@ export function App() {
     <Routes>
       <Route
         path="login"
-        element={session ? <Navigate to="/" replace /> : <Login />}
+        element={session ? <Navigate to="/" replace /> : needsSetup ? <Setup onDone={() => setNeedsSetup(false)} /> : <Login />}
       />
       <Route element={session ? <AppShell /> : <Navigate to="/login" replace />}>
         <Route index element={<Dashboard />} />

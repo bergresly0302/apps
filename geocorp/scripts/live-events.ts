@@ -12,7 +12,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
-export type LiveEvent = { type: 'records' | 'maps' | 'shared'; rev?: number; id?: string; collection?: string }
+export type LiveEvent = { type: 'records' | 'maps' | 'shared' | 'accounts' | 'sessions' | 'journal' | 'backups' | 'restored'; rev?: number; id?: string; collection?: string }
 
 const clients = new Set<ServerResponse>()
 let heartbeat: ReturnType<typeof setInterval> | null = null

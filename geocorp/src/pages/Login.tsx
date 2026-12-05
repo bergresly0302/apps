@@ -5,7 +5,8 @@ import { BrandMark } from '../components/ui/BrandMark'
 import { useToast } from '../components/ui/primitives'
 import { useStore } from '../lib/store'
 import { useI18n, LANGS } from '../lib/i18n'
-import { authenticate, ensureSeededAccounts, passwordStrength, registerAccount, startSession } from '../lib/auth'
+import { authenticate, passwordStrength, registerAccount, serverKnown } from '../lib/auth'
+import { ForgotPasswordDialog } from '../components/PasswordForms'
 import { translate, currentLang } from '../lib/i18n'
 
 type Mode = 'signin' | 'register'
@@ -36,8 +37,18 @@ export function Login() {
 
   const meter = useMemo(() => passwordStrength(password), [password])
 
+  const [forgotOpen, setForgotOpen] = useState(false)
+  /** Why the previous session ended (signed out from another device, password changed…). */
+  const [notice] = useState<string | null>(() => {
+    try {
+      const reason = sessionStorage.getItem('geocorp.signedOutReason')
+      sessionStorage.removeItem('geocorp.signedOutReason')
+      return reason === 'remote' ? reason : null
+    } catch { return null }
+  })
+
+  /* authenticate() already opened the session (with the server token). */
   const enter = (account: { id: string; name: string; email: string; roleId: string }) => {
-    startSession(account)
     applyActor({ id: account.id, name: account.name, email: account.email, roleId: account.roleId })
     navigate('/', { replace: true })
   }
@@ -50,7 +61,6 @@ export function Login() {
     window.setTimeout(async () => {
       setBusy(false)
       if (mode === 'signin') {
-        await ensureSeededAccounts()
         const result = await authenticate(email, password)
         if (!result.ok) {
           setError(
@@ -58,11 +68,19 @@ export function Login() {
               ? t('auth.pendingSignin', 'Your account is awaiting administrator approval. You will be able to sign in once it is approved.')
               : result.error === 'rejected'
                 ? t('auth.rejectedSignin', 'This registration was rejected by an administrator. Please contact your administrator for access.')
-                : t('auth.invalid', 'Email or password is incorrect. Check them and try again.'),
+                : result.error === 'suspended'
+                  ? t('auth.suspendedSignin', 'This account is suspended. Please contact your administrator.')
+                  : result.error === 'locked'
+                    ? t('auth.lockedSignin', 'Too many attempts. Wait {n} seconds and try again.').replace('{n}', String(Math.max(1, Math.ceil(result.retryAfter ?? 30))))
+                    : result.error === 'offline'
+                      ? t('auth.offlineSignin', 'The GeoCorp server is not reachable and this device has not signed in to this account before. Connect and try again.')
+                      : t('auth.invalid', 'Email or password is incorrect. Check them and try again.'),
           )
           return
         }
-        toast(t('auth.welcomeBack', 'Welcome back, {name}').replace('{name}', result.account.name.split(' ')[0]))
+        toast(result.offline
+          ? t('auth.welcomeOffline', 'Signed in offline as {name} — changes are sent when the server is reachable.').replace('{name}', result.account.name.split(' ')[0])
+          : t('auth.welcomeBack', 'Welcome back, {name}').replace('{name}', result.account.name.split(' ')[0]))
         enter(result.account)
         return
       }
@@ -70,18 +88,20 @@ export function Login() {
         setError(t('auth.mismatch', 'Passwords do not match.'))
         return
       }
-      await ensureSeededAccounts()
       const result = await registerAccount({ name, email, password, roleId })
       if (!result.ok) {
         setError(
           result.error === 'exists' ? t('auth.exists', 'An account with this email already exists — sign in instead.')
-            : result.error === 'password' ? t('auth.shortPassword', 'Use at least 8 characters for the password.')
+            : result.error === 'offline' ? t('auth.offlineRegister', 'The GeoCorp server is not reachable. New accounts can only be requested while connected.')
+            : result.error === 'password' || result.error === 'policy' ? t('pwd.hint', 'At least 8 characters, with upper- and lower-case letters, a digit and a symbol.')
               : result.error === 'name' ? t('auth.nameRequired', 'Enter your full name.')
                 : t('auth.emailInvalid', 'Enter a valid email address.'),
         )
         return
       }
-      /* Inactive until an administrator approves it — notify, don't sign in. */
+      /* Inactive until an administrator approves it — the server notifies
+         every administrator; a browser-only copy notifies locally. */
+      if (serverKnown()) { setPendingName(result.account.name); return }
       const roleLabel = roles.find((r) => r.id === result.account.roleId)?.name ?? result.account.roleId
       const lang = currentLang()
       pushNotification({
@@ -131,7 +151,7 @@ export function Login() {
             <li><Icon name="shield" size={15} /> {t('auth.pointRoles', 'Roles & permissions on every action')}</li>
           </ul>
           <div className="auth-stats">
-            <span><strong>248</strong><small>{t('auth.statCompanies', 'Companies')}</small></span>
+            <span><strong>{t('auth.statSyncValue', 'Live')}</strong><small>{t('auth.statSync', 'Sync across devices')}</small></span>
             <span><strong>12</strong><small>{t('auth.statPhotos', 'Photos / record')}</small></span>
             <span><strong>100%</strong><small>{t('auth.statOffline', 'Offline ready')}</small></span>
           </div>
@@ -183,7 +203,7 @@ export function Login() {
           <p className="auth-sub">
             {mode === 'signin'
               ? t('auth.signInSub', 'Sign in to continue to your workspace.')
-              : t('auth.registerSub', 'Create the account yourself — it is active immediately, no invitation needed.')}
+              : t('auth.registerSubApproval', 'Request an account — an administrator approves it before your first sign-in.')}
           </p>
 
           <form onSubmit={submit} className="auth-form" noValidate>
@@ -243,6 +263,11 @@ export function Login() {
             )}
 
             {error && <p className="auth-error" role="alert"><Icon name="warning" size={14} /> {error}</p>}
+            {notice && !error && mode === 'signin' && (
+              <p className="auth-error" role="status" style={{ color: 'var(--fg-muted)' }}>
+                <Icon name="info" size={14} /> {t('auth.signedOutRemote', 'You were signed out on this device (signed out elsewhere, password changed, or account changed by an administrator). Please sign in again.')}
+              </p>
+            )}
 
             <button type="submit" className="btn btn--primary btn--lg auth-submit" disabled={busy}>
               {busy
@@ -252,6 +277,11 @@ export function Login() {
             </button>
           </form>
 
+          {mode === 'signin' && (
+            <p className="auth-switch" style={{ marginTop: 'var(--sp-2)' }}>
+              <button type="button" onClick={() => setForgotOpen(true)}>{t('pwd.forgotLink', 'Forgot password?')}</button>
+            </p>
+          )}
           <p className="auth-switch">
             {mode === 'signin' ? (
               <>{t('auth.noAccount', 'New to GeoCorp?')} <button type="button" onClick={() => setMode('register')}>{t('auth.createAccount', 'Create account')}</button></>
@@ -264,6 +294,7 @@ export function Login() {
           )}
         </div>
       </main>
+      <ForgotPasswordDialog open={forgotOpen} onClose={() => setForgotOpen(false)} initialEmail={email} />
     </div>
   )
 }

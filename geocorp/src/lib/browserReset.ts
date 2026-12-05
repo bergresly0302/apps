@@ -18,6 +18,7 @@
  *   - Settings → "Clear this browser's data" wipes everything on demand.
  */
 import { PROFILE_KEYS } from './profileFile'
+import { clearQueue } from './recordSync'
 
 export const INSTANCE_KEY = 'geocorp.server.instance.v1'
 
@@ -28,11 +29,18 @@ const WORKING_KEYS = [
   'geocorp.sync.tombstones.v1',
   'geocorp.shared.pendingDeletes.v1',
   'geocorp.fields.extraOffered.v1',
+  'geocorp.sync.dirty.v2',
+  'geocorp.sync.conflicts.v1',
+  'geocorp.sync.reconciled.v2',
+  'geocorp.sync.lastAt.v1',
+  'geocorp.view.knownRaster.v1',
+  'geocorp.view.knownVector.v1',
 ]
 
-/** Keys kept by a full reset: the interface language and the user accounts
- *  (accounts exist only on this device — wiping them would lock people out). */
-const KEEP_ON_FULL_RESET = new Set(['geocorp.lang.v1', 'geocorp.accounts.v2'])
+/** Keys kept by a full reset: the interface language, the offline sign-in
+ *  cache (accounts live on the server; this copy only allows offline sign-in)
+ *  and this device's id. */
+const KEEP_ON_FULL_RESET = new Set(['geocorp.lang.v1', 'geocorp.accounts.v2', 'geocorp.device.v1'])
 
 export type ServerInstance = { id: string }
 
@@ -95,6 +103,7 @@ export async function clearWorkingSet(opts: { layers: boolean }): Promise<void> 
   for (const key of WORKING_KEYS) {
     try { localStorage.removeItem(key) } catch { /* private mode */ }
   }
+  clearQueue() /* the in-memory send queue belonged to the old data folder */
   await deleteDb('geocorp-browser-store')
   if (opts.layers) {
     await clearStore('geocorp-raster', 'vectorLayers')

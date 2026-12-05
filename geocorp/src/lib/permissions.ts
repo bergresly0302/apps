@@ -195,11 +195,12 @@ export interface Actor {
   deny?: PermissionCode[]
 }
 
+/** Placeholder identity before anyone signs in (the app shows the sign-in page). */
 export const DEFAULT_ACTOR: Actor = {
-  id: 'acc-1',
-  name: 'Elena Petrova',
-  email: 'elena@acme-holding.com',
-  roleId: 'admin',
+  id: 'guest',
+  name: 'Guest',
+  email: '',
+  roleId: 'viewer',
 }
 
 export function roleById(id: string): RoleDef {

@@ -34,14 +34,12 @@ export const PROFILE_KEYS = {
   rasterHidden: 'geocorp.raster.hidden.v1',
   rasterHiddenStreaming: 'geocorp.raster.hiddenStreaming.v1',
   rasterKindOverrides: 'geocorp.raster.kindOverrides.v1',
-  /* What the map shows — the layer stack, enabled packs, Satellite/Terrain
-     side, the base pack and the custom basemap — is shared too, so every
-     device on the network opens the same map and a reload restores it. */
-  rasterStack: 'geocorp.raster.stack.v1',
-  rasterEnabled: 'geocorp.raster.enabled.v1',
-  rasterSide: 'geocorp.raster.displaySide.v1',
-  rasterActive: 'geocorp.raster.active.v1',
-  basemapActive: 'geocorp.basemap.active.v1',
+  /* Role permissions edited on Users & roles apply on every device. */
+  roles: 'geocorp.roles.v1',
+  /* Organization profile (name, default country / currency). */
+  organization: 'geocorp.organization.v1',
+  /* NOTE: what the map SHOWS (layers on/off, Satellite/Terrain, base pack,
+     custom basemap) is deliberately per device — see lib/deviceView.ts. */
 } as const
 
 /** Read a string preference that may be stored raw or JSON-quoted (synced copy). */
@@ -122,7 +120,15 @@ const bundleFromLocal = (): Record<string, unknown> => {
     const raw = localStorage.getItem(key)
     if (!raw) continue
     try {
-      data[key] = JSON.parse(raw)
+      const value = JSON.parse(raw)
+      if (key === PROFILE_KEYS.records && value && typeof value === 'object' && !Array.isArray(value)) {
+        /* Company records travel through the field-level sync (recordSync.ts)
+           — only the form definition rides the envelope. */
+        const { companies: _companies, ...rest } = value as { companies?: unknown; [k: string]: unknown }
+        data[key] = rest
+        continue
+      }
+      data[key] = value
     } catch {
       /* plain string preferences (layer ids, the display side) travel as strings */
       data[key] = raw
@@ -191,6 +197,16 @@ export async function prepareProfileStorage(opts?: { apply?: boolean }): Promise
     })
   }
   emit()
+}
+
+/** The server answered after a boot without it — start mirroring the envelope again. */
+export const markProfileOnline = (): void => {
+  if (mode === 'file') return
+  mode = 'file'
+  error = null
+  dirty = true
+  emit()
+  scheduleProfileSave()
 }
 
 /** Queue a debounced save — call after every record-side persistence tick. */

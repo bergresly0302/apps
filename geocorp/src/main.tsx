@@ -17,6 +17,7 @@ import '@fontsource/ibm-plex-sans-arabic/arabic-700.css'
 import '@fontsource/ibm-plex-mono/latin-400.css'
 import '@fontsource/ibm-plex-mono/latin-500.css'
 import './styles/index.css'
+import { initAccounts } from './lib/auth'
 
 /* The service worker is production-only so local development never serves stale bundles. */
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
@@ -54,6 +55,9 @@ void (async () => {
   const mode = await reconcileBrowserWithServer()
   const fromBrowser = mode === 'server' ? false : await browserStoreHydrate(Object.values(PROFILE_KEYS))
   await prepareProfileStorage({ apply: !fromBrowser })
+  /* Accounts live on the server: learn whether the first administrator must
+     still be created, and bring browser-only accounts of older builds over. */
+  await initAccounts().catch(() => undefined)
 })().finally(() => {
   createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

@@ -35,9 +35,10 @@ w.scrollTo = () => {}
 
 localStorage.setItem('geocorp.lang.v1', 'ar')
 
-const { ensureSeededAccounts, readAccounts, startSession } = await import('../src/lib/auth')
-await ensureSeededAccounts()
-const admin = readAccounts().find((a) => a.roleId === 'admin') ?? readAccounts()[0]
+const { startSession, readAccounts } = await import('../src/lib/auth')
+/* A signed-in administrator (no demo accounts exist any more). */
+const admin = { id: 'acc-test-admin', name: 'Test Admin', email: 'admin@example.org', roleId: 'admin', passHash: '', createdAt: '2026-01-01T00:00:00.000Z', status: 'active' as const }
+localStorage.setItem('geocorp.accounts.v2', JSON.stringify([admin]))
 startSession(admin)
 
 const snapshot = new Map<string, string>()

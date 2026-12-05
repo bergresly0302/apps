@@ -1,4 +1,4 @@
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, type Connect, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { readFileSync } from 'node:fs'
 import { execSync } from 'node:child_process'
@@ -6,23 +6,36 @@ import { profileMiddleware } from './scripts/profile-store'
 import { liveEventsMiddleware } from './scripts/live-events'
 import { mapStoreMiddleware } from './scripts/map-store'
 import { sharedStoreMiddleware, instanceMiddleware } from './scripts/shared-store'
+import { accountMiddleware } from './scripts/account-store'
+import { journalMiddleware } from './scripts/journal-store'
+import { fileStoreMiddleware } from './scripts/file-store'
+import { backupMiddleware } from './scripts/backup-store'
+
+/* Every GeoCorp server API, in one place for the dev and preview servers. */
+const useApi = (mw: Connect.Server, root: string) => {
+  const use = (fn: unknown) => mw.use(fn as Connect.NextHandleFunction)
+  use(liveEventsMiddleware())
+  use(mapStoreMiddleware(root))
+  use(sharedStoreMiddleware(root))
+  use(instanceMiddleware(root))
+  use(accountMiddleware(root))
+  use(journalMiddleware(root))
+  use(fileStoreMiddleware(root))
+  use(backupMiddleware(root, pkgVersion()))
+  use(profileMiddleware(root))
+}
+const pkgVersion = () => {
+  try { return (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version } catch { return '0' }
+}
 
 /** Serves the project data file (`data/profile.json`) under /api/profile. */
 const profileStore = (): Plugin => ({
   name: 'geocorp-profile-store',
   configureServer(server) {
-    server.middlewares.use(liveEventsMiddleware())
-    server.middlewares.use(mapStoreMiddleware(server.config.root))
-    server.middlewares.use(sharedStoreMiddleware(server.config.root))
-    server.middlewares.use(instanceMiddleware(server.config.root))
-    server.middlewares.use(profileMiddleware(server.config.root))
+    useApi(server.middlewares, server.config.root)
   },
   configurePreviewServer(server) {
-    server.middlewares.use(liveEventsMiddleware())
-    server.middlewares.use(mapStoreMiddleware(server.config.root))
-    server.middlewares.use(sharedStoreMiddleware(server.config.root))
-    server.middlewares.use(instanceMiddleware(server.config.root))
-    server.middlewares.use(profileMiddleware(server.config.root))
+    useApi(server.middlewares, server.config.root)
   },
 })
 

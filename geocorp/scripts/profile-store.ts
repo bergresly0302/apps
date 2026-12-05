@@ -58,7 +58,7 @@ const MIGRATED_KEY = '.migrated'
 
 const dbs = new Map<string, DatabaseSync>()
 
-function openDb(root: string): DatabaseSync {
+export function openDb(root: string): DatabaseSync {
   const cached = dbs.get(root)
   if (cached) return cached
   const file = path.join(root, DB_RELATIVE)
@@ -83,16 +83,32 @@ function openDb(root: string): DatabaseSync {
       value INTEGER NOT NULL
     );
     INSERT OR IGNORE INTO rev (id, value) VALUES (1, 0);
+    CREATE TABLE IF NOT EXISTS conflicts (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL,
+      field TEXT NOT NULL,
+      local_value TEXT,
+      server_value TEXT,
+      device TEXT,
+      actor TEXT,
+      created_at TEXT NOT NULL,
+      resolved INTEGER NOT NULL DEFAULT 0,
+      resolution TEXT,
+      write_rev INTEGER NOT NULL
+    );
   `)
+  /* Field-level merge bookkeeping: { field: [rev, deviceId] } per record. */
+  const cols = db.prepare('PRAGMA table_info(companies)').all() as { name: string }[]
+  if (!cols.some((c) => c.name === 'field_revs')) db.exec("ALTER TABLE companies ADD COLUMN field_revs TEXT NOT NULL DEFAULT '{}'")
   migrateFromJson(root, db)
   dbs.set(root, db)
   return db
 }
 
-const serverRev = (db: DatabaseSync): number =>
+export const serverRev = (db: DatabaseSync): number =>
   Number((db.prepare('SELECT value FROM rev WHERE id = 1').get() as { value?: number } | undefined)?.value ?? 0)
 
-const bumpRev = (db: DatabaseSync): number => {
+export const bumpRev = (db: DatabaseSync): number => {
   db.prepare('UPDATE rev SET value = value + 1 WHERE id = 1').run()
   return serverRev(db)
 }
@@ -112,13 +128,25 @@ function upsertCompany(db: DatabaseSync, raw: unknown, rev: number): boolean {
   if (!record || !id) return false
   const updatedAt = safeIso(record.updatedAt)
   const deleted = record.deleted === true ? 1 : 0
+  /* Whole-record path (older clients, tombstones): last write wins by
+     updatedAt. Changed fields are stamped so the field-level path still
+     detects a later clash against them. */
+  const existing = db.prepare('SELECT data, updated_at, field_revs FROM companies WHERE id = ?').get(id) as { data: string; updated_at: string; field_revs: string } | undefined
+  if (existing && updatedAt < existing.updated_at) return true
+  const revs: Record<string, [number, string]> = existing ? (() => { try { return JSON.parse(existing.field_revs || '{}') } catch { return {} } })() : {}
+  let before: Record<string, unknown> = {}
+  try { before = existing ? JSON.parse(existing.data) : {} } catch { /* treat as empty */ }
+  for (const key of Object.keys(record)) {
+    if (key === 'id' || key === 'syncState' || key === 'updatedAt') continue
+    if (JSON.stringify(before[key] ?? null) !== JSON.stringify(record[key] ?? null)) revs[key] = [rev, 'legacy']
+  }
+  if (deleted) revs.__deleted__ = [rev, 'legacy']
   db.prepare(`
-    INSERT INTO companies (id, data, updated_at, deleted, write_rev) VALUES (?, ?, ?, ?, ?)
+    INSERT INTO companies (id, data, updated_at, deleted, write_rev, field_revs) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       data = excluded.data, updated_at = excluded.updated_at,
-      deleted = excluded.deleted, write_rev = excluded.write_rev
-    WHERE excluded.updated_at >= companies.updated_at
-  `).run(id, JSON.stringify(record), updatedAt, deleted, rev)
+      deleted = excluded.deleted, write_rev = excluded.write_rev, field_revs = excluded.field_revs
+  `).run(id, JSON.stringify(record), updatedAt, deleted, rev, JSON.stringify(revs))
   return true
 }
 
@@ -233,7 +261,7 @@ export function writeProfile(root: string, data: Record<string, unknown>): { sav
 
 /* -------------------------------- HTTP ----------------------------------- */
 
-const sendJson = (res: ServerResponse, status: number, body: unknown) => {
+export const sendJson = (res: ServerResponse, status: number, body: unknown) => {
   const payload = JSON.stringify(body)
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -243,7 +271,7 @@ const sendJson = (res: ServerResponse, status: number, body: unknown) => {
   res.end(payload)
 }
 
-const readBody = (req: IncomingMessage): Promise<string> =>
+export const readBody = (req: IncomingMessage): Promise<string> =>
   new Promise((resolve, reject) => {
     let size = 0
     const chunks: Buffer[] = []
@@ -290,7 +318,7 @@ function handleSyncGet(root: string, sinceRaw: string): unknown {
     try { value = JSON.parse(row.value) } catch { /* skip below */ }
     return value === null ? null : { key: row.key, value, updatedAt: row.updated_at, writeRev: row.write_rev }
   }).filter((m): m is NonNullable<typeof m> => m !== null)
-  return { ok: true, rev, companies, meta }
+  return { ok: true, rev, companies, meta, conflicts: conflictsSince(db, since) }
 }
 
 function handleSyncPush(db: DatabaseSync, body: SyncPushBody): unknown {
@@ -321,6 +349,289 @@ function handleSyncPush(db: DatabaseSync, body: SyncPushBody): unknown {
     throw err
   }
   return { ok: true, rev, applied }
+}
+
+/* ------------------------- field-level merge (v2) ------------------------ */
+/**
+ * `POST /api/sync` with `changes: [{ id, base, data, changed, deleted }]`.
+ *
+ * Every record remembers, per field, the server revision and the device that
+ * last wrote it (`field_revs`). A device sends only the fields it edited plus
+ * `base` — the server revision it had seen when it started editing. For each
+ * edited field:
+ *   - nobody else wrote it after `base` → applied;
+ *   - another device wrote a DIFFERENT value after `base` → nothing is
+ *     overwritten: the server keeps its value and records a conflict that
+ *     every device shows on the Synchronization page until someone chooses.
+ * Edits to different fields of the same record merge cleanly. Device clocks
+ * never matter (revisions are server-assigned).
+ */
+type FieldRevs = Record<string, [number, string]>
+type ChangeIn = { id?: unknown; base?: unknown; data?: unknown; changed?: unknown; deleted?: unknown }
+type ConflictOut = { id: string; companyId: string; field: string; localValue: unknown; serverValue: unknown; device: string; actor: string; createdAt: string; resolved: boolean; resolution: string | null; writeRev: number }
+type ChangeResult = { id: string; status: 'created' | 'applied' | 'unchanged' | 'deleted' | 'conflict'; writeRev: number; record: unknown; deleted: boolean; conflicts: ConflictOut[] }
+
+/** Fields that describe the local copy, never user data — not merged, never conflict. */
+const LOCAL_ONLY_FIELDS = new Set(['id', 'syncState', 'updatedAt', 'recordVersion'])
+export const DELETED_FIELD = '__deleted__'
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+
+type FullCompanyRow = CompanyRow & { field_revs: string }
+const readRow = (db: DatabaseSync, id: string): FullCompanyRow | undefined =>
+  db.prepare('SELECT id, data, updated_at, deleted, write_rev, field_revs FROM companies WHERE id = ?').get(id) as FullCompanyRow | undefined
+
+const parseObj = <T,>(text: string | null | undefined, fallback: T): T => {
+  try { const v = JSON.parse(text ?? ''); return v && typeof v === 'object' ? (v as T) : fallback } catch { return fallback }
+}
+
+const writeRow = (db: DatabaseSync, id: string, data: Record<string, unknown>, revs: FieldRevs, deleted: boolean, rev: number) => {
+  db.prepare(`
+    INSERT INTO companies (id, data, updated_at, deleted, write_rev, field_revs) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at,
+      deleted = excluded.deleted, write_rev = excluded.write_rev, field_revs = excluded.field_revs
+  `).run(id, JSON.stringify(data), safeIso(data.updatedAt), deleted ? 1 : 0, rev, JSON.stringify(revs))
+}
+
+const conflictRowToOut = (row: Record<string, unknown>): ConflictOut => ({
+  id: String(row.id), companyId: String(row.company_id), field: String(row.field),
+  localValue: parseJsonValue(row.local_value as string), serverValue: parseJsonValue(row.server_value as string),
+  device: String(row.device ?? ''), actor: String(row.actor ?? ''), createdAt: String(row.created_at),
+  resolved: Number(row.resolved) === 1, resolution: (row.resolution as string | null) ?? null, writeRev: Number(row.write_rev),
+})
+const parseJsonValue = (text: string | null): unknown => { try { return text == null ? null : JSON.parse(text) } catch { return null } }
+
+function recordConflict(db: DatabaseSync, companyId: string, field: string, localValue: unknown, serverValue: unknown, device: string, actor: string, rev: number): ConflictOut {
+  /* One open conflict per record+field: a newer clash replaces the older proposal. */
+  const open = db.prepare('SELECT id FROM conflicts WHERE company_id = ? AND field = ? AND resolved = 0').get(companyId, field) as { id?: string } | undefined
+  const id = open?.id ?? `cf-${rev}-${Math.random().toString(36).slice(2, 8)}`
+  db.prepare(`
+    INSERT INTO conflicts (id, company_id, field, local_value, server_value, device, actor, created_at, resolved, resolution, write_rev)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+    ON CONFLICT(id) DO UPDATE SET local_value = excluded.local_value, server_value = excluded.server_value,
+      device = excluded.device, actor = excluded.actor, created_at = excluded.created_at, write_rev = excluded.write_rev
+  `).run(id, companyId, field, JSON.stringify(localValue ?? null), JSON.stringify(serverValue ?? null), device, actor, nowIso(), rev)
+  return conflictRowToOut(db.prepare('SELECT * FROM conflicts WHERE id = ?').get(id) as Record<string, unknown>)
+}
+
+function applyChange(db: DatabaseSync, change: ChangeIn, rev: number, device: string, actor: string): ChangeResult | null {
+  const id = typeof change.id === 'string' && change.id ? change.id : null
+  if (!id) return null
+  const base = typeof change.base === 'number' && Number.isFinite(change.base) ? change.base : 0
+  const incoming = change.data && typeof change.data === 'object' && !Array.isArray(change.data) ? (change.data as Record<string, unknown>) : null
+  const row = readRow(db, id)
+  const result = (status: ChangeResult['status'], data: Record<string, unknown> | null, deleted: boolean, writeRev: number, conflicts: ConflictOut[] = []): ChangeResult =>
+    ({ id, status, writeRev, record: data, deleted, conflicts })
+
+  /* ---- deletion from this device ---- */
+  if (change.deleted === true) {
+    if (!row) { writeRow(db, id, { id, deleted: true, updatedAt: nowIso() }, {}, true, rev); return result('deleted', null, true, rev) }
+    if (row.deleted === 1) return result('unchanged', null, true, row.write_rev)
+    const revs = parseObj<FieldRevs>(row.field_revs, {})
+    const current = parseObj<Record<string, unknown>>(row.data, {})
+    const editedElsewhere = Object.values(revs).some(([r, dev]) => r > base && dev !== device)
+    if (editedElsewhere) {
+      /* Someone edited it after this device last saw it — do not lose that edit. */
+      const cf = recordConflict(db, id, DELETED_FIELD, true, false, device, actor, rev)
+      return result('conflict', current, false, row.write_rev, [cf])
+    }
+    revs[DELETED_FIELD] = [rev, device]
+    writeRow(db, id, { ...current, updatedAt: nowIso() }, revs, true, rev)
+    return result('deleted', null, true, rev)
+  }
+  if (!incoming) return null
+
+  /* ---- new record ---- */
+  if (!row) {
+    const revs: FieldRevs = {}
+    for (const key of Object.keys(incoming)) if (!LOCAL_ONLY_FIELDS.has(key)) revs[key] = [rev, device]
+    const data: Record<string, unknown> = { ...incoming, id }
+    delete data.syncState
+    writeRow(db, id, data, revs, false, rev)
+    return result('created', data, false, rev)
+  }
+
+  const revs = parseObj<FieldRevs>(row.field_revs, {})
+  const current = parseObj<Record<string, unknown>>(row.data, {})
+
+  /* ---- edit of a record another device deleted ---- */
+  if (row.deleted === 1) {
+    const [deletedRev = 0, deletedBy = ''] = revs[DELETED_FIELD] ?? []
+    if (deletedRev > base && deletedBy !== device) {
+      const cf = recordConflict(db, id, DELETED_FIELD, { ...incoming, syncState: undefined }, true, device, actor, rev)
+      return result('conflict', null, true, row.write_rev, [cf])
+    }
+  }
+
+  const changed = Array.isArray(change.changed)
+    ? (change.changed as unknown[]).filter((k): k is string => typeof k === 'string')
+    : Object.keys(incoming)
+  const next = { ...current }
+  const conflicts: ConflictOut[] = []
+  let applied = 0
+  for (const field of changed) {
+    if (LOCAL_ONLY_FIELDS.has(field) || field === DELETED_FIELD) continue
+    if (!(field in incoming)) continue
+    if (same(current[field], incoming[field])) continue
+    const [fieldRev = 0, fieldDev = ''] = revs[field] ?? []
+    if (fieldRev > base && fieldDev !== device) {
+      conflicts.push(recordConflict(db, id, field, incoming[field], current[field], device, actor, rev))
+      continue
+    }
+    next[field] = incoming[field]
+    revs[field] = [rev, device]
+    applied += 1
+  }
+  if (!applied && row.deleted !== 1) return result(conflicts.length ? 'conflict' : 'unchanged', current, false, row.write_rev, conflicts)
+  next.updatedAt = typeof incoming.updatedAt === 'string' && incoming.updatedAt > String(current.updatedAt ?? '') ? incoming.updatedAt : nowIso()
+  next.recordVersion = (Number(current.recordVersion) || 0) + 1
+  delete next.syncState
+  writeRow(db, id, next, revs, false, rev)
+  return result(conflicts.length ? 'conflict' : 'applied', next, false, rev, conflicts)
+}
+
+export function handleChangesPush(db: DatabaseSync, body: { changes?: unknown; device?: unknown; actor?: unknown }): { ok: true; rev: number; applied: number; results: ChangeResult[] } {
+  const changes = Array.isArray(body.changes) ? (body.changes as ChangeIn[]) : []
+  const device = typeof body.device === 'string' ? body.device.slice(0, 80) : 'unknown'
+  const actor = typeof body.actor === 'string' ? body.actor.slice(0, 120) : ''
+  if (!changes.length) return { ok: true, rev: serverRev(db), applied: 0, results: [] }
+  const rev = bumpRev(db)
+  const results: ChangeResult[] = []
+  db.exec('BEGIN')
+  try {
+    for (const change of changes) {
+      if (!change || typeof change !== 'object') continue
+      const r = applyChange(db, change, rev, device, actor)
+      if (r) results.push(r)
+    }
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  const applied = results.filter((r) => r.status !== 'unchanged').length
+  return { ok: true, rev, applied, results }
+}
+
+/** Conflicts changed after `since` (open and recently resolved, so every device can drop them). */
+export function conflictsSince(db: DatabaseSync, since: number): ConflictOut[] {
+  return (db.prepare('SELECT * FROM conflicts WHERE write_rev > ? ORDER BY created_at').all(since) as Record<string, unknown>[]).map(conflictRowToOut)
+}
+
+/**
+ * Settle a conflict: `keep: 'local'` applies the proposed value, `'server'`
+ * keeps the current one. Either way it becomes a normal new write so every
+ * device converges on the choice.
+ */
+export function resolveConflict(db: DatabaseSync, conflictId: string, keep: 'local' | 'server', device: string, actor: string): { ok: boolean; rev?: number; error?: string } {
+  const row = db.prepare('SELECT * FROM conflicts WHERE id = ?').get(conflictId) as Record<string, unknown> | undefined
+  if (!row) return { ok: false, error: 'not found' }
+  if (Number(row.resolved) === 1) return { ok: true, rev: serverRev(db) }
+  const conflict = conflictRowToOut(row)
+  const rev = bumpRev(db)
+  db.exec('BEGIN')
+  try {
+    if (keep === 'local') {
+      const company = readRow(db, conflict.companyId)
+      const revs = parseObj<FieldRevs>(company?.field_revs, {})
+      const current = parseObj<Record<string, unknown>>(company?.data, { id: conflict.companyId })
+      if (conflict.field === DELETED_FIELD) {
+        if (conflict.localValue === true) {
+          /* "Delete it anyway" */
+          revs[DELETED_FIELD] = [rev, device]
+          writeRow(db, conflict.companyId, { ...current, updatedAt: nowIso() }, revs, true, rev)
+        } else {
+          /* "Restore my version" of a record deleted elsewhere */
+          const restored: Record<string, unknown> = { ...current, ...((conflict.localValue as Record<string, unknown> | null) ?? {}), id: conflict.companyId, updatedAt: nowIso() }
+          delete restored.syncState
+          for (const key of Object.keys(restored)) if (!LOCAL_ONLY_FIELDS.has(key)) revs[key] = [rev, device]
+          delete revs[DELETED_FIELD]
+          writeRow(db, conflict.companyId, restored, revs, false, rev)
+        }
+      } else {
+        current[conflict.field] = conflict.localValue
+        current.updatedAt = nowIso()
+        current.recordVersion = (Number(current.recordVersion) || 0) + 1
+        revs[conflict.field] = [rev, device]
+        writeRow(db, conflict.companyId, current, revs, company?.deleted === 1, rev)
+      }
+    }
+    db.prepare('UPDATE conflicts SET resolved = 1, resolution = ?, write_rev = ?, actor = COALESCE(NULLIF(?, \'\'), actor) WHERE id = ?')
+      .run(keep, rev, actor, conflictId)
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return { ok: true, rev }
+}
+
+/**
+ * Replace the working data with a backup snapshot (`keys` = the raw
+ * per-key strings a backup holds). Every restored record becomes a fresh
+ * server write and records missing from the snapshot are deleted, so every
+ * device converges on the restored state through normal sync.
+ */
+export function restoreSnapshot(root: string, keys: Record<string, string | null>, device = 'restore'): { rev: number; records: number } {
+  const db = openDb(root)
+  const rev = bumpRev(db)
+  const stamp = nowIso()
+  let restoredCount = 0
+  db.exec('BEGIN')
+  try {
+    for (const [key, raw] of Object.entries(keys)) {
+      if (raw == null || key.startsWith('.')) continue
+      let value: unknown
+      try { value = JSON.parse(raw) } catch { value = raw }
+      if (key === RECORDS_KEY) {
+        const companies = Array.isArray(value) ? value : (value && typeof value === 'object' ? (value as { companies?: unknown }).companies : null)
+        const rest: Record<string, unknown> = value && typeof value === 'object' && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {}
+        delete rest.companies
+        if (Array.isArray(companies)) {
+          const keep = new Set<string>()
+          for (const c of companies as Record<string, unknown>[]) {
+            if (!c || typeof c.id !== 'string') continue
+            const data: Record<string, unknown> = { ...c, updatedAt: stamp }
+            delete data.syncState
+            const revs: FieldRevs = {}
+            for (const k of Object.keys(data)) if (!LOCAL_ONLY_FIELDS.has(k)) revs[k] = [rev, device]
+            writeRow(db, c.id, data, revs, false, rev)
+            keep.add(c.id)
+            restoredCount += 1
+          }
+          const live = db.prepare('SELECT id, data, field_revs FROM companies WHERE deleted = 0').all() as { id: string; data: string; field_revs: string }[]
+          for (const row of live) {
+            if (keep.has(row.id)) continue
+            const revs = parseObj<FieldRevs>(row.field_revs, {})
+            revs[DELETED_FIELD] = [rev, device]
+            writeRow(db, row.id, { ...parseObj<Record<string, unknown>>(row.data, {}), updatedAt: stamp }, revs, true, rev)
+          }
+        }
+        if (Object.keys(rest).length) upsertMetaForced(db, RECORDS_KEY, rest, stamp, rev)
+        continue
+      }
+      upsertMetaForced(db, key, value, stamp, rev)
+    }
+    db.prepare("UPDATE conflicts SET resolved = 1, resolution = 'restore', write_rev = ? WHERE resolved = 0").run(rev)
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return { rev, records: restoredCount }
+}
+
+function upsertMetaForced(db: DatabaseSync, key: string, value: unknown, updatedAt: string, rev: number): void {
+  db.prepare(`
+    INSERT INTO meta (key, value, updated_at, write_rev) VALUES (?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, write_rev = excluded.write_rev
+  `).run(key, JSON.stringify(value), updatedAt, rev)
+}
+
+/** Every record (live only) — used by backups, verification and diagnostics. */
+export function liveCompanies(root: string): Record<string, unknown>[] {
+  const rows = openDb(root).prepare('SELECT data FROM companies WHERE deleted = 0').all() as { data: string }[]
+  return rows.flatMap((r) => { try { return [JSON.parse(r.data) as Record<string, unknown>] } catch { return [] } })
 }
 
 function handleProfilePost(root: string, body: { data?: unknown; since?: unknown }): { savedAt: string; bytes: number; rev: number; metaApplied: boolean } {
@@ -365,7 +676,7 @@ function handleProfilePost(root: string, body: { data?: unknown; since?: unknown
     db.exec('ROLLBACK')
     throw err
   }
-  const serialized = JSON.stringify({ savedAt, data } satisfies ProfileEnvelope)
+  const serialized = JSON.stringify({ savedAt, data: data as Record<string, unknown> } satisfies ProfileEnvelope)
   return { savedAt, bytes: Buffer.byteLength(serialized, 'utf8'), rev, metaApplied }
 }
 
@@ -373,6 +684,19 @@ function handleProfilePost(root: string, body: { data?: unknown; since?: unknown
 export function profileMiddleware(root: string) {
   return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const [urlPath, query = ''] = (req.url ?? '').split('?')
+    const resolveMatch = /^\/api\/conflicts\/([A-Za-z0-9_-]{1,80})\/resolve$/.exec(urlPath)
+    if (resolveMatch && req.method === 'POST') {
+      void readBody(req)
+        .then((raw) => {
+          const body = JSON.parse(raw || '{}') as { keep?: unknown; device?: unknown; actor?: unknown }
+          const keep = body.keep === 'local' ? 'local' : 'server'
+          const result = resolveConflict(openDb(root), resolveMatch[1], keep, String(body.device ?? ''), String(body.actor ?? ''))
+          sendJson(res, result.ok ? 200 : 404, result)
+          if (result.ok && result.rev) broadcast({ type: 'records', rev: result.rev })
+        })
+        .catch((err: Error) => sendJson(res, 400, { ok: false, error: err.message }))
+      return
+    }
     if (urlPath !== '/api/profile' && urlPath !== '/api/sync') return next()
 
     if (urlPath === '/api/profile') {
@@ -416,7 +740,10 @@ export function profileMiddleware(root: string) {
           } catch {
             throw new Error('request body is not valid JSON')
           }
-          const result = handleSyncPush(openDb(root), (parsed ?? {}) as SyncPushBody) as { rev?: number; applied?: number }
+          const body = (parsed ?? {}) as SyncPushBody & { changes?: unknown }
+          const result = (Array.isArray(body.changes)
+            ? handleChangesPush(openDb(root), body)
+            : handleSyncPush(openDb(root), body)) as { rev?: number; applied?: number }
           sendJson(res, 200, result)
           if (result.applied) broadcast({ type: 'records', rev: result.rev })
         })

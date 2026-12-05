@@ -41,3 +41,8 @@ dom.window.matchMedia = ((query: string) => ({
   addListener: () => {},
   removeListener: () => {},
 })) as typeof window.matchMedia
+
+/* A signed-in administrator (there is no default demo user any more). */
+mem.set('geocorp.session.v1', JSON.stringify({
+  accountId: 'acc-test-admin', email: 'admin@example.org', name: 'Test Admin', roleId: 'admin', at: '2026-01-01T00:00:00.000Z',
+}))
