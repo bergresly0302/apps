@@ -21,6 +21,7 @@
  * the envelope (they are part of the experience, not the session).
  */
 import { PROFILE_FLUSHED_EVENT } from './events'
+import { readCached } from './browserStore'
 
 export const PROFILE_KEYS = {
   records: 'geocorp.records.v1',
@@ -117,7 +118,9 @@ export const getProfileStatus = (): ProfileStatus => ({ mode, savedAt, saving, e
 const bundleFromLocal = (): Record<string, unknown> => {
   const data: Record<string, unknown> = {}
   for (const key of Object.values(PROFILE_KEYS)) {
-    const raw = localStorage.getItem(key)
+    /* A very large registry may live only in IndexedDB (localStorage full);
+       readCached still has it, so the form definition keeps syncing. */
+    const raw = key === PROFILE_KEYS.records ? readCached(key) : localStorage.getItem(key)
     if (!raw) continue
     try {
       const value = JSON.parse(raw)

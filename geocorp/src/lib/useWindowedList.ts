@@ -51,13 +51,15 @@ export function useWindowedList<T>(items: T[], opts: { threshold?: number; overs
     const measure = () => {
       frame = 0
       const rows = el.querySelectorAll<HTMLElement>(':scope > [data-row]')
-      if (rows.length) {
+      /* Only measure rows that have been laid out: in a hidden tab (display:none)
+         every row reports top 0 / height 0 and would look like one huge line. */
+      const first = rows.length ? rows[0].getBoundingClientRect() : null
+      if (first && first.height > 0) {
         /* Columns = rendered rows sharing the first row's top (1 for tables). */
         const top0 = rows[0].offsetTop
         let c = 0
         for (const r of rows) { if (Math.abs(r.offsetTop - top0) < 2) c += 1; else break }
         cols.current = Math.max(1, c)
-        const first = rows[0].getBoundingClientRect()
         const last = rows[rows.length - 1].getBoundingClientRect()
         const lines = Math.ceil(rows.length / cols.current)
         const h = lines > 1 ? (last.bottom - first.top) / lines : first.height

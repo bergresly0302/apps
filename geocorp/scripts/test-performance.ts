@@ -46,6 +46,8 @@ for (const n of [1000, 5000]) {
 
 /* D4 — markers: tile map (project once, cluster per zoom, cull per frame) and the vector world map. */
 import { projectPoints, clusterWorld, screenNodes, clusterZoom } from '../src/lib/markerCluster'
+import { defaultCacheCapacity } from '../src/lib/tileEngine'
+import { packsToClose } from '../src/lib/rasterLayers'
 import { clusterPoints, project, defaultView } from '../src/components/map/geo'
 {
   const list = make(5000).filter((c) => c.lat !== null && c.lng !== null) as (Company & { lat: number; lng: number })[]
@@ -70,6 +72,36 @@ import { clusterPoints, project, defaultView } from '../src/components/map/geo'
 
   const placed = list.map((c) => { const [x, y] = project(c.lat, c.lng); return { id: c.id, lat: c.lat, lng: c.lng, x, y } })
   report('world map · cluster 5000 per frame (world view)', time(() => { clusterPoints(placed, defaultView(), 1) }, 9), 12)
+}
+
+/* ---- D5: memory over a long session ---- */
+console.log('\nD5 · memory over a long session')
+{
+  /* Decoded tile cache: phones get a tighter budget (iPhones report no deviceMemory). */
+  assert.equal(defaultCacheCapacity(undefined, true), 320, 'phone without deviceMemory → 320 tiles')
+  assert.equal(defaultCacheCapacity(8, true), 500, 'large phone → 500 tiles')
+  assert.ok(defaultCacheCapacity(8) > defaultCacheCapacity(8, true), 'desktop keeps a larger cache')
+  console.log(`  OK   tile cache: phone 320–500 tiles (≈${Math.round(320 * 0.25)}–${Math.round(500 * 0.25)} MB), desktop up to ${defaultCacheCapacity(8)}`)
+
+  const MIN = 60_000
+  const now = 100 * MIN
+  /* Opened map packs: idle ones close, at most 2 stay open, recent ones never close. */
+  assert.deepEqual(packsToClose([['a', now - 4 * MIN], ['b', now - MIN]], now), ['a'], 'idle 3+ min → closed')
+  assert.deepEqual(packsToClose([['a', now - 2 * MIN], ['b', now - MIN], ['c', now - 10_000]], now), ['a'], 'over 2 open → least recently used closed')
+  assert.deepEqual(packsToClose([['a', now - 5_000], ['b', now - 4_000], ['c', now - 3_000]], now), [], 'packs read in the last 30 s are never closed')
+  assert.deepEqual(packsToClose([], now), [], 'nothing open → nothing to do')
+  /* A 30-minute session switching between 6 packs never holds more than 2 for long. */
+  const used = new Map<string, number>()
+  let peakAfterSweep = 0
+  for (let t = 0; t <= 30 * MIN; t += 15_000) {
+    if (t % (5 * MIN) === 0) used.set(`pack-${(t / (5 * MIN)) % 6}`, t)
+    const last = [...used.keys()].pop()!
+    used.set(last, t)
+    if (t % MIN === 0) for (const id of packsToClose([...used.entries()], t)) used.delete(id)
+    if (t % MIN === 0) peakAfterSweep = Math.max(peakAfterSweep, used.size)
+  }
+  assert.ok(peakAfterSweep <= 2, `at most 2 packs stay open (saw ${peakAfterSweep})`)
+  console.log(`  OK   map packs: idle ones close after 3 min, max ${peakAfterSweep} open during a 30-minute session`)
 }
 
 export { make, time, report }

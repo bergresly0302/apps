@@ -12739,3 +12739,117 @@ Tests: `test-tile-engine.ts`, `test-tile-map.tsx` (jsdom component), `test-backu
    About shows **Build** (git commit + time) to compare preview vs local.
    NOTE: all work lives on branch `arena/5731f55c-apps`; `main` only has the
    first commit.
+
+## Round 4 (2026-12) — complete, fast, connected
+
+Spec: `docs/ROUND-4-SPEC.md` (approved). All work on branch
+`arena/5731f55c-apps`; no PR / merge (user decision 8).
+
+| Phase | Commit | What it delivered |
+|---|---|---|
+| 1a | `a01c0f7` | Accounts + sessions on the server (PBKDF2, lockout, last-admin guard); password change on every device (other devices signed out), admin reset; field-level sync with conflicts; shared audit/notifications journal; map view per device |
+| 1b | `ecb294b` | Server backups in the app (daily, 14 kept, safety copy before restore); real Sync page with a per-field conflict chooser; save-state pill; error / retry banner |
+| 2 | `478f2f7` | Photos / documents in the server file store (SHA-256, stored once, cached for offline); autosaved drafts; duplicate warnings; Verify data; shared organization settings |
+| 3 | `5cf48cb` | Every B-list button does real work; Delete Sample Data with backup + undo; undo toasts; administrator account + recovery CLI (`npm run admin`) |
+| — | `cadc5c6` | Map: Locate me removed at the user's request (Add company here, which placed the pin at the device position, went with it) |
+| 4 | `58f2d12` + Phase 5 commit | Speed and stability (D1–D5), below |
+| 5 | this commit | Tests for spec §2, these notes, the device checklist |
+
+### Phase 4 — speed (spec §1 D)
+
+**D1 · first screen ≤ 300 KB of script (gzip).** Measured with
+`npm run perf:bundle` (build + `scripts/bundle-report.ts --check`, which fails
+above the budget):
+
+| Scenario | Raw | Gzip |
+|---|---|---|
+| App shell | 555 KB | 175 KB |
+| Signed in → Dashboard (first screen) | 592 KB | **190 KB ✓** |
+| Signed out → Sign-in | 583 KB | 184 KB |
+| Companies | 620 KB | 198 KB |
+| Map (incl. world borders) | 982 KB | 328 KB |
+| + Arabic dictionary (only when Arabic) | +163 KB | +44 KB |
+
+Before Phase 4 the entry chunk alone was 778 KB. How: the Arabic dictionary is
+its own chunk, loaded at boot only when Arabic is chosen (no English flash —
+boot awaits it); every page is lazy; the company form loads when first opened
+(fetched when the browser is idle after the page has painted); React/router are a separate long-cached vendor
+chunk; sql.js / map storage load on demand; the coarse 1:110m world map paints
+at once and the detailed 1:50m borders load in the background (JSON emitted as
+`JSON.parse` for faster parsing). The Map route is over 300 KB — the budget is
+for the first screen, and the map's extra weight is the world borders, which
+load after the page is usable. In production an idle warm-up fetches every
+page chunk once so all screens work offline afterwards.
+
+**D2 · saving ≤ 200 ms with 1,000 companies.** `scripts/test-performance.ts`
+measures field-level change tracking + history and the snapshot write:
+
+| Companies | track + history | snapshot JSON | snapshot size |
+|---|---|---|---|
+| 1,000 | 1.5 ms | 6.4 ms | 1.3 MB |
+| 5,000 | 3.2 ms | 26 ms | 6.6 MB |
+
+(Phones are ~3–4× slower — still far inside the budget.) At 5,000 companies
+the snapshot is larger than a browser's ~5 MB localStorage: the write failure
+is now handled — the stale localStorage copy is dropped, the IndexedDB copy is
+authoritative and an in-memory copy serves reads (`browserStore.readCached`),
+including the profile envelope (form definition) that syncs to the server.
+
+**D3 · smooth with 5,000 rows.** `useWindowedList` renders only the rows near
+the screen (plus overscan) with spacer rows for the rest: Companies table and
+card grid, Archive, Audit log; lists ≤ 150 rows render in full as before.
+Row height and grid columns are measured from the layout. A bug found by the
+new 5,000-company page test: rows that were not laid out (hidden tab) all
+reported top 0 and were taken for one wide line, so the window grew until all
+5,000 rows rendered (9 s to open in the test) — measurement now waits for
+real layout (1.3 s, 30 rows in the DOM).
+
+**D4 · 60 fps with 5,000 markers.** Markers are projected once per data
+change, clustered once per zoom step on a fixed world grid (cluster keys stay
+the same while panning, so DOM nodes are reused), and culled to the viewport
+each frame. 5,000 markers: project 0.7 ms, cluster 1.3–2.3 ms per zoom step,
+pan frame ≤ 0.2 ms (budget 16 ms). The vector world map's clustering copied
+arrays on every merge (quadratic) — fixed. Note: the map's "markers" readout
+now counts markers on screen.
+
+**D5 · stable over a long session.** Opened MBTiles packs (each a full
+in-memory copy) close after 3 idle minutes and at most 2 stay open (never one
+read in the last 30 s); deleting a layer closes its pack. Phones get a tighter
+decoded-tile cache (320 tiles ≈ 80 MB; 500 on phones reporting ≥ 6 GB) —
+iPhones report no memory size and were getting the desktop budget. Every page
+has its own error screen; when a page's code cannot be fetched (offline before
+it was cached, or a newer version was deployed) the screen says so and offers
+Reload instead of a generic error. Error screens are translated.
+
+### Phase 5 — testing (spec §2)
+
+`npm test` runs **30 suites** (≈ 100 s); all pass. New in Round 4:
+
+| Spec §2 item | Covered by |
+|---|---|
+| API endpoints (accounts, auth, sessions, journal, files, backups, verify, sync, events) | `test-round4-server` (29), `test-password-flows` (46), `test-backup-server` (23), `test-file-store` (20), `test-server-sync` |
+| Two devices: sync, offline queue, conflicts, delete-vs-edit, idempotent resend | `test-record-sync` (23), `test-shared-layers` (16), `test-app-boot` |
+| Backup → restore → verify | `test-backup-server` (safety copy, restore, admin-only), `test-backup` |
+| B-list buttons change data | `test-phase3`, `test-company-detail-edit`, `test-company-form` |
+| No button only shows a message | `test-no-fake-buttons` — parses every `on*` handler in `src/` with the TypeScript compiler and fails if its only calls are `toast`/`t`/`close`/`guard`. Self-test on the real pre-Round-4 fakes; on `main` it finds 39 (the B list), now 0. |
+| 5,000 companies | `test-performance` (D2, D4, D5 budgets), `test-large-registry` (real Companies page: 30 of 5,000 rows in the DOM, scrolling moves the window, card grid windowed, hidden-row regression) |
+| Translations | `i18n-audit --check`, rendered Arabic audit of every page |
+
+Also fixed while running the suite with the split dictionary: importing a file
+with Arabic headers / option labels while the interface is in English needs
+the Arabic dictionary — `parseImportFile` and the Import page now load it.
+
+Device checklist for the final manual pass (desktop + phone):
+`docs/DEVICE-CHECKLIST.md`.
+
+### Open items / honest notes
+
+- `GET/POST /api/sync` and `/api/profile` do not yet require a signed-in
+  session (every other data endpoint does). Records still only travel between
+  devices on the same network as the server, but anyone on that network could
+  read or write them. Recommendation: require a session (offline edits stay
+  queued until sign-in). Awaiting the user's decision.
+- Measurements above are from this sandbox (Node 22, jsdom); real-device
+  frame rates are part of the checklist.
+- Unused i18n keys left from removed features (`forms.changelog1-3`,
+  `fb.anonymous*`, `fb.approval*`, …) can be pruned later; they cost ~2 KB.

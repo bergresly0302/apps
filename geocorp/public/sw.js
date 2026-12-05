@@ -13,7 +13,7 @@
  * Hashed build files (/assets/name-HASH.js) never change, so they may be
  * answered from the cache directly.
  */
-const CACHE = 'geocorp-shell-v3'
+const CACHE = 'geocorp-shell-v4'
 /* Photos and documents from the server file store: content-addressed, so a
    cached copy is always correct — kept across app updates for offline use. */
 const FILES = 'geocorp-files-v1'

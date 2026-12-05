@@ -9,12 +9,23 @@ import type { CompanyForm as CompanyFormType } from './CompanyForm'
 
 const CompanyForm = lazy(() => import('./CompanyForm').then((m) => ({ default: m.CompanyForm })))
 
-/** Warm the chunk ahead of a likely open (hover / focus on an Add or Edit button). */
+/** Warm the chunk ahead of a likely open. */
 export const preloadCompanyForm = () => { void import('./CompanyForm') }
 
 export function LazyCompanyForm(props: ComponentProps<typeof CompanyFormType>) {
   const [wanted, setWanted] = useState(props.open)
   useEffect(() => { if (props.open) setWanted(true) }, [props.open])
+  /* Pages that can open the form fetch it once the browser is idle after
+     first paint — so the first click opens instantly (phones have no hover). */
+  useEffect(() => {
+    const w = window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void }
+    if (w.requestIdleCallback) {
+      const id = w.requestIdleCallback(preloadCompanyForm, { timeout: 4000 })
+      return () => w.cancelIdleCallback?.(id)
+    }
+    const id = window.setTimeout(preloadCompanyForm, 2000)
+    return () => window.clearTimeout(id)
+  }, [])
   if (!wanted && !props.open) return null
   return (
     <Suspense fallback={null}>

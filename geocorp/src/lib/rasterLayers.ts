@@ -620,12 +620,22 @@ const closePack = (id: string) => {
   dbCache.delete(id)
   dbUsed.delete(id)
 }
-export const sweepOpenPacks = (now = Date.now()): string[] => {
+/** Which open packs to close, given when each was last read (pure — tested). */
+export const packsToClose = (lastUsed: Iterable<[string, number]>, now: number, idleMs = DB_IDLE_MS, maxOpen = DB_MAX_OPEN): string[] => {
   const closed: string[] = []
-  for (const [id, at] of dbUsed) if (now - at > DB_IDLE_MS) { closePack(id); closed.push(id) }
+  const remaining: [string, number][] = []
+  for (const [id, at] of lastUsed) {
+    if (now - at > idleMs) closed.push(id)
+    else remaining.push([id, at])
+  }
   /* Too many open: close the least recently used, never one read in the last 30 s. */
-  const byAge = [...dbUsed.entries()].sort((a, b) => a[1] - b[1])
-  while (byAge.length > DB_MAX_OPEN && now - byAge[0][1] > 30_000) { const [id] = byAge.shift()!; closePack(id); closed.push(id) }
+  remaining.sort((a, b) => a[1] - b[1])
+  while (remaining.length > maxOpen && now - remaining[0][1] > 30_000) closed.push(remaining.shift()![0])
+  return closed
+}
+export const sweepOpenPacks = (now = Date.now()): string[] => {
+  const closed = packsToClose([...dbUsed.entries()], now)
+  for (const id of closed) closePack(id)
   return closed
 }
 export const openPackCount = (): number => dbCache.size
