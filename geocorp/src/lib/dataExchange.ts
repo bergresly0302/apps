@@ -8,7 +8,7 @@
 import type { AttachedFile, Category, Company } from './types'
 import { toCsv, parseCsv, toXlsx, parseXlsx } from './spreadsheet'
 import { createZip, readZip, entryToDataUrl } from './zip'
-import { formatFieldValue, optionPairs, readField, type CustomFieldDef } from './customFields'
+import { formatFieldValue, optionPairs, readField, fieldOptionLabel, type CustomFieldDef } from './customFields'
 import { loadLanguage, currentLang, translate } from './i18n'
 import { categoryLabel } from './categoryLabels'
 import { statuses as seedStatuses } from './seed'
@@ -103,7 +103,9 @@ const statusName = (c: Company, defs: CustomFieldDef[] = []) =>
 const exportValue = (field: FieldDef, company: Company, defs: CustomFieldDef[] = [], categories: Category[] = []) =>
   field.key === 'categoryId' ? categoryName(company, categories)
     : field.key === 'statusId' ? statusName(company, defs)
-      : field.read(company)
+      : field.key === 'importance' || field.key === 'type'
+        ? (field.read(company) ? fieldOptionLabel(defs, field.key, String(field.read(company)), (key, fallback) => tx(key, fallback)) : '')
+        : field.read(company)
 /* The one main image of the record: explicit choice, else the first photo. */
 export const resolvePrimaryPhotoId = (c: Pick<Company, 'photos' | 'primaryPhotoId'>): string | null =>
   (c.primaryPhotoId && c.photos.some((p) => p.id === c.primaryPhotoId) ? c.primaryPhotoId : c.photos[0]?.id) ?? null
@@ -802,7 +804,12 @@ export function resolveOptionValue(def: CustomFieldDef, raw: string): string {
   if (!n) return ''
   const ns = def.key === 'importance' ? 'importance' : def.key === 'type' ? 'type' : def.key === 'statusId' ? 'status' : `opt.${def.key}`
   for (const { label, value } of optionPairs(def)) {
-    const spellings = [value, label, translate('en', `${ns}.${label}`, undefined, label), translate('ar', `${ns}.${label}`, undefined, label)]
+    const spellings = [
+      value, label,
+      def.optionLabels?.[value]?.en ?? '', def.optionLabels?.[value]?.ar ?? '',
+      translate('en', `${ns}.${label}`, undefined, label),
+      translate('ar', `${ns}.${label}`, undefined, label),
+    ]
     if (def.key === 'statusId') spellings.push(translate('ar', `status.${value}`, undefined, label))
     if (spellings.some((x) => normKey(x) === n)) return value
   }

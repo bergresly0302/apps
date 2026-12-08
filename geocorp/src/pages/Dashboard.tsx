@@ -15,7 +15,7 @@ import { useDevicePrefs, setDevicePrefs } from '../lib/devicePrefs'
 import { downloadTable } from '../lib/recordActions'
 import { ExportMenu } from '../components/ExportMenu'
 import { growthSeries } from '../lib/dashboardStats'
-import { liveStatusDefinitions } from '../lib/customFields'
+import { liveStatusDefinitions, fieldOptionLabel } from '../lib/customFields'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { useT, currentLang } from '../lib/i18n'
 import { localizeMessage } from '../lib/messages'
@@ -63,14 +63,14 @@ export function Dashboard() {
       if (k) counts.set(k, (counts.get(k) ?? 0) + 1)
     }
     return [...counts.entries()]
-      .map(([k, n]) => ({ key: k, value: n, label: t(`importance.${k}`, k), color: COLORS[k] ?? hashHue(k) }))
+      .map(([k, n]) => ({ key: k, value: n, label: fieldOptionLabel(fieldDefs, 'importance', k, t), color: COLORS[k] ?? hashHue(k) }))
       .sort((a, b) => {
         const ia = ORDER.indexOf(a.key)
         const ib = ORDER.indexOf(b.key)
         return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || b.value - a.value
       })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active])
+  }, [active, fieldDefs, t])
 
   const typeRows = useMemo(() => {
     const COLORS: Record<string, string> = { Customer: '#2dd4bf', Partner: '#60a5fa', Supplier: '#a78bfa' }
@@ -80,10 +80,10 @@ export function Dashboard() {
       if (k) counts.set(k, (counts.get(k) ?? 0) + 1)
     }
     return [...counts.entries()]
-      .map(([k, n]) => ({ key: k, value: n, label: t(`type.${k}`, k), color: COLORS[k] ?? hashHue(k) }))
+      .map(([k, n]) => ({ key: k, value: n, label: fieldOptionLabel(fieldDefs, 'type', k, t), color: COLORS[k] ?? hashHue(k) }))
       .sort((a, b) => b.value - a.value)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active])
+  }, [active, fieldDefs, t])
 
   const statusRows = useMemo(
     () => stats.byStatus.map((s, i) => ({

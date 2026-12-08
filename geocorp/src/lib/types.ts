@@ -11,6 +11,8 @@ export interface Category {
   icon: IconName;
   count: number;
   description: string;
+  /** Optional language-specific display labels; category id remains the stable value. */
+  labels?: Partial<Record<'en' | 'ar', string>>;
 }
 
 export interface StatusDef {

@@ -412,8 +412,8 @@ interface Store {
   /** Remove every shipped sample company (archived ones too). Returns what was removed, for Undo. */
   deleteSampleData: () => Company[]
   categories: Category[]
-  addCategory: (draft: { name: string; description?: string; color: string; icon: Category['icon'] }) => Category
-  updateCategory: (id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon'>>) => void
+  addCategory: (draft: { name: string; description?: string; color: string; icon: Category['icon']; labels?: Category['labels'] }) => Category
+  updateCategory: (id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon' | 'labels'>>) => void
   /** Returns false (and changes nothing) while any record references the category. */
   removeCategory: (id: string) => boolean
   pendingCount: number
@@ -438,7 +438,7 @@ interface Store {
   addField: (draft: FieldDraft) => CustomFieldDef
   updateField: (id: string, patch: Partial<CustomFieldDef>) => void
   /** Rename configured choice labels, preserving stable status IDs and migrating record values. */
-  updateFieldOptions: (id: string, options: string[], renames: Record<string, string>) => void
+  updateFieldOptions: (id: string, options: string[], renames: Record<string, string>, localizedLabels: Record<string, Partial<Record<'en' | 'ar', string>>>) => void
   removeField: (id: string) => void
   reorderField: (id: string, delta: number) => void
   addOption: (fieldId: string, option: string) => void
@@ -836,7 +836,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const knownCategoryIds = useMemo(() => new Set(categoryList.map((c) => c.id)), [categoryList])
 
-  const addCategory = useCallback((draft: { name: string; description?: string; color: string; icon: Category['icon'] }): Category => {
+  const addCategory = useCallback((draft: { name: string; description?: string; color: string; icon: Category['icon']; labels?: Category['labels'] }): Category => {
     const name = draft.name.trim()
     const cat: Category = {
       id: `cat-${Date.now().toString(36)}`,
@@ -845,6 +845,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       color: draft.color,
       icon: draft.icon,
       count: 0,
+      ...(draft.labels ? { labels: { ...draft.labels } } : {}),
     }
     registerCategoryId(cat.id)
     markCategoryCustomized(cat.id)
@@ -852,8 +853,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return cat
   }, [])
 
-  const updateCategory = useCallback((id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon'>>) => {
-    if (patch.name !== undefined || patch.description !== undefined) markCategoryCustomized(id)
+  const updateCategory = useCallback((id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon' | 'labels'>>) => {
+    if (patch.name !== undefined || patch.description !== undefined || patch.labels !== undefined) markCategoryCustomized(id)
     setCategoryList((l) => l.map((c) => (c.id === id ? { ...c, ...patch, id: c.id } : c)))
   }, [])
 
@@ -1119,7 +1120,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setFieldDefs((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch, id: d.id, builtin: d.builtin } : d)))
   }, [])
 
-  const updateFieldOptions = useCallback((id: string, options: string[], renames: Record<string, string>) => {
+  const updateFieldOptions = useCallback((id: string, options: string[], renames: Record<string, string>, localizedLabels: Record<string, Partial<Record<'en' | 'ar', string>>>) => {
     const currentDef = fieldDefs.find((def) => def.id === id)
     if (!currentDef) return
     const optionValues = { ...(currentDef.optionValues ?? {}) }
@@ -1140,10 +1141,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       Object.values(optionValues).forEach(registerStatusId)
     }
+    const optionLabels: NonNullable<CustomFieldDef['optionLabels']> = {}
+    for (const label of options) {
+      const storedValue = currentDef.key === 'statusId' ? optionValues[label] ?? label : label
+      const translations = localizedLabels[label] ?? {}
+      if (translations.en?.trim() || translations.ar?.trim()) {
+        optionLabels[storedValue] = {
+          ...(translations.en?.trim() ? { en: translations.en.trim() } : {}),
+          ...(translations.ar?.trim() ? { ar: translations.ar.trim() } : {}),
+        }
+      }
+    }
     setFieldDefs((prev) => prev.map((def) => def.id === id ? {
       ...def,
       options,
       optionValues: Object.keys(optionValues).length ? optionValues : undefined,
+      optionLabels: Object.keys(optionLabels).length ? optionLabels : undefined,
     } : def))
     if (currentDef.key === 'statusId' || !Object.keys(renames).length) return
     setCompanies((prev) => prev.map((company) => {

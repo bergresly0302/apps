@@ -3,14 +3,20 @@
  * Run with: npx tsx scripts/test-field-defaults.ts
  */
 import assert from 'node:assert'
+import { loadLanguage } from '../src/lib/i18n'
+import { categoryLabelForLanguage } from '../src/lib/categoryLabels'
+import { SEED_FIELD_DEFS } from '../src/lib/customFields'
 import {
   defaultFromDef,
   defaultToStored,
   makeField,
   liveStatusDefinitions,
   statusChoices,
+  localizedOptionLabel,
   type FieldDraft,
 } from '../src/lib/customFields'
+
+await loadLanguage('ar')
 
 let passed = 0
 const ok = (label: string, fn: () => void) => {
@@ -67,4 +73,16 @@ ok('renamed configured statuses preserve ids and surface live labels across cons
   ])
 })
 
-console.log(`\nPASS field defaults and live taxonomy: ${passed} checks`)
+ok('language-specific taxonomy labels resolve without changing stored option values', () => {
+  const typeDef = SEED_FIELD_DEFS.find((def) => def.key === 'type')!
+  assert.equal(localizedOptionLabel(typeDef, 'Customer', 'en'), 'Client')
+  assert.equal(localizedOptionLabel(typeDef, 'Customer', 'ar'), 'عميل')
+  const edited = { ...typeDef, optionLabels: { Customer: { en: 'Account', ar: 'حساب' } } }
+  assert.equal(localizedOptionLabel(edited, 'Customer', 'en'), 'Account')
+  assert.equal(localizedOptionLabel(edited, 'Customer', 'ar'), 'حساب')
+  const category = { id: 'manufacturing', name: 'Manufacturing', labels: { en: 'Production', ar: 'التصنيع' } }
+  assert.equal(categoryLabelForLanguage(category, 'en'), 'Production')
+  assert.equal(categoryLabelForLanguage(category, 'ar'), 'التصنيع')
+})
+
+console.log(`\nPASS field defaults and localized taxonomy: ${passed} checks`)

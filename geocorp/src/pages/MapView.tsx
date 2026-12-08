@@ -21,7 +21,7 @@ import { useT } from '../lib/i18n'
 import { categoryLabel } from '../lib/categoryLabels'
 import { money, relative } from '../lib/format'
 import { statuses } from '../lib/seed'
-import { statusChoices, selectOptionsFor, liveStatusDefinitions, readField, optionPairs } from '../lib/customFields'
+import { statusChoices, selectOptionsFor, liveStatusDefinitions, readField, optionPairs, fieldOptionLabel } from '../lib/customFields'
 import type { Company } from '../lib/types'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { ErrorBoundary } from '../components/ui/ErrorBoundary'
@@ -277,7 +277,7 @@ export function MapView() {
               aria-label={t('io.attrImportance', 'Importance')}
             >
               <option value="all">{t('filter.allImportance', 'All importance')}</option>
-              {importanceOptions.map((v) => <option key={v} value={v}>{t(`importance.${v}`, v)}</option>)}
+              {importanceOptions.map((v) => <option key={v} value={v}>{fieldOptionLabel(fieldDefs, 'importance', v, t)}</option>)}
             </select>
             <select
               className="select select--sm"
@@ -286,7 +286,7 @@ export function MapView() {
               aria-label={t('io.attrType', 'Type')}
             >
               <option value="all">{t('filter.allType', 'All types')}</option>
-              {typeOptions.map((v) => <option key={v} value={v}>{t(`type.${v}`, v)}</option>)}
+              {typeOptions.map((v) => <option key={v} value={v}>{fieldOptionLabel(fieldDefs, 'type', v, t)}</option>)}
             </select>
             <select
               className="select select--sm"

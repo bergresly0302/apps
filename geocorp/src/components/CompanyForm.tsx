@@ -336,8 +336,8 @@ export function CompanyForm({
   }).length
   const pct = requiredDefs.length ? Math.round((filled / requiredDefs.length) * 100) : 100
 
-  const saveOptions = (def: CustomFieldDef, options: string[], renames: Record<string, string>) => {
-    updateFieldOptions(def.id, options, renames)
+  const saveOptions = (def: CustomFieldDef, options: string[], renames: Record<string, string>, localizedLabels: Record<string, Partial<Record<'en' | 'ar', string>>>) => {
+    updateFieldOptions(def.id, options, renames, localizedLabels)
   }
 
   const renderField = (def: CustomFieldDef) => {
@@ -623,7 +623,7 @@ export function CompanyForm({
           <ManageOptionsDialog
             def={managingField}
             onClose={() => setManagingField(null)}
-            onSave={(options, renames) => saveOptions(managingField, options, renames)}
+            onSave={(options, renames, localizedLabels) => saveOptions(managingField, options, renames, localizedLabels)}
           />
         )}
 

@@ -18,6 +18,7 @@ import type { Company, Category, StatusDef } from '../../lib/types'
 import { formatCoord } from '../../lib/normalize'
 import { PhotoManager } from '../PhotoManager'
 import { currentLang, useT } from '../../lib/i18n'
+import { categoryLabel } from '../../lib/categoryLabels'
 
 /**
  * Right-hand company details panel.
@@ -78,7 +79,7 @@ export function DetailsPanel({
           {company.name.charAt(0).toUpperCase()}
         </span>
         <div className="grow">
-          <span className="badge badge--accent" style={{ fontSize: 10 }}>{category?.name}</span>
+          <span className="badge badge--accent" style={{ fontSize: 10 }}>{categoryLabel(t, category)}</span>
           <h2 className="details-panel__title">{company.name}</h2>
         </div>
         <IconButton name="x" label={t('details.close')} onClick={onClose} />

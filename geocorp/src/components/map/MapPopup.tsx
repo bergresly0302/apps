@@ -6,6 +6,7 @@ import type { Company, Category, StatusDef } from '../../lib/types'
 import { formatCoord } from '../../lib/normalize'
 import { ErrorBoundary } from '../ui/ErrorBoundary'
 import { useT } from '../../lib/i18n'
+import { categoryLabel } from '../../lib/categoryLabels'
 
 /**
  * Persistent, marker-anchored popup.
@@ -109,7 +110,7 @@ export function MapPopup({
         <div style={{ minWidth: 0 }}>
           <div className="map-popup__name">{company.name}</div>
           <div className="row" style={{ gap: 5, marginTop: 4, flexWrap: 'wrap' }}>
-            <span className="badge badge--accent" style={{ fontSize: 10 }}>{category?.name}</span>
+            <span className="badge badge--accent" style={{ fontSize: 10 }}>{categoryLabel(t, category)}</span>
             {status && <span className="badge badge--neutral" style={{ fontSize: 10 }}>{status.name}</span>}
           </div>
         </div>

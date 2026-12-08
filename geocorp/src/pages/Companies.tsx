@@ -17,8 +17,9 @@ import { useT } from '../lib/i18n'
 import { categoryLabel } from '../lib/categoryLabels'
 import { money, relative } from '../lib/format'
 import { statuses } from '../lib/seed'
-import { statusChoices, selectOptionsFor, readField, optionPairs, liveStatusDefinitions } from '../lib/customFields'
-import type { Company } from '../lib/types'
+import { statusChoices, selectOptionsFor, readField, optionPairs, liveStatusDefinitions, fieldOptionLabel } from '../lib/customFields'
+import type { Category, Company } from '../lib/types'
+import type { CustomFieldDef } from '../lib/customFields'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 
 const COLUMNS_KEY = 'geocorp.companies.columns.v1'
@@ -111,7 +112,7 @@ function columnLabel(t: (k: string, f?: string) => string, key: ColumnKey): stri
 }
 
 /** Display value for one export field of a record — mirrors what export shows, localized. */
-function detailValue(key: string, c: Company): string {
+function detailValue(key: string, c: Company, defs: CustomFieldDef[] = [], categories: Category[] = [], t: (key: string, fallback?: string) => string = (_key, fallback) => fallback ?? ''): string {
   const def = EXPORT_FIELDS.find((f) => f.key === key)
   if (!def) return '—'
   if (key === 'password') return c.password ? '••••••••' : '—'
@@ -124,6 +125,10 @@ function detailValue(key: string, c: Company): string {
     case 'createdAt': return dateTime(c.createdAt)
     case 'updatedAt': return dateTime(c.updatedAt)
     case 'logo': return c.logo?.src ? (c.logo.caption || c.logo.name) : '—'
+    case 'categoryId': return categoryLabel(t, categories.find((category) => category.id === c.categoryId)) || '—'
+    case 'statusId': return statusChoices(defs, statuses, t).find((status) => status.id === c.statusId)?.label ?? '—'
+    case 'importance': return c.importance ? fieldOptionLabel(defs, 'importance', c.importance, t) : '—'
+    case 'type': return c.type ? fieldOptionLabel(defs, 'type', c.type, t) : '—'
     default: {
       const value = def.read(c)
       const text = value === null || value === undefined ? '' : String(value)
@@ -223,7 +228,7 @@ export function Companies() {
         )
       }
       default: {
-        const value = detailValue(key, c)
+        const value = detailValue(key, c, fieldDefs, categories, t)
         return <td key={key} className="cell-meta t-muted t-truncate cell-hide" style={{ maxWidth: 200 }} title={value}>{value}</td>
       }
     }
@@ -387,11 +392,11 @@ export function Companies() {
           </select>
           <select className="select select--sm" value={importance} onChange={(e) => setImportance(e.target.value)} aria-label={t('io.attrImportance', 'Importance')} style={{ width: 'auto' }}>
             <option value="all">{t('filter.allImportance', 'All importance')}</option>
-            {importanceOptions.map((v) => <option key={v} value={v}>{t(`importance.${v}`, v)}</option>)}
+            {importanceOptions.map((v) => <option key={v} value={v}>{fieldOptionLabel(fieldDefs, 'importance', v, t)}</option>)}
           </select>
           <select className="select select--sm" value={type} onChange={(e) => setType(e.target.value)} aria-label={t('io.attrType', 'Type')} style={{ width: 'auto' }}>
             <option value="all">{t('filter.allType', 'All types')}</option>
-            {typeOptions.map((v) => <option key={v} value={v}>{t(`type.${v}`, v)}</option>)}
+            {typeOptions.map((v) => <option key={v} value={v}>{fieldOptionLabel(fieldDefs, 'type', v, t)}</option>)}
           </select>
           <select className="select select--sm" value={createdBy} onChange={(e) => setCreatedBy(e.target.value)} aria-label={t('list.createdByFilter', 'Created by')} style={{ width: 'auto' }}>
             <option value="all">{t('list.allCreators', 'All creators')}</option>
@@ -618,7 +623,7 @@ export function Companies() {
                             </div>
                             <dl className="registry-detail__grid">
                               {EXPORT_FIELDS.map((f) => {
-                                const value = detailValue(f.key, c)
+                                const value = detailValue(f.key, c, fieldDefs, categories, t)
                                 return (
                                   <div key={f.key} className="registry-detail__item">
                                     <dt>{t(`export.col.${f.key}`, f.label)}</dt>

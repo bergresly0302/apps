@@ -13,6 +13,7 @@
  * deleted, so no existing record silently loses a value.
  */
 import type { AttachedFile, Company, StatusDef } from './types'
+import { currentLang, translate, type Lang } from './i18n'
 
 export type CustomFieldType =
   | 'short_text' | 'long_text' | 'integer' | 'decimal' | 'currency' | 'percentage'
@@ -82,6 +83,8 @@ export interface CustomFieldDef {
   options?: string[]
   /** Optional label → stored-value map for options backed by an id (status). */
   optionValues?: Record<string, string>
+  /** Display label overrides keyed by stored option value and interface language. */
+  optionLabels?: Record<string, Partial<Record<Lang, string>>>
   required?: boolean
   help?: string
   /** Spec placeholder shown inside the control (translated via `ph.<key>`). */
@@ -551,7 +554,24 @@ export function selectOptionsFor(defs: CustomFieldDef[], key: string): string[] 
   return def?.options?.length ? [...def.options] : null
 }
 
-/** Status choices for filters: value = stored id, label = the live option label. */
+/** Labels for a configured option in a particular interface language. */
+export function localizedOptionLabel(def: CustomFieldDef, value: string, lang: Lang): string {
+  const explicit = def.optionLabels?.[value]?.[lang]
+  if (explicit?.trim()) return explicit.trim()
+  const pair = optionPairs(def).find((option) => option.value === value)
+  const label = pair?.label ?? value
+  const key = def.key === 'statusId' ? `status.${value}`
+    : def.key === 'importance' || def.key === 'type' ? `${def.key}.${label}`
+      : `opt.${def.key}.${label}`
+  const translated = translate(lang, key, undefined, label)
+  if (def.key === 'statusId') {
+    const canonicalEnglish = translate('en', key, undefined, label)
+    return label === canonicalEnglish ? translated : label
+  }
+  return translated
+}
+
+/** Status choices for filters: value = stored id, label = the live localized option label. */
 export function statusChoices(
   defs: CustomFieldDef[],
   fallback: { id: string; name: string }[],
@@ -562,18 +582,18 @@ export function statusChoices(
     const byLabel = def.optionValues ?? {}
     const seen = new Set<string>()
     const pairs: { id: string; label: string }[] = []
-    for (const label of def.options) {
-      const id = byLabel[label] ?? label.toLowerCase().replace(/\s+/g, '-')
+    for (const option of def.options) {
+      const id = byLabel[option] ?? option.toLowerCase().replace(/\s+/g, '-')
       if (seen.has(id)) continue
       seen.add(id)
-      /* Canonical labels translate (Active → نشطة…); user-renamed options
-         render exactly as typed — the same rule categories follow. */
-      const canonical = fallback.find((s) => s.id === id)?.name
-      pairs.push({ id, label: label === canonical ? t(`status.${id}`, label) : label })
+      const explicit = def.optionLabels?.[id]?.[currentLang()]
+      const canonical = fallback.find((status) => status.id === id)?.name
+      const label = explicit?.trim() || (option === canonical ? t(`status.${id}`, option) : option)
+      pairs.push({ id, label })
     }
     if (pairs.length) return pairs
   }
-  return fallback.map((s) => ({ id: s.id, label: t(`status.${s.id}`, s.name) }))
+  return fallback.map((status) => ({ id: status.id, label: t(`status.${status.id}`, status.name) }))
 }
 
 /** Live status definitions for badges/charts/maps; field options are canonical. */
@@ -594,17 +614,37 @@ export function liveStatusDefinitions(
    typed themselves show exactly as typed (the category rule). */
 export function optionDisplayLabel(
   t: (key: string, fallback: string) => string,
-  def: Pick<CustomFieldDef, 'key'>,
+  def: Pick<CustomFieldDef, 'key' | 'optionLabels' | 'options' | 'optionValues'>,
   label: string,
   value?: string,
 ): string {
+  const identity = value ?? label
+  const override = def.optionLabels?.[identity]?.[currentLang()]
+  if (override?.trim()) return override.trim()
   switch (def.key) {
     case 'importance': return t(`importance.${label}`, label)
     case 'type': return t(`type.${label}`, label)
-    case 'statusId': return t(`status.${value ?? label}`, label)
+    case 'statusId': {
+      const key = `status.${identity}`
+      const canonical = translate('en', key, undefined, label)
+      return label === canonical ? t(key, label) : label
+    }
     /* Built-in option lists (asset class, data confidence…) translate via
        `opt.<field>.<option>`; options the user added have no key and show
        exactly as typed. */
     default: return t(`opt.${def.key}.${label}`, label)
   }
+}
+
+/** Resolve a configured classification label from its shared field definition. */
+export function fieldOptionLabel(
+  defs: CustomFieldDef[],
+  key: string,
+  value: string,
+  t: (key: string, fallback: string) => string,
+): string {
+  const def = defs.find((item) => item.key === key)
+  if (!def) return t(`${key}.${value}`, value)
+  const pair = optionPairs(def).find((option) => option.value === value)
+  return optionDisplayLabel(t, def, pair?.label ?? value, value)
 }

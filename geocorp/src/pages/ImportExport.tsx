@@ -32,7 +32,7 @@ import { SampleDataCard } from '../components/SampleData'
 import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
-import { statusChoices, selectOptionsFor, readField, optionPairs } from '../lib/customFields'
+import { statusChoices, selectOptionsFor, readField, optionPairs, fieldOptionLabel } from '../lib/customFields'
 
 type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
 
@@ -104,25 +104,27 @@ const FORMATS: { id: ExportFormat; label: string; icon: FormatIcon }[] = [
 ]
 
 /** Resolve a category reference (id, English name or localized name) to a known category id. */
-const makeCategoryResolver = (categories: { id: string; name: string }[]) => (raw: string) => {
+const makeCategoryResolver = (categories: { id: string; name: string; labels?: Partial<Record<Lang, string>> }[]) => (raw: string) => {
   const n = normKey(raw || '')
   if (!n) return 'technology'
   const direct = categories.find((c) => normKey(c.id) === n)
   if (direct) return direct.id
   const byName = categories.find((c) =>
     normKey(c.name) === n
+    || LANGS.some((lang) => normKey(c.labels?.[lang.id] ?? '') === n)
     || (!isCategoryCustomized(c.id) && LANGS.some((l) => normKey(translate(l.id as Lang, `cat.${c.id}`, undefined, c.name)) === n)),
   )
   return byName?.id ?? 'technology'
 }
 
-const makeStatusResolver = (statuses: { id: string; name: string }[]) => (raw: string) => {
+const makeStatusResolver = (statuses: { id: string; name: string; labels?: Partial<Record<Lang, string>> }[]) => (raw: string) => {
   const n = normKey(raw || '')
   if (!n) return 'active'
   const direct = statuses.find((s) => normKey(s.id) === n)
   if (direct) return direct.id
   const byName = statuses.find((s) =>
     normKey(s.name) === n
+    || LANGS.some((lang) => normKey(s.labels?.[lang.id] ?? '') === n)
     || LANGS.some((l) => normKey(translate(l.id as Lang, `status.${s.id}`, undefined, s.name)) === n),
   )
   return byName?.id ?? 'active'
@@ -452,7 +454,12 @@ export function ImportExport() {
     let updated = 0
     try {
     const resolveCategory = makeCategoryResolver(categories.length ? categories : seedCategories)
-    const resolveStatus = makeStatusResolver(statusChoices(fieldDefs, seedStatuses, t).map((status) => ({ id: status.id, name: status.label })))
+    const statusField = fieldDefs.find((def) => def.key === 'statusId')
+    const resolveStatus = makeStatusResolver(statusChoices(fieldDefs, seedStatuses, t).map((status) => ({
+      id: status.id,
+      name: status.label,
+      labels: statusField?.optionLabels?.[status.id],
+    })))
     for (const { record } of validRows) {
       const refId = (record.id ?? '').trim()
       const existing = (refId ? companies.find((c) => c.id === refId) : undefined)
@@ -1055,13 +1062,13 @@ export function ImportExport() {
                       />
                       <ChipGroup
                         label={t('io.attrImportance')}
-                        options={importanceOptions.map((v) => ({ value: v, label: t(`importance.${v}`, v) }))}
+                        options={importanceOptions.map((v) => ({ value: v, label: fieldOptionLabel(fieldDefs, 'importance', v, t) }))}
                         selected={attrImportance}
                         onToggle={(v) => setAttrImportance((prev) => toggleValue(prev, v))}
                       />
                       <ChipGroup
                         label={t('io.attrType')}
-                        options={typeOptions.map((v) => ({ value: v, label: t(`type.${v}`, v) }))}
+                        options={typeOptions.map((v) => ({ value: v, label: fieldOptionLabel(fieldDefs, 'type', v, t) }))}
                         selected={attrTypes}
                         onToggle={(v) => setAttrTypes((prev) => toggleValue(prev, v))}
                       />
