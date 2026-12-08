@@ -32,6 +32,8 @@ const EXPORT_FORMAT_CHOICES: { id: ExportFormat; label: string; icon: 'file' | '
   { id: 'geojson', label: 'GeoJSON', icon: 'map' },
   { id: 'kml', label: 'KML', icon: 'compass' },
   { id: 'kmz', label: 'KMZ', icon: 'layers' },
+  { id: 'docx', label: 'export.wordFormat', icon: 'file' },
+  { id: 'pptx', label: 'export.powerpointFormat', icon: 'list' },
   { id: 'zip', label: 'ZIP (archive)', icon: 'archive' },
 ]
 
@@ -449,7 +451,7 @@ export function Companies() {
                   {EXPORT_FORMAT_CHOICES.map((f) => (
                     <button key={f.id} className="menu__item" onClick={() => { close(); startExport(f.id) }}>
                       <Icon name={f.icon} size={14} />
-                      <span className="flex-1">{f.label}</span>
+                      <span className="flex-1">{f.label.startsWith('export.') ? t(f.label, f.label) : f.label}</span>
                     </button>
                   ))}
                 </>

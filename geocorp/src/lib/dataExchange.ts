@@ -10,8 +10,9 @@ import { toCsv, parseCsv, toXlsx, parseXlsx } from './spreadsheet'
 import { createZip, readZip, entryToDataUrl } from './zip'
 import { formatFieldValue, optionPairs, readField, type CustomFieldDef } from './customFields'
 import { loadLanguage, currentLang, translate } from './i18n'
+import { toDocx, toPptx } from './officeExport'
 
-export type ExportFormat = 'csv' | 'xlsx' | 'json' | 'geojson' | 'kml' | 'kmz' | 'zip'
+export type ExportFormat = 'csv' | 'xlsx' | 'json' | 'geojson' | 'kml' | 'kmz' | 'docx' | 'pptx' | 'zip'
 
 /** Translate a key for the app's current language (English fallback). */
 const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
@@ -164,7 +165,7 @@ export interface ExportOptions {
 }
 
 /** Every data file ZIP can carry — the picker offers exactly these. */
-export const ZIP_PARTS: ExportFormat[] = ['csv', 'xlsx', 'json', 'geojson', 'kml', 'kmz']
+export const ZIP_PARTS: ExportFormat[] = ['csv', 'xlsx', 'json', 'geojson', 'kml', 'kmz', 'docx', 'pptx']
 
 /* ------------------------------- Building -------------------------------- */
 /**
@@ -191,7 +192,7 @@ function tableRows(companies: Company[], options: ExportOptions, defs: CustomFie
      customFields, so a column for it would be an empty "—" on every row. */
   const custom = options.includeCustomFields ? exportableDefs(defs).filter((d) => d.target === 'custom' && d.id !== 'cf-photos') : []
   const hasImages = Boolean(imagePlan && (Object.values(imagePlan.refs).some((list) => list.length > 0) || Object.keys(imagePlan.logoPaths).length > 0))
-  const attachments = options.includePhotos && imagePlan && hasImages ? { index: fields.length + (options.includeCustomFields ? 1 : 0) + custom.length, plan: imagePlan as ImagePlan } : null
+  const attachments = options.format !== 'docx' && options.format !== 'pptx' && options.includePhotos && imagePlan && hasImages ? { index: fields.length + (options.includeCustomFields ? 1 : 0) + custom.length, plan: imagePlan as ImagePlan } : null
   const header = [
     ...fields.map((f) => colLabel(f.key, f.label)),
     ...(options.includeCustomFields ? [tx('export.customFieldsCol', 'Custom fields')] : []),
@@ -569,6 +570,16 @@ export async function buildExport(
     : { entries: [], refs: {} as Record<string, { path: string; caption?: string; primary?: boolean }[]>, logoPaths: {}, totalImages: 0 }
 
   const { rows } = tableRows(companies, options, defs, imagePlan)
+  /* Office reports are native editable files, generated from the same filtered rows
+     and selected field catalogue as CSV/XLSX/JSON/GIS exports. The primary company
+     image is embedded in each report when photo export is enabled. */
+  const primaryImages = options.includePhotos ? companies.map((company) => {
+    const path = imagePlan.logoPaths[company.id]
+    const entry = path && /\.(png|gif|bmp|tiff?|jpe?g)$/i.test(path) ? imagePlan.entries.find((candidate) => candidate.name === path) : undefined
+    return entry ? { name: path!, data: entry.data } : null
+  }) : []
+  if (options.format === 'docx') return { blob: toDocx(rows, tx('export.officeTitle', 'GeoCorp company report'), primaryImages), filename: `${base}.docx` }
+  if (options.format === 'pptx') return { blob: toPptx(rows, tx('export.officeTitle', 'GeoCorp company report'), primaryImages), filename: `${base}.pptx` }
   const attachmentsCol = options.includePhotos && withImages ? rows[0].length - 1 : -1
   const attachmentsTarget = (c: Company): string | null =>
     imagePlan.logoPaths[c.id]
@@ -613,6 +624,8 @@ export async function buildExport(
     if (parts.includes('json')) entries.push({ name: `${base}.json`, data: encoder.encode(jsonText) })
     if (parts.includes('geojson')) entries.push({ name: `${base}.geojson`, data: encoder.encode(geojsonText) })
     if (parts.includes('kml')) entries.push({ name: `${base}.kml`, data: encoder.encode(kmlText) })
+    if (parts.includes('docx')) entries.push({ name: `${base}.docx`, data: new Uint8Array(await toDocx(rows, tx('export.officeTitle', 'GeoCorp company report')).arrayBuffer()) })
+    if (parts.includes('pptx')) entries.push({ name: `${base}.pptx`, data: new Uint8Array(await toPptx(rows, tx('export.officeTitle', 'GeoCorp company report')).arrayBuffer()) })
     /* KMZ is the KML-native container: a ZIP whose single inner file is the KML. */
     if (parts.includes('kmz')) {
       const kmzBlob = createZip([{ name: `${base}.kml`, data: encoder.encode(kmlText) }])

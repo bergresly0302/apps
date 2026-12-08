@@ -61,14 +61,14 @@ const ROUTES = [
 
 /* Words that are legitimately Latin in an Arabic UI: brands, formats, units. */
 const ALLOWED = new Set([
-  'GeoCorp', 'GIS', 'MBTiles', 'PMTiles', 'GeoPackage', 'GeoJSON', 'TopoJSON', 'KML', 'KMZ', 'GPX', 'CSV', 'XLSX', 'JSON', 'ZIP', 'PDF',
+  'GeoCorp', 'GIS', 'MBTiles', 'PMTiles', 'GeoPackage', 'GeoJSON', 'TopoJSON', 'KML', 'KMZ', 'GPX', 'CSV', 'XLSX', 'DOCX', 'PPTX', 'JSON', 'ZIP', 'PDF',
   'PNG', 'JPEG', 'JPG', 'WebP', 'GIF', 'SQLite', 'WGS84', 'EPSG', 'IPv4', 'IPv6', 'URL', 'HTTP', 'HTTPS', 'API', 'XYZ', 'TMS', 'OSM',
   'OpenStreetMap', 'OpenTopoMap', 'NASA', 'GIBS', 'Esri', 'Shapefile', 'shp', 'zip', 'mbtiles', 'pmtiles', 'gpkg', 'geojson', 'json',
-  'csv', 'xlsx', 'kml', 'kmz', 'gpx', 'npm', 'run', 'dev', 'preview', 'Ctrl', 'Shift', 'Alt', 'Esc', 'Enter', 'Tab', 'PWA', 'EUR', 'USD',
+  'csv', 'xlsx', 'docx', 'pptx', 'kml', 'kmz', 'gpx', 'npm', 'run', 'dev', 'preview', 'Ctrl', 'Shift', 'Alt', 'Esc', 'Enter', 'Tab', 'PWA', 'EUR', 'USD',
   'IP', 'ID', 'UTC', 'GB', 'MB', 'KB', 'Wi', 'Fi', 'SSO', 'MFA', 'RTL', 'LTR', 'Plex', 'IBM', 'Sans', 'Arabic', 'English', 'Mono',
   'Leaflet', 'MapLibre', 'Mercator', 'Web', 'sql', 'wasm', 'www', 'com', 'https', 'http', 'example', 'acme', 'holding', 'demo1234',
   'Brave', 'Chrome', 'Edge', 'Firefox', 'Safari', 'macOS', 'Windows', 'Linux', 'Android', 'iOS', 'iPhone', 'iPad', 'Excel', 'Google', 'Earth',
-  'Natural', 'React', 'TypeScript', 'rem', 'VIIRS', 'SNPP', 'CorrectedReflectance', 'TrueColor', 'CC-BY-SA', 'BY', 'SA', 'geofabrik', 'de',
+  'Natural', 'React', 'TypeScript', 'Word', 'PowerPoint', 'rem', 'VIIRS', 'SNPP', 'CorrectedReflectance', 'TrueColor', 'CC-BY-SA', 'BY', 'SA', 'geofabrik', 'de',
   'MacBook', 'Pro', 'Surface', 'Tauri', 'IndexedDB', 'Vite', 'Node', 'localhost', 'Network', 'git', 'pull', 'install', 'build',
   /* attribution lines are licence text and stay verbatim */
   'contributors', 'public', 'domain',

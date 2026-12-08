@@ -32,7 +32,7 @@ npm run typecheck  # tsc --noEmit
 | `/forms` | Form library | E-7 | Field catalogue, version history with rollback |
 | `/form-builder` | Form builder | E-8 | 30 field types in 8 groups, sections, reordering, inspector, device preview, publish + revert; library scrolls independently |
 | `/map-data` | Offline maps | E-9 | Install/remove map packages with live progress |
-| `/import-export` | Import & export | E-10 | 4-stage import pipeline, column mapping, row-level validation, GeoJSON/CSV/XLSX/PDF export |
+| `/import-export` | Import & export | E-10 | 4-stage import pipeline, column mapping, row-level validation, CSV/XLSX/JSON/GeoJSON/KML/KMZ/ZIP plus editable DOCX/PPTX reports |
 | `/sync` | Sync centre | E-11 | Queue, conflict resolution, history, simulated connectivity |
 | `/users` | Users & roles | E-12 | Invites, role changes, suspend/remove, 5-role permission matrix |
 | `/backup` | Backup & restore | E-13 | Manual and scheduled backups with verification |
@@ -175,8 +175,9 @@ OOXML codecs (`lib/spreadsheet.ts`), and one field table that drives every forma
 
 | Requirement | Implementation |
 |---|---|
-| CSV · XLSX · JSON · GeoJSON · KML · KMZ · ZIP | all seven, plus a field picker (24 columns, grouped) and custom-field toggle |
-| Export all / selected / filtered | Scope control, plus time-of-addition (today / 7 / 30 days / date range) and Category / Importance / Type / Status chip filters |
+| CSV · XLSX · JSON · GeoJSON · KML · KMZ · DOCX · PPTX · ZIP | all formats share the same export field table; Word and PowerPoint reports are editable OOXML documents with embedded primary company images |
+| Export all / selected / filtered | Scope control, date-added windows (today / last 7 / last 30 days / custom range), Category / Importance / Type / Status, and additional configured choice-field filters |
+| Consistent filtering | One filtered record set feeds every output format, including each format inside ZIP archives; document and spreadsheet reports use the same selected fields and primary-image selection |
 | Choose destination | Browser download, filename stamped with the date |
 | Include/exclude fields | Per-field and per-group checkboxes |
 | Export images and attachments | ZIP archives carry the full set under `All_images/<name>/` (naming on) or `images/library/` (naming off) with `manifest.json`, each primary under `images/`, plus a documents manifest and README; XLSX cells hyperlink to each record's primary image |

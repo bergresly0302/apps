@@ -32,7 +32,7 @@ import { SampleDataCard } from '../components/SampleData'
 import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
-import { statusChoices, selectOptionsFor } from '../lib/customFields'
+import { statusChoices, selectOptionsFor, readField, optionPairs } from '../lib/customFields'
 
 type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
 
@@ -98,6 +98,8 @@ const FORMATS: { id: ExportFormat; label: string; icon: FormatIcon }[] = [
   { id: 'geojson', label: 'GeoJSON', icon: 'map' },
   { id: 'kml', label: 'KML', icon: 'compass' },
   { id: 'kmz', label: 'KMZ', icon: 'layers' },
+  { id: 'docx', label: 'export.wordFormat', icon: 'file' },
+  { id: 'pptx', label: 'export.powerpointFormat', icon: 'list' },
   { id: 'zip', label: 'ZIP', icon: 'archive' },
 ]
 
@@ -253,6 +255,7 @@ export function ImportExport() {
   const [attrImportance, setAttrImportance] = useState<string[]>([])
   const [attrTypes, setAttrTypes] = useState<string[]>([])
   const [attrStatuses, setAttrStatuses] = useState<string[]>([])
+  const [dynamicFilters, setDynamicFilters] = useState<Record<string, string[]>>({})
 
   /* Property filters follow the live field definitions (order included). */
   const importanceOptions = useMemo(
@@ -265,37 +268,62 @@ export function ImportExport() {
       ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
     [fieldDefs, companies],
   )
+  /* Choice fields added later become filters automatically. Core taxonomy fields
+     retain their curated filter groups above to avoid duplicate controls. */
+  const dynamicChoiceDefs = useMemo(() => fieldDefs
+    .filter((def) => ['select', 'radio', 'multiselect', 'checkbox_group'].includes(def.type)
+      && !def.private && !def.hidden && !['importance', 'type', 'statusId'].includes(def.key))
+    .map((def) => {
+      const known = optionPairs(def)
+      const observed = [...new Set(companies.flatMap((company) => {
+        const value = readField(company, def)
+        return (Array.isArray(value) ? value : [value]).filter((v) => v !== null && v !== undefined && String(v) !== '').map(String)
+      }))]
+      const options = known.length ? known : observed.map((value) => ({ value, label: value }))
+      return { def, options: [...options.filter((option) => observed.length === 0 || observed.includes(option.value)), ...observed.filter((value) => !options.some((option) => option.value === value)).map((value) => ({ value, label: value }))] }
+    }), [fieldDefs, companies])
   const filtersActive =
     timeFilter !== 'all' || fromDate !== '' || toDate !== ''
     || attrCategories.length > 0 || attrImportance.length > 0 || attrTypes.length > 0 || attrStatuses.length > 0
+    || dynamicChoiceDefs.some(({ def }) => (dynamicFilters[def.id] ?? []).length > 0)
   const clearExportFilters = () => {
     setTimeFilter('all'); setFromDate(''); setToDate('')
-    setAttrCategories([]); setAttrImportance([]); setAttrTypes([]); setAttrStatuses([])
+    setAttrCategories([]); setAttrImportance([]); setAttrTypes([]); setAttrStatuses([]); setDynamicFilters({})
   }
   const filteredRows = useMemo(() => {
-    const now = Date.now()
-    const windowMs = timeFilter === 'day'
-      ? 24 * 3600_000
+    const now = new Date()
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+    const windowStart = timeFilter === 'day'
+      ? dayStart
       : timeFilter === 'week'
-        ? 7 * 24 * 3600_000
+        ? now.getTime() - 7 * 24 * 3600_000
         : timeFilter === 'month'
-          ? 30 * 24 * 3600_000
+          ? now.getTime() - 30 * 24 * 3600_000
           : null
     const from = fromDate ? new Date(`${fromDate}T00:00:00`) : null
     const to = toDate ? new Date(`${toDate}T23:59:59.999`) : null
+    const hasDateFilter = windowStart !== null || from !== null || to !== null
     const base = exportScope === 'selected' ? companies.filter((c) => selectedIds.includes(c.id)) : companies
     return base.filter((c) => {
       const created = new Date(c.createdAt).getTime()
-      if (windowMs !== null && now - created > windowMs) return false
+      if (hasDateFilter && !Number.isFinite(created)) return false
+      if (windowStart !== null && created < windowStart) return false
       if (from && created < from.getTime()) return false
       if (to && created > to.getTime()) return false
       if (attrCategories.length && !attrCategories.includes(c.categoryId)) return false
       if (attrImportance.length && !attrImportance.includes(c.importance)) return false
       if (attrTypes.length && !attrTypes.includes(c.type)) return false
       if (attrStatuses.length && !attrStatuses.includes(c.statusId)) return false
+      for (const { def } of dynamicChoiceDefs) {
+        const selected = dynamicFilters[def.id] ?? []
+        if (!selected.length) continue
+        const raw = readField(c, def)
+        const values = (Array.isArray(raw) ? raw : [raw]).map(String)
+        if (!values.some((value) => selected.includes(value))) return false
+      }
       return true
     })
-  }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses])
+  }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses, dynamicChoiceDefs, dynamicFilters])
 
   /* ------------------------------ Import pipeline --------------------------- */
   const loadFile = async (file: File) => {
@@ -914,7 +942,7 @@ export function ImportExport() {
                         onClick={() => setExportFormat(option.id)}
                       >
                         <Icon name={option.icon} size={16} />
-                        <span className="option-card__title">{option.label}</span>
+                        <span className="option-card__title">{option.label.startsWith('export.') ? t(option.label, option.label) : option.label}</span>
                         <span className="option-card__desc">{t(`export.fmt.${option.id}.desc`)}</span>
                       </button>
                     ))}
@@ -1040,6 +1068,15 @@ export function ImportExport() {
                         selected={attrStatuses}
                         onToggle={(v) => setAttrStatuses((prev) => toggleValue(prev, v))}
                       />
+                      {dynamicChoiceDefs.map(({ def, options }) => (
+                        <ChipGroup
+                          key={def.id}
+                          label={def.label}
+                          options={options}
+                          selected={dynamicFilters[def.id] ?? []}
+                          onToggle={(value) => setDynamicFilters((prev) => ({ ...prev, [def.id]: toggleValue(prev[def.id] ?? [], value) }))}
+                        />
+                      ))}
                     </div>
                     {filtersActive && (
                       <p className="t-xs" style={{ color: 'var(--accent)', fontWeight: 600 }}>
