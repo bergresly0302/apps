@@ -5,3 +5,4 @@ dist
 data/
 scripts/.test-*.cjs
 scripts/.tmp-*
+scripts/.test-*.mjs

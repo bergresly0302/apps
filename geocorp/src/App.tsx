@@ -1,12 +1,17 @@
-import { lazy, Suspense, useEffect } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { AppShell } from './components/layout/AppShell'
 import { Button, EmptyState, Skeleton } from './components/ui/primitives'
-import { Dashboard } from './pages/Dashboard'
 import { PermissionGate } from './components/ui/PermissionGate'
 
 /* Route-level code splitting: only the dashboard and the shell are eagerly
    bundled; every other screen loads on first visit and is cached afterwards. */
+/* Dashboard, Login and Setup are split too: a signed-in device never downloads
+   the sign-in screens, and the sign-in screen never waits for the dashboard's
+   map code. */
+const Dashboard = lazy(() => import('./pages/Dashboard').then((m) => ({ default: m.Dashboard })))
+const Login = lazy(() => import('./pages/Login').then((m) => ({ default: m.Login })))
+const Setup = lazy(() => import('./pages/Setup').then((m) => ({ default: m.Setup })))
 const MapView = lazy(() => import('./pages/MapView').then((m) => ({ default: m.MapView })))
 const Companies = lazy(() => import('./pages/Companies').then((m) => ({ default: m.Companies })))
 const CompanyDetail = lazy(() => import('./pages/CompanyDetail').then((m) => ({ default: m.CompanyDetail })))
@@ -25,8 +30,7 @@ const OfflineMaps = lazy(() => import('./pages/Misc').then((m) => ({ default: m.
 const Backup = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Backup })))
 const Notifications = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Notifications })))
 const Help = lazy(() => import('./pages/Misc').then((m) => ({ default: m.Help })))
-import { Login } from './pages/Login'
-import { getSession } from './lib/auth'
+import { getSession, setupRequired } from './lib/auth'
 import { ROUTE_PERMISSIONS, type PermissionCode } from './lib/permissions'
 import { useT, translate, currentLang } from './lib/i18n'
 
@@ -107,6 +111,7 @@ export function App() {
   useShortcuts()
   const { pathname } = useLocation()
   const session = getSession()
+  const [needsSetup, setNeedsSetup] = useState(() => !session && setupRequired())
   /* Re-evaluated on every navigation: signing in/out flips the gate at once. */
   void pathname
   return (
@@ -124,7 +129,7 @@ export function App() {
     <Routes>
       <Route
         path="login"
-        element={session ? <Navigate to="/" replace /> : <Login />}
+        element={session ? <Navigate to="/" replace /> : needsSetup ? <Setup onDone={() => setNeedsSetup(false)} /> : <Login />}
       />
       <Route element={session ? <AppShell /> : <Navigate to="/login" replace />}>
         <Route index element={<Dashboard />} />

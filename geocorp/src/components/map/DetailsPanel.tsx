@@ -1,3 +1,5 @@
+import { permissionLabel } from '../../lib/permissions'
+import { downloadAttachment } from '../../lib/recordActions'
 import { useMemo, useState } from 'react'
 import { Icon } from '../ui/Icon'
 import { Badge, Button, IconButton, ConfirmDialog, useToast } from '../ui/primitives'
@@ -15,7 +17,7 @@ import { money, num, relative } from '../../lib/format'
 import type { Company, Category, StatusDef } from '../../lib/types'
 import { formatCoord } from '../../lib/normalize'
 import { PhotoManager } from '../PhotoManager'
-import { useT } from '../../lib/i18n'
+import { currentLang, useT } from '../../lib/i18n'
 
 /**
  * Right-hand company details panel.
@@ -45,7 +47,7 @@ export function DetailsPanel({
 }) {
   const toast = useToast()
   const t = useT()
-  const { archiveCompany, online, can, updateCompany, fieldDefs, addOption, removeOption, formSections } = useStore()
+  const { archiveCompany, restoreCompany, online, can, updateCompany, fieldDefs, addOption, removeOption, formSections } = useStore()
   const [tab, setTab] = useState<'overview' | 'media' | 'record'>('overview')
   const [confirmArchive, setConfirmArchive] = useState(false)
 
@@ -66,7 +68,8 @@ export function DetailsPanel({
     updateCompany(company.id, { [def.key]: value } as Partial<Company>)
   }
 
-  const renderValue = (def: CustomFieldDef, value: unknown) => formatFieldValue(def, value as never)
+  const renderValue = (def: CustomFieldDef, value: unknown) =>
+    formatFieldValue(def, value as never, (k, f) => t(k, f), currentLang() === 'ar' ? 'ar-EG' : 'en-GB')
 
   return (
     <aside className="details-panel" aria-label={company.name}>
@@ -87,8 +90,8 @@ export function DetailsPanel({
             size="sm"
             variant="primary"
             icon={can('companies.edit') ? 'edit' : 'shield'}
-            onClick={() => (can('companies.edit') ? onEdit() : toast(t('perm.denied', { code: 'companies.edit' }), 'warning'))}
-            title={can('companies.edit') ? undefined : t('perm.denied', { code: 'companies.edit' })}
+            onClick={() => (can('companies.edit') ? onEdit() : toast(t('perm.denied', { code: permissionLabel(t, 'companies.edit') }), 'warning'))}
+            title={can('companies.edit') ? undefined : t('perm.denied', { code: permissionLabel(t, 'companies.edit') })}
           >
             {t('details.edit')}
           </Button>
@@ -99,8 +102,8 @@ export function DetailsPanel({
             size="sm"
             variant="ghost"
             icon="archive"
-            onClick={() => (can('companies.archive') ? setConfirmArchive(true) : toast(t('perm.denied', { code: 'companies.archive' }), 'warning'))}
-            title={can('companies.archive') ? undefined : t('perm.denied', { code: 'companies.archive' })}
+            onClick={() => (can('companies.archive') ? setConfirmArchive(true) : toast(t('perm.denied', { code: permissionLabel(t, 'companies.archive') }), 'warning'))}
+            title={can('companies.archive') ? undefined : t('perm.denied', { code: permissionLabel(t, 'companies.archive') })}
           >
             {t('details.archive')}
           </Button>
@@ -172,7 +175,7 @@ export function DetailsPanel({
                     const choice = fieldTypeMeta(def.type).choice
                     /* Choice fields are editable in place: that is how the user
                        adds an option while looking at a real record. */
-                    if (choice && editable && def.type !== 'multiselect') {
+                    if (choice && editable && !def.readOnly && def.type !== 'multiselect') {
                       return (
                         <div key={def.id} className="dp-field dp-field--edit">
                           <span className="dp-field__label">
@@ -262,7 +265,7 @@ export function DetailsPanel({
                       name="download"
                       label={t('details.download', { name: d.name })}
                       size={14}
-                      onClick={() => toast(`${d.name} download started`)}
+                      onClick={() => { if (!downloadAttachment(d)) toast(t('detail.fileMissing', '{name} has no stored file to download').replace('{name}', d.name), 'warning') }}
                     />
                   </div>
                 ))}
@@ -294,7 +297,7 @@ export function DetailsPanel({
             </div>
             {!online && (
               <p className="dp-offline">
-                <Icon name="cloudOff" size={12} /> t('details.offlineQueue')
+                <Icon name="cloudOff" size={12} /> {t('details.offlineQueue')}
               </p>
             )}
           </section>
@@ -307,10 +310,11 @@ export function DetailsPanel({
         body={t('details.archiveBody')}
         confirmLabel={t('details.archiveConfirm')}
         onConfirm={() => {
-          if (!can('companies.archive')) { setConfirmArchive(false); toast(t('perm.denied', { code: 'companies.archive' }), 'warning'); return }
+          if (!can('companies.archive')) { setConfirmArchive(false); toast(t('perm.denied', { code: permissionLabel(t, 'companies.archive') }), 'warning'); return }
           archiveCompany(company.id)
           setConfirmArchive(false)
-          toast(t('details.archived', { name: company.name }))
+          const cid = company.id
+          toast(t('details.archived', { name: company.name }), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => restoreCompany(cid) } })
           onClose()
         }}
         onCancel={() => setConfirmArchive(false)}

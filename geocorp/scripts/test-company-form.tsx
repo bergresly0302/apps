@@ -178,6 +178,73 @@ async function main() {
   await m2.unmount()
 }
 
+/* 5 — editing shows EVERY field, including ones hidden from the create form
+   (asset class, data confidence…), and the newer built-ins (region, tags,
+   employees, revenue) carry the record's values. */
+{
+  const record = {
+    id: 'c-edit-1', name: 'Edit Me', city: 'Amman', country: 'JO', region: 'North', address: '', lat: 31.9, lng: 35.9,
+    categoryId: 'technology', statusId: 'active', phone: '', email: '', website: '', employees: 321, revenue: 4500000,
+    description: '', tags: ['red', 'blue'], contacts: [], formVersion: 3, syncState: 'synced',
+    updatedAt: '2026-12-01T00:00:00.000Z', createdAt: '2026-12-01T00:00:00.000Z', createdBy: 't', healthScore: 60,
+    photos: [], documents: [], recordVersion: 1, customFields: { asset_class: 'Leased' },
+    summary: '', governorate: '', port: '', ipAddress: '', username: '', password: '', importance: '', type: '', note: '',
+    number: '', serialNumber: '', registerCode: '',
+  }
+  const create = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  ok('all fields: hidden field NOT on the create form', !create.container.querySelector('#cf-asset-class'))
+  await create.unmount()
+  const edit = await mount(wrap(<Harness onCloseSpy={() => {}} company={record as never} />))
+  const q = (id: string) => edit.container.querySelector<HTMLInputElement>(`#${id}`)
+  ok('all fields: hidden field shown when editing', Boolean(q('cf-asset-class')))
+  ok('all fields: hidden field carries its value', q('cf-asset-class')?.value === 'Leased', String(q('cf-asset-class')?.value))
+  ok('all fields: region shown with value', q('cf-region')?.value === 'North', String(q('cf-region')?.value))
+  ok('all fields: employees shown with value', q('cf-employees')?.value === '321', String(q('cf-employees')?.value))
+  ok('all fields: revenue shown with value', q('cf-revenue')?.value === '4500000', String(q('cf-revenue')?.value))
+  ok('all fields: tags field present', Boolean(q('cf-tags')) || edit.container.textContent!.includes('red'))
+  await edit.unmount()
+}
+
+/* 6 — autosaved draft: typed values survive a closed tab / reload and are
+   offered back; discarding removes the draft. */
+{
+  const m = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  const name = m.container.querySelector<HTMLInputElement>('#cf-name')
+  if (name) await typeInto(name, 'Draft Survivor Ltd')
+  await act(async () => { await new Promise((r) => setTimeout(r, 1900)) })
+  ok('draft: "Draft saved" shown while typing', (doc.body.textContent ?? '').includes('Draft saved'))
+  await m.unmount() /* tab closed without saving */
+
+  const m2 = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  ok('draft: offered when the form reopens', (doc.body.textContent ?? '').includes('Unsaved draft'))
+  const restore = byText(doc, 'Restore draft')
+  if (restore) await click(restore)
+  const name2 = m2.container.querySelector<HTMLInputElement>('#cf-name')
+  ok('draft: restore brings the typed value back', name2?.value === 'Draft Survivor Ltd', String(name2?.value))
+  const cancel = byText(doc, 'Cancel')
+  if (cancel) await click(cancel)
+  const discard = byText(dialogs()[dialogs().length - 1] ?? doc, 'Discard')
+  if (discard) await click(discard)
+  await m2.unmount()
+  const m3 = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  ok('draft: discarding the form removes the draft', !(doc.body.textContent ?? '').includes('Unsaved draft'))
+  await m3.unmount()
+}
+
+/* 7 — duplicate warning: the same name + city as an existing record. */
+{
+  const m = await mount(wrap(<Harness onCloseSpy={() => {}} />))
+  const name = m.container.querySelector<HTMLInputElement>('#cf-name')
+  const city = m.container.querySelector<HTMLInputElement>('#cf-city')
+  if (name) await typeInto(name, 'acme  holding')
+  if (city) await typeInto(city, 'SOFIA')
+  ok('duplicate: warning shown for the same name + city', (doc.body.textContent ?? '').includes('already exists'))
+  ok('duplicate: offers to open the existing record', Boolean(byText(doc, 'Open it')))
+  if (city) await typeInto(city, 'Plovdiv')
+  ok('duplicate: other city → no warning', !(doc.body.textContent ?? '').includes('already exists'))
+  await m.unmount()
+}
+
 if (failed) {
   console.log(`\nFAIL cancel/interaction: ${failed} check(s)`)
   process.exitCode = 1

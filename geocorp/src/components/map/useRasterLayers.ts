@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   RASTER_EVENT, bundledLayers, getActiveRasterId, listLayers, setActiveRasterId, type RasterLayer,
 } from '../../lib/rasterLayers'
+import { adoptNewRasterLayers } from '../../lib/deviceView'
 
 /**
  * Shared subscription for the offline raster (MBTiles) layers.
@@ -24,6 +25,7 @@ export function useRasterLayers() {
         .then((ls) => {
           if (!alive) return
           setLayers(ls)
+          adoptNewRasterLayers(ls)
           const active = getActiveRasterId()
           if (active && !ls.some((l) => l.id === active)) setActiveRasterId(null)
           else setActiveId(active)

@@ -1513,3 +1513,4 @@
 .row-opacity { display: flex; align-items: center; gap: 6px; margin-top: 5px; max-width: 220px; color: var(--fg-subtle); }
 .row-opacity input[type='range'] { width: 120px; accent-color: var(--accent); height: 12px; }
 .row-opacity .t-num { min-width: 32px; }
+

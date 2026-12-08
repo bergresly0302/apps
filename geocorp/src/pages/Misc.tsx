@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Badge, Button, Card, ConfirmDialog, Field, Modal, PageHeader, Tabs, ToggleRow, useToast } from '../components/ui/primitives'
+import { Badge, Button, Card, ConfirmDialog, Field, IconButton, Modal, PageHeader, Tabs, ToggleRow, useToast } from '../components/ui/primitives'
 import { Icon } from '../components/ui/Icon'
 import { useStore } from '../lib/store'
 import { relative } from '../lib/format'
@@ -17,7 +17,7 @@ import {
 import {
   DOWNLOAD_SOURCES, RASTER_EVENT, countRegionTiles, downloadRegion, estimateRegionBytes,
   getActiveRasterId, hiddenBundledCount, listLayers, importMbtiles, importMbtilesByReference, pickDeviceLayer, reconnectLayerFile, removeLayer, restoreBundledLayers, resumeDownload, saveMapDurable,
-  storageInfo,
+  storageInfo, importToDeviceDisk, deviceDiskInfo, requestPersistentStorage, shareLayerOnServer,
   type RasterLayer,
 } from '../lib/rasterLayers'
 import {
@@ -29,6 +29,10 @@ import { KindSeg } from '../components/map/KindSeg'
 import { activateRaster, deactivateRaster, isRasterEnabled } from '../components/map/displaySide'
 import { useLayerStack } from '../components/map/useLayerStack'
 import { downloadBlob } from '../lib/dataExchange'
+import {
+  BACKUP_EVENT, BACKUP_RETENTION, backupFileBlob, backupsOnServer, createBackup, deleteBackup, getBackupSettings, importBackupFile, listBackups, restoreBackup, setBackupSettings,
+  type BackupEntry,
+} from '../lib/backup'
 
 /* ------------------------------- Offline maps ------------------------------ */
 
@@ -76,7 +80,10 @@ export function OfflineMaps() {
   const resumeRef = useRef<AbortController | null>(null)
   const [resuming, setResuming] = useState<{ id: string; done: number; total: number } | null>(null)
   const [importing, setImporting] = useState<{ done: number; total: number; bytes?: number; bytesTotal?: number } | null>(null)
-  const [storage, setStorage] = useState<{ usage: number | null; quota: number | null } | null>(null)
+  const [storage, setStorage] = useState<{ usage: number | null; quota: number | null; persisted?: boolean | null } | null>(null)
+  /* Device disk behind the local GeoCorp server (null = no server, e.g. a static deploy). */
+  const [disk, setDisk] = useState<{ total: number; free: number; mapBytes: number; mapCount: number } | null>(null)
+  const diskFileRef = useRef<HTMLInputElement>(null)
   const [vectorLayers, setVectorLayers] = useState<VectorOverlayLayer[]>([])
   const [vectorBusy, setVectorBusy] = useState(false)
   const vectorFileRef = useRef<HTMLInputElement>(null)
@@ -99,6 +106,7 @@ export function OfflineMaps() {
       void listLayers().then((l) => { if (alive) setRasterLayers(l) }).catch(() => { if (alive) setRasterLayers([]) })
       setRasterActiveId(getActiveRasterId())
       void storageInfo().then((s) => { if (alive) setStorage(s) }).catch(() => {})
+      void deviceDiskInfo().then((d) => { if (alive) setDisk(d) }).catch(() => {})
     }
     const syncVector = () => {
       void listVectorLayers().then((l) => { if (alive) setVectorLayers(l) }).catch(() => { if (alive) setVectorLayers([]) })
@@ -199,6 +207,14 @@ export function OfflineMaps() {
       toast(t('raster.unsupportedType', 'Use an MBTiles, PMTiles or GeoPackage archive (.mbtiles / .pmtiles / .gpkg)'), 'error')
       return
     }
+    /* With the GeoCorp server reachable, imported maps go to its disk: shared
+       with every device on the network and kept across reloads. Only
+       without a server is the pack stored in this browser alone. */
+    if (disk) {
+      if (rasterFileRef.current) rasterFileRef.current.value = ''
+      await diskImport(file)
+      return
+    }
     setRasterBusy(true)
     setImporting({ done: 0, total: 0 })
     try {
@@ -252,6 +268,35 @@ export function OfflineMaps() {
     }
   }
 
+  /* Save the pack on the DEVICE DISK through the local server: no browser
+     quota (only the disk's free space limits it) and every device on the
+     network gets the map at once. */
+  const diskImport = async (file: File) => {
+    setStorageBlocked(null)
+    setRasterBusy(true)
+    setImporting({ done: 0, total: 0, bytes: 0, bytesTotal: file.size })
+    try {
+      const layer = await importToDeviceDisk(file, (done, total, bytes, bytesTotal) => setImporting({ done, total, bytes, bytesTotal }))
+      activateRaster(layer, rasterLayers)
+      toast(t('raster.diskSaved', 'Map saved on the device disk — available on every device connected to this server'))
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('raster.importFailed', 'The MBTiles archive could not be read'), 'error')
+    } finally {
+      setRasterBusy(false)
+      setImporting(null)
+      if (diskFileRef.current) diskFileRef.current.value = ''
+    }
+  }
+
+  const makePersistent = async () => {
+    const granted = await requestPersistentStorage().catch(() => false)
+    const s = await storageInfo().catch(() => null)
+    if (s) setStorage(s)
+    toast(granted
+      ? t('raster.persistGranted', 'Storage is now permanent — the browser will not clear it, and it may allow more space')
+      : t('raster.persistDenied', 'The browser declined permanent storage. Install the app or bookmark it, then try again — or save large maps on the device disk.'), granted ? 'success' : 'warning')
+  }
+
   /* Re-bind a referenced layer to its source file (after a restart, a moved
      file, or a revoked permission). Name + size are verified by the lib. */
   const startReconnect = (layer: RasterLayer) => {
@@ -263,6 +308,23 @@ export function OfflineMaps() {
      stored once (quota-checked), so the layer opens after a reload with no
      file present. No re-validation, no tile-by-tile copy. */
   const saveMap = async (layer: RasterLayer) => {
+    if (disk) {
+      /* Server reachable → keep it on the server's disk (shared + permanent). */
+      const wasOn = isRasterEnabled(layer.id)
+      setRasterBusy(true)
+      setImporting({ done: 0, total: 0, bytes: 0, bytesTotal: layer.size })
+      try {
+        const shared = await shareLayerOnServer(layer.id, (done, total, bytes, bytesTotal) => setImporting({ done, total, bytes, bytesTotal }))
+        if (wasOn) activateRaster(shared, rasterLayers)
+        toast(t('raster.diskSaved', 'Map saved on the device disk — available on every device connected to this server'))
+      } catch (error) {
+        toast(error instanceof Error ? error.message : t('raster.saveMapFailed', 'The map could not be saved'), 'error')
+      } finally {
+        setRasterBusy(false)
+        setImporting(null)
+      }
+      return
+    }
     try {
       await saveMapDurable(layer.id)
       toast(t('raster.savedMap', 'Map saved — stored in this browser, opens after a reload with no file'))
@@ -518,7 +580,18 @@ export function OfflineMaps() {
               {t('raster.selectDevice', 'Open MBTiles without copying')}
             </Button>
             <Button size="sm" variant="secondary" icon="download" onClick={() => setDownloadOpen(true)}>{t('raster.downloadRegion', 'Download region…')}</Button>
-            <Button size="sm" variant="primary" icon="upload" loading={rasterBusy} onClick={() => rasterFileRef.current?.click()}>{t('raster.import', 'Import from Device')}</Button>
+            <Button
+              size="sm"
+              variant="primary"
+              icon="upload"
+              loading={rasterBusy}
+              onClick={() => rasterFileRef.current?.click()}
+              title={disk
+                ? t('raster.diskSaveHint', 'Stores the map file on this computer’s disk through the GeoCorp server — limited only by free disk space ({free} free), and shared with every device on the network.').replace('{free}', formatBytes(disk.free))
+                : t('raster.browserOnlyHint', 'No GeoCorp server reachable — the map is stored in this browser only')}
+            >
+              {t('raster.import', 'Import from Device')}
+            </Button>
           </>
         }
         flush
@@ -558,6 +631,7 @@ export function OfflineMaps() {
                   {l.name}{' '}
                   {onMap && <Badge tone="success" dot>{t('maps.active', 'active')}</Badge>}{' '}
                   {l.source === 'streaming' && <Badge tone="info" dot>{t('raster.streaming', 'Online · streaming')}</Badge>}{' '}
+                  {l.source === 'server' && <Badge tone="success" dot>{t('raster.onDisk', 'Device disk · shared')}</Badge>}{' '}
                   {l.source === 'file' && (
                     <Badge tone={l.needsFile ? 'warning' : 'info'} dot>
                       {l.needsFile
@@ -611,8 +685,16 @@ export function OfflineMaps() {
                 {l.source === 'file' && l.needsFile && (
                   <Button size="sm" variant="secondary" icon="link" onClick={() => startReconnect(l)}>{t('raster.reconnect', 'Reconnect file…')}</Button>
                 )}
-                {l.source === 'file' && !l.durable && !l.needsFile && (
-                  <Button size="sm" variant="secondary" icon="backup" onClick={() => void saveMap(l)}>{t('raster.saveMap', 'Save map')}</Button>
+                {l.source === 'file' && !l.needsFile && (disk || !l.durable) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="backup"
+                    onClick={() => void saveMap(l)}
+                    title={disk ? t('raster.shareHint', 'Copies this map to the GeoCorp server so every device on the network sees it and it is kept after a reload') : undefined}
+                  >
+                    {disk ? t('raster.shareOnNetwork', 'Share on network') : t('raster.saveMap', 'Save map')}
+                  </Button>
                 )}
                 {!l.partial && (
                   <>
@@ -667,6 +749,17 @@ export function OfflineMaps() {
           onChange={(e) => {
             const file = e.target.files?.[0]
             if (file) void importRaster(file)
+          }}
+        />
+        <input
+          ref={diskFileRef}
+          type="file"
+          hidden
+          accept=".mbtiles,.pmtiles,.gpkg,.sqlite,.db,application/x-sqlite3"
+          aria-label={t('raster.diskSave', 'Save to device disk')}
+          onChange={(e) => {
+            const file = e.target.files?.[0]
+            if (file) void diskImport(file)
           }}
         />
         {/* Re-pick the source file of a referenced ('file') layer — the lib
@@ -764,6 +857,34 @@ export function OfflineMaps() {
               <span style={{ width: `${Math.min(100, (storage.usage / storage.quota) * 100)}%` }} />
             </div>
           ) : null}
+          <p className="t-2xs t-subtle" style={{ lineHeight: 1.6, margin: 0 }}>
+            {t('raster.quotaExplain', 'The browser decides this limit itself from the free space on the disk — a website cannot raise it. Making storage permanent can raise it; for bigger maps use “Save to device disk” (no browser limit) or “Open MBTiles without copying”.')}
+          </p>
+          {storage?.persisted === false && (
+            <div>
+              <Button size="sm" variant="secondary" icon="check" onClick={() => void makePersistent()}>{t('raster.persist', 'Make storage permanent')}</Button>
+            </div>
+          )}
+          {storage?.persisted === true && (
+            <span className="t-2xs t-subtle">✓ {t('raster.persisted', 'Permanent storage granted — the browser will not evict this data')}</span>
+          )}
+          {disk && (
+            <>
+              <div className="row-between" style={{ borderTop: '1px solid var(--line-subtle)', paddingTop: 'var(--sp-3)' }}>
+                <span className="t-xs t-subtle">{t('raster.diskTitle', 'Device disk (GeoCorp server)')}</span>
+                <span className="t-sm t-num fw-600">
+                  {formatBytes(disk.free)} <span className="t-2xs t-subtle">{t('raster.diskFreeOf', 'free of {total}').replace('{total}', formatBytes(disk.total))}</span>
+                </span>
+              </div>
+              <div className="usage-bar" role="img" aria-label={t('raster.diskTitle', 'Device disk (GeoCorp server)')}>
+                <span style={{ width: `${Math.min(100, ((disk.total - disk.free) / Math.max(1, disk.total)) * 100)}%` }} />
+              </div>
+              <div className="row-between">
+                <span className="t-xs t-subtle">{t('raster.diskMaps', 'Maps on the device disk')}</span>
+                <span className="t-sm t-num fw-600">{disk.mapCount} · {formatBytes(disk.mapBytes)}</span>
+              </div>
+            </>
+          )}
           <div className="row-between">
             <span className="t-xs t-subtle">{t('raster.storagePacks', 'Offline map packs')}</span>
             <span className="t-sm t-num fw-600">
@@ -944,6 +1065,18 @@ export function OfflineMaps() {
                 : t('raster.storageBlockedBody', 'A whole MBTiles pack of this size needs more free browser storage than is currently available. Use one of these instead:')}
             </p>
             <div className="stack gap-2">
+              {storageBlocked.file && disk && (
+                <button
+                  className="stack"
+                  style={{ gap: 0, textAlign: 'start', padding: 'var(--sp-3)', border: '1px solid var(--accent, var(--line))', borderRadius: 'var(--r-md)', background: 'var(--bg-inset)' }}
+                  onClick={() => void diskImport(storageBlocked.file as File)}
+                >
+                  <strong className="t-sm">{t('raster.diskSave', 'Save to device disk')}</strong>
+                  <span className="t-2xs t-subtle" style={{ display: 'block', marginTop: 2 }}>
+                    {t('raster.diskSaveHint', 'Stores the map file on this computer’s disk through the GeoCorp server — limited only by free disk space ({free} free), and shared with every device on the network.').replace('{free}', formatBytes(disk.free))}
+                  </span>
+                </button>
+              )}
               {storageBlocked.file && (
                 <button
                   className="stack"
@@ -993,74 +1126,196 @@ export function Backup() {
   const t = useT()
   const toast = useToast()
   const guard = useGuardedAction()
-  const [auto, setAuto] = useState(true)
-  const [encrypt, setEncrypt] = useState(true)
-  const [confirmRestore, setConfirmRestore] = useState(false)
+  const { actor } = useStore()
+  const onServer = backupsOnServer()
+  const isAdmin = actor.roleId === 'admin'
+  const [settings, setSettings] = useState(getBackupSettings)
+  const [backups, setBackups] = useState<BackupEntry[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
-  const [backups, setBackups] = useState([
-    { id: 'b1', name: 'nightly-2026-11-22.gcb', size: '148 MB', at: '2026-11-22T02:00:00Z', verified: true, kind: 'Automatic' },
-    { id: 'b2', name: 'nightly-2026-11-21.gcb', size: '147 MB', at: '2026-11-21T02:00:00Z', verified: true, kind: 'Automatic' },
-    { id: 'b3', name: 'pre-import-2026-11-20.gcb', size: '145 MB', at: '2026-11-20T16:12:00Z', verified: true, kind: 'Manual' },
-  ])
+  const [restoreId, setRestoreId] = useState<string | null>(null)
+  const [deleteId, setDeleteId] = useState<string | null>(null)
+  const [restoring, setRestoring] = useState(false)
+  const fileRef = useRef<HTMLInputElement>(null)
 
-  const runBackup = () => {
+  const reload = useCallback(() => {
+    void listBackups()
+      .then((list) => { setBackups(list); setLoadError(null); setSettings(getBackupSettings()) })
+      .catch((e: unknown) => { setLoadError(e instanceof Error ? e.message : String(e)); setBackups((prev) => prev ?? []) })
+  }, [])
+  useEffect(() => {
+    reload()
+    window.addEventListener(BACKUP_EVENT, reload)
+    return () => window.removeEventListener(BACKUP_EVENT, reload)
+  }, [reload])
+
+  const fail = (e: unknown) => toast(e instanceof Error ? e.message : String(e), 'error')
+
+  const runBackup = async () => {
+    if (running) return
     setRunning(true)
-    window.setTimeout(() => {
-      setBackups((prev) => [
-        { id: `b${Date.now()}`, name: `manual-${new Date().toISOString().slice(0, 10)}.gcb`, size: '149 MB', at: new Date().toISOString(), verified: true, kind: 'Manual' },
-        ...prev,
-      ])
-      setRunning(false)
+    try {
+      const packs = await listLayers().then((l) => l.filter((x) => !x.builtin).map((x) => x.name)).catch(() => undefined)
+      await createBackup('Manual', packs)
       toast(t('backup.created'))
-    }, 1600)
+    } catch (e) {
+      fail(e)
+    } finally {
+      setRunning(false)
+      reload()
+    }
   }
+
+  const download = async (b: BackupEntry) => {
+    try {
+      downloadBlob(await backupFileBlob(b), b.name.endsWith('.json') ? b.name : `${b.name}.json`)
+    } catch (e) { fail(e) }
+  }
+
+  const onImport = async (file: File | undefined) => {
+    if (!file) return
+    try {
+      const entry = await importBackupFile(file)
+      toast(t('backup.imported', { name: entry.name }, 'Backup file verified and added — {name}'))
+    } catch (e) {
+      fail(e)
+    } finally {
+      reload()
+    }
+  }
+
+  const doRestore = async () => {
+    if (!restoreId || restoring) return
+    setRestoring(true)
+    try {
+      const { safety } = await restoreBackup(restoreId)
+      toast(t('backup.restored', { name: safety?.name ?? '—' }, 'Backup restored — previous state kept as {name}. Reloading…'))
+      window.setTimeout(() => window.location.reload(), 1200)
+    } catch (e) {
+      fail(e)
+      setRestoring(false)
+    }
+    setRestoreId(null)
+  }
+
+  const doDelete = async () => {
+    const id = deleteId
+    setDeleteId(null)
+    if (!id) return
+    try { await deleteBackup(id); toast(t('backup.deleted', 'Backup deleted'), 'warning') } catch (e) { fail(e) } finally { reload() }
+  }
+
+  const saveSettings = async (next: { auto: boolean; keep?: number }) => {
+    const prev = settings
+    setSettings(next)
+    try { setSettings(await setBackupSettings(next)) } catch (e) { setSettings(prev); fail(e) }
+  }
+
+  const latest = backups?.[0]
+  const restoreTarget = backups?.find((b) => b.id === restoreId)
+  const deleteTarget = backups?.find((b) => b.id === deleteId)
+  const kb = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
+  const canChangeSettings = !onServer || isAdmin
 
   return (
     <main className="page">
       <PageHeader
         eyebrow={t('nav.operations')}
         title={t('nav.backup')}
-        description={t('backup.description')}
-        actions={<Button variant="primary" icon="backup" loading={running} onClick={() => guard('backup.create', runBackup)}>{t('backup.create')}</Button>}
+        description={onServer
+          ? t('backup.descriptionServer', 'Verified snapshots of all records, form fields, categories and settings, kept on the GeoCorp server and shared by every device. Map packages are listed by name.')
+          : t('backup.descriptionLocal', 'Verified snapshots of records, form fields, categories and preferences, kept on this device. Map packages are listed by name — re-import their files after a restore on a new device.')}
+        actions={
+          <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
+            <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => { void onImport(e.target.files?.[0]); e.target.value = '' }} />
+            <Button variant="secondary" icon="upload" onClick={() => guard('backup.restore', () => fileRef.current?.click())}>{t('backup.importFile', 'Import backup file')}</Button>
+            <Button variant="primary" icon="backup" loading={running} onClick={() => guard('backup.create', () => { void runBackup() })}>{t('backup.create')}</Button>
+          </div>
+        }
       />
+      {loadError && (
+        <div className="banner" data-tone="danger" role="alert">
+          <Icon name="warning" size={15} />
+          <div className="flex-1">{loadError}</div>
+          <Button size="sm" variant="secondary" icon="refresh" onClick={reload}>{t('save.retryNow', 'Retry now')}</Button>
+        </div>
+      )}
       <div className="grid-dash-3">
         <Card title={t('backup.schedule')}>
           <div className="stack-2">
-            <ToggleRow title={t('backup.nightly')} description={t('backup.nightlyDesc')} checked={auto} onChange={setAuto} />
-            <ToggleRow title={t('backup.encrypt')} description={t('backup.encryptDesc')} checked={encrypt} onChange={setEncrypt} />
+            <ToggleRow
+              title={t('backup.daily', 'Daily automatic backup')}
+              description={onServer
+                ? t('backup.dailyDescServer', 'Taken by the server once a day, whether or not any device is open')
+                : t('backup.dailyDesc', 'Taken when the app starts, at most once a day, only if something changed')}
+              checked={settings.auto}
+              disabled={!canChangeSettings}
+              onChange={(auto) => { void saveSettings({ ...settings, auto }) }}
+            />
+            {!canChangeSettings && <div className="t-2xs t-subtle">{t('backup.adminOnly', 'Only an administrator can change backup settings.')}</div>}
           </div>
         </Card>
         <Card title={t('backup.retention')}>
           <div className="stack-3">
-            {[['backup.daily', '7 copies'], ['backup.weekly', '4 copies'], ['backup.monthly', '12 copies']].map(([k, v]) => (
-              <div key={k} className="row-between t-xs"><span className="t-subtle">{t(k)}</span><span className="fw-550">{t('backup.copies', { n: v.split(' ')[0] })}</span></div>
-            ))}
+            <div className="row-between t-xs">
+              <span className="t-subtle">{onServer ? t('backup.keptOnServer', 'Automatic copies kept on the server') : t('backup.keptOnDevice', 'Kept on this device')}</span>
+              <span className="fw-550">{t('backup.copies', { n: onServer ? settings.keep ?? 14 : BACKUP_RETENTION })}</span>
+            </div>
+            <div className="t-xs t-subtle">{onServer
+              ? t('backup.retentionDescServer', 'Older automatic and safety copies are removed automatically. Manual and imported backups are kept until deleted.')
+              : t('backup.retentionDesc', 'Older snapshots are removed automatically. Download a copy to keep one permanently.')}</div>
           </div>
         </Card>
         <Card title={t('backup.lastResult')}>
           <div className="stack-3">
-            <div className="row gap-4">
-              <Icon name="check" size={14} style={{ color: 'var(--success)' }} />
-              <span className="t-sm fw-550">{t('backup.verifiedWhen', { when: relative('2026-11-22T02:00:00Z') })}</span>
-            </div>
-            <div className="t-xs t-subtle">{t('backup.checksums')}</div>
+            {latest ? (
+              <>
+                <div className="row gap-4">
+                  <Icon name={latest.verified ? 'check' : 'warning'} size={14} style={{ color: latest.verified ? 'var(--success)' : 'var(--danger)' }} />
+                  <span className="t-sm fw-550">{latest.verified ? t('backup.verifiedWhen', { when: relative(latest.at) }) : t('backup.unverified', 'Not verified')}</span>
+                </div>
+                <div className="t-xs t-subtle">{t('backup.summary', { size: kb(latest.size), n: latest.records }, '{size} · {n} records')}</div>
+              </>
+            ) : (
+              <div className="t-xs t-subtle">{backups ? t('backup.none', 'No backups yet — create one now.') : '…'}</div>
+            )}
           </div>
         </Card>
       </div>
-      <Card title={t('backup.history')} actions={<Button size="sm" variant="ghost" icon="download" onClick={() => toast(t('backup.downloaded'))}>{t('backup.downloadLatest')}</Button>} flush>
+      <Card
+        title={t('backup.history')}
+        actions={<Button size="sm" variant="ghost" icon="download" disabled={!latest} onClick={() => { if (latest) void download(latest) }}>{t('backup.downloadLatest')}</Button>}
+        flush
+      >
         <div className="table-wrap">
           <table className="table">
-            <thead><tr><th>{t('backup.archive')}</th><th>{t('backup.type')}</th><th>{t('maps.size')}</th><th>{t('backup.created')}</th><th>{t('backup.verified')}</th><th style={{ width: 120 }} /></tr></thead>
+            <thead><tr><th>{t('backup.archive')}</th><th>{t('backup.type')}</th><th>{t('maps.size')}</th><th>{t('backup.createdCol')}</th><th>{t('backup.verified')}</th><th style={{ width: 220 }} /></tr></thead>
             <tbody>
-              {backups.map((b) => (
+              {(backups ?? []).length === 0 && (
+                <tr><td colSpan={6} className="t-xs t-subtle" style={{ textAlign: 'center', padding: 'var(--sp-6)' }}>{backups ? t('backup.none', 'No backups yet — create one now.') : '…'}</td></tr>
+              )}
+              {(backups ?? []).map((b) => (
                 <tr key={b.id}>
-                  <td><code className="t-xs">{b.name}</code></td>
-                  <td><Badge tone="neutral">{t(`backup.kind.${b.kind}`, b.kind)}</Badge></td>
-                  <td className="t-xs t-num">{b.size}</td>
-                  <td className="t-xs t-muted">{relative(b.at)}</td>
-                  <td><span className="row t-xs c-success"><Icon name="check" size={12} />{t('backup.verified')}</span></td>
                   <td>
-                    <Button size="sm" variant="ghost" onClick={() => guard('backup.restore', () => setConfirmRestore(true))}>{t('archive.restore')}</Button>
+                    <code className="t-xs">{b.name}</code>
+                    {b.createdBy && <div className="t-2xs t-subtle">{b.createdBy === 'server' ? t('backup.byServer', 'by the server') : b.createdBy}</div>}
+                  </td>
+                  <td><Badge tone={b.kind === 'Safety' ? 'warning' : 'neutral'}>{t(`backup.kind.${b.kind}`, b.kind === 'Safety' ? 'Before restore' : b.kind)}</Badge></td>
+                  <td className="t-xs t-num">{kb(b.size)} · {b.records}</td>
+                  <td className="t-xs t-muted">{relative(b.at)}</td>
+                  <td>
+                    {b.verified
+                      ? <span className="row t-xs c-success" title={b.checksum}><Icon name="check" size={12} />{t('backup.verified')}</span>
+                      : <span className="t-xs c-danger">{t('backup.unverified', 'Not verified')}</span>}
+                  </td>
+                  <td>
+                    <div className="row gap-1">
+                      <Button size="sm" variant="ghost" icon="download" onClick={() => { void download(b) }} aria-label={t('backup.download', 'Download')}>{t('backup.download', 'Download')}</Button>
+                      <Button size="sm" variant="ghost" onClick={() => guard('backup.restore', () => setRestoreId(b.id))}>{t('archive.restore')}</Button>
+                      {(isAdmin || !onServer) && (
+                        <IconButton name="trash" size={14} label={t('backup.deleteOne', { name: b.name }, 'Delete {name}')} onClick={() => setDeleteId(b.id)} />
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -1069,12 +1324,20 @@ export function Backup() {
         </div>
       </Card>
       <ConfirmDialog
-        open={confirmRestore}
+        open={restoreId != null}
         title={t('backup.restoreTitle')}
-        body={t('backup.restoreBody')}
+        body={`${onServer ? t('backup.restoreBodyServer', 'A safety copy of the current data is taken first. Then this backup replaces the data on EVERY device — they reload it automatically. Unsent edits on other devices are kept as conflicts to choose from.') : t('backup.restoreBody')}${restoreTarget ? `\n\n${restoreTarget.name} · ${restoreTarget.records}` : ''}`}
         confirmLabel={t('backup.restoreConfirm')}
-        onConfirm={() => { setConfirmRestore(false); toast(t('backup.restoreQueued'), 'info') }}
-        onCancel={() => setConfirmRestore(false)}
+        onConfirm={() => { void doRestore() }}
+        onCancel={() => setRestoreId(null)}
+      />
+      <ConfirmDialog
+        open={deleteId != null}
+        title={t('backup.deleteTitle', 'Delete this backup?')}
+        body={`${t('backup.deleteBody', 'The archive is removed for every device. This cannot be undone.')}${deleteTarget ? `\n\n${deleteTarget.name}` : ''}`}
+        confirmLabel={t('common.delete', 'Delete')}
+        onConfirm={() => { void doDelete() }}
+        onCancel={() => setDeleteId(null)}
       />
     </main>
   )
@@ -1208,7 +1471,7 @@ export function Help() {
         <div className="shortcut-grid">
           {[
             ['/', t('help.focusSearch')], ['n', t('action.newCompany')], ['Esc', t('help.closeDialog')],
-            ['g then d', t('nav.dashboard')], ['g then m', t('nav.map')], ['?', t('help.showShortcuts')],
+            [t('help.keysThen', 'g then {k}').replace('{k}', 'd'), t('nav.dashboard')], [t('help.keysThen', 'g then {k}').replace('{k}', 'm'), t('nav.map')], ['?', t('help.showShortcuts')],
           ].map(([k, v]) => (
             <div key={k} className="row-between">
               <span className="t-xs t-muted">{v}</span>

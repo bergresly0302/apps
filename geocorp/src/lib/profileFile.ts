@@ -21,6 +21,7 @@
  * the envelope (they are part of the experience, not the session).
  */
 import { PROFILE_FLUSHED_EVENT } from './events'
+import { readCached } from './browserStore'
 
 export const PROFILE_KEYS = {
   records: 'geocorp.records.v1',
@@ -34,7 +35,27 @@ export const PROFILE_KEYS = {
   rasterHidden: 'geocorp.raster.hidden.v1',
   rasterHiddenStreaming: 'geocorp.raster.hiddenStreaming.v1',
   rasterKindOverrides: 'geocorp.raster.kindOverrides.v1',
+  /* Role permissions edited on Users & roles apply on every device. */
+  roles: 'geocorp.roles.v1',
+  /* Organization profile (name, default country / currency). */
+  organization: 'geocorp.organization.v1',
+  /* NOTE: what the map SHOWS (layers on/off, Satellite/Terrain, base pack,
+     custom basemap) is deliberately per device — see lib/deviceView.ts. */
 } as const
+
+/** Read a string preference that may be stored raw or JSON-quoted (synced copy). */
+export const readStringPref = (key: string): string | null => {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw == null || raw === '' || raw === 'null') return null
+    if (raw.startsWith('"')) {
+      try { const v = JSON.parse(raw) as unknown; return typeof v === 'string' && v ? v : null } catch { return raw }
+    }
+    return raw
+  } catch {
+    return null
+  }
+}
 
 /** Server revision cursor — everything we have already seen from /api/sync. */
 const SYNC_REV_KEY = 'geocorp.sync.rev.v1'
@@ -53,6 +74,17 @@ export const setSyncRev = (rev: number): void => {
   } catch {
     /* private mode — cursor resets, sync still reconciles by updatedAt */
   }
+}
+
+/**
+ * After OUR write returns server revision `rev`: advance the cursor only if
+ * nobody else wrote in between (rev is exactly cursor + 1). Otherwise another
+ * device's change sits between our cursor and `rev`; jumping to `rev` would
+ * skip it forever. Leaving the cursor makes the next pull fetch it (our own
+ * records come back too, harmlessly — merges are last-write-wins).
+ */
+export const advanceSyncRevAfterWrite = (rev: number): void => {
+  if (rev === getSyncRev() + 1) setSyncRev(rev)
 }
 
 export type ProfileStatus = {
@@ -86,12 +118,23 @@ export const getProfileStatus = (): ProfileStatus => ({ mode, savedAt, saving, e
 const bundleFromLocal = (): Record<string, unknown> => {
   const data: Record<string, unknown> = {}
   for (const key of Object.values(PROFILE_KEYS)) {
-    const raw = localStorage.getItem(key)
+    /* A very large registry may live only in IndexedDB (localStorage full);
+       readCached still has it, so the form definition keeps syncing. */
+    const raw = key === PROFILE_KEYS.records ? readCached(key) : localStorage.getItem(key)
     if (!raw) continue
     try {
-      data[key] = JSON.parse(raw)
+      const value = JSON.parse(raw)
+      if (key === PROFILE_KEYS.records && value && typeof value === 'object' && !Array.isArray(value)) {
+        /* Company records travel through the field-level sync (recordSync.ts)
+           — only the form definition rides the envelope. */
+        const { companies: _companies, ...rest } = value as { companies?: unknown; [k: string]: unknown }
+        data[key] = rest
+        continue
+      }
+      data[key] = value
     } catch {
-      /* a malformed local value must not sink the whole save */
+      /* plain string preferences (layer ids, the display side) travel as strings */
+      data[key] = raw
     }
   }
   return data
@@ -159,6 +202,16 @@ export async function prepareProfileStorage(opts?: { apply?: boolean }): Promise
   emit()
 }
 
+/** The server answered after a boot without it — start mirroring the envelope again. */
+export const markProfileOnline = (): void => {
+  if (mode === 'file') return
+  mode = 'file'
+  error = null
+  dirty = true
+  emit()
+  scheduleProfileSave()
+}
+
 /** Queue a debounced save — call after every record-side persistence tick. */
 export const scheduleProfileSave = () => {
   if (mode !== 'file') return
@@ -203,7 +256,7 @@ export async function flushProfile(opts?: { force?: boolean }): Promise<void> {
       /* Advance the cursor only when meta actually landed — otherwise the
          next pull must still deliver the server's meta to us. Companies are
          re-delivered idempotently (LWW), meta is not. */
-      if (body.metaApplied !== false && typeof body.rev === 'number') setSyncRev(body.rev)
+      if (body.metaApplied !== false && typeof body.rev === 'number') advanceSyncRevAfterWrite(body.rev)
       error = null
       /* This flush IS the automatic push — tell the store its queued records
          are now on the server (pending → synced happens without a manual

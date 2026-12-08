@@ -11,9 +11,9 @@ import { LANGS, useI18n } from '../../lib/i18n'
 export function Header({ onOpenDrawer }: { onOpenDrawer: () => void }) {
   const navigate = useNavigate()
   const {
-    online, setOnline, syncing, lastSyncAt, pendingCount, conflictCount,
+    online, syncing, lastSyncAt, pendingCount, conflictCount, syncStatus,
     theme, toggleTheme, notifications, markAllRead,
-    actor, roles, switchRole, signOut, permissions, canManageAccounts,
+    actor, roles, switchRole, signOut, permissions, canManageAccounts, organization,
   } = useStore()
   const { syncNow } = useStore() as unknown as { syncNow: () => void }
   const { t, lang, setLang } = useI18n()
@@ -53,7 +53,7 @@ export function Header({ onOpenDrawer }: { onOpenDrawer: () => void }) {
       </button>
 
       <div className="hide-sm" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <Badge tone="neutral">{t('app.org')}</Badge>
+        <Badge tone="neutral">{organization.name || t('app.org')}</Badge>
       </div>
 
       <form className="header__search" onSubmit={submit} role="search">
@@ -72,15 +72,23 @@ export function Header({ onOpenDrawer }: { onOpenDrawer: () => void }) {
 
       <span className="spacer" />
 
+      {/* Live save state — every change is saved automatically; this shows
+          where it is (saving, saved, waiting offline, retrying, conflicts). */}
       <button
         className="status-pill hide-sm"
-        data-state={syncing ? 'syncing' : online ? 'online' : 'offline'}
-        onClick={() => setOnline(!online)}
-        title={t('header.toggleConnectivity')}
-        aria-label={t('header.connection', { state: syncing ? t('header.syncing') : online ? t('header.online') : t('header.offline') })}
+        data-state={conflictCount ? 'offline' : syncStatus.state === 'saving' || syncing ? 'syncing' : syncStatus.state === 'saved' || syncStatus.state === 'local' ? 'online' : 'offline'}
+        onClick={() => navigate(conflictCount ? '/sync?tab=conflicts' : '/sync')}
+        title={t('save.openSync', 'Open synchronization details')}
+        aria-live="polite"
       >
         <span className="status-pill__dot" />
-        {syncing ? t('header.syncing') : online ? t('header.online') : t('header.offline')}
+        {conflictCount
+          ? t('save.conflicts', '{n} to choose').replace('{n}', String(conflictCount))
+          : syncStatus.state === 'saving' || syncing ? t('save.saving', 'Saving…')
+            : syncStatus.state === 'offline' || !online ? (pendingCount ? t('save.offline', 'Offline — {n} waiting').replace('{n}', String(pendingCount)) : t('header.offline'))
+              : syncStatus.state === 'error' ? t('save.error', 'Not saved yet — retrying')
+                : syncStatus.state === 'local' ? t('save.local', 'Saved on this device')
+                  : t('save.saved', 'All changes saved')}
       </button>
 
       <span className="t-xs t-subtle hide-sm nowrap">

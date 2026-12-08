@@ -9,12 +9,13 @@ import {
   type ReactNode,
 } from 'react'
 import type { AttachedFile, Category, Company, FormDef } from './types'
-import { companies as seedCompanies, seedForm, syncQueue as seedQueue, categories as TAXONOMY_CATEGORIES, statuses as TAXONOMY_STATUSES } from './seed'
+import { companies as seedCompanies, seedForm, categories as TAXONOMY_CATEGORIES, statuses as TAXONOMY_STATUSES } from './seed'
 import { useToast } from '../components/ui/primitives'
 import { normalizeCompany, registerCategoryId, unregisterCategoryId } from './normalize'
 import { markCategoryCustomized, unmarkCategoryCustomized } from './categoryLabels'
 import {
   SEED_FIELD_DEFS,
+  EXTRA_BUILTINS,
   moveField,
   type CustomFieldDef,
   type FieldDraft,
@@ -34,13 +35,18 @@ import {
 import {
   approveAccount,
   changePassword as changeAccountPassword,
+  checkSession,
   countPendingAccounts,
-  ensureSeededAccounts,
   endSession,
   getAccount,
+  getSession,
+  refreshAccounts,
   rejectAccount,
+  serverKnown,
+  startSession,
   subscribeAccounts,
   updateAccount,
+  type ChangePasswordResult,
   type PhotoVisibility,
 } from './auth'
 import {
@@ -50,13 +56,45 @@ import {
   getProfilePhotoUrl,
   saveProfilePhoto,
 } from './profilePicture'
-import { recordAudit, readAudit, subscribeAudit, type AuditEntry } from './audit'
+import { recordHistory, flushHistory } from './recordHistory'
+import { readDevicePrefs, subscribeDevicePrefs } from './devicePrefs'
+import { mergeAudit, recordAudit, readAudit, subscribeAudit, type AuditEntry } from './audit'
 import { currentLang, translate } from './i18n'
 import { applyUiOverrides, pruneOverrides, type UiOverrides, type ElementStyleOverride } from './uiOverrides'
-import { PROFILE_KEYS, scheduleProfileSave } from './profileFile'
-import { mergeServerCompanies, pullServerChanges, pushServerChanges } from './serverSync'
-import { PROFILE_FLUSHED_EVENT, RASTER_EVENT } from './events'
-import { browserStoreSet } from './browserStore'
+import { PROFILE_KEYS, getProfileStatus, markProfileOnline, scheduleProfileSave } from './profileFile'
+import { listServerRecords, pullChanges, pushTombstones } from './serverSync'
+import { fetchServerInstance } from './browserReset'
+import { getSyncRev } from './profileFile'
+import { JOURNAL_PULL_EVENT, RASTER_EVENT, SESSION_CHECK_EVENT } from './events'
+import {
+  adoptLegacyPending,
+  applyServerConflicts,
+  beaconQueued,
+  clearQueue,
+  dirtyEntry,
+  dirtyIds,
+  getConflicts,
+  getSyncStatus,
+  mergePulled,
+  noteError as noteSyncError,
+  noteReceived,
+  onSyncStatus,
+  pendingCount as queuedCount,
+  pushQueued,
+  queueWhole,
+  relabel,
+  resolveConflictOnServer,
+  setSyncState,
+  trackChanges,
+  type PulledRecord,
+  type SyncConflict,
+  type SyncStatus,
+} from './recordSync'
+import { DEVICE_VIEW_KEYS } from './deviceView'
+import { BACKUP_EVENT } from './backup'
+import { collectInline, offloadInline, replaceInline } from './fileStore'
+import { fetchReads, markReadOnServer, pullJournal, queueJournal, type JournalEntry } from './journal'
+import { browserStoreSet, readCached, keepOversized } from './browserStore'
 import { DEFAULT_SECTIONS, type FormSectionDef } from './customFields'
 
 const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
@@ -162,10 +200,16 @@ const sanitizeSections = (input?: FormSectionDef[] | null): FormSectionDef[] => 
 /** The signed-in identity survives reloads, like a real session. */
 function readActor(): Actor {
   try {
+    const session = getSession()
     const raw = localStorage.getItem(ACTOR_KEY)
-    if (!raw) return DEFAULT_ACTOR
-    const parsed = JSON.parse(raw) as Partial<Actor>
-    return { ...DEFAULT_ACTOR, ...parsed }
+    const parsed = raw ? (JSON.parse(raw) as Partial<Actor>) : null
+    if (session) {
+      /* The session is the identity; the stored actor only adds an
+         administrator's "preview as role" choice for the same account. */
+      const sameAccount = parsed?.id === session.accountId
+      return { id: session.accountId, name: session.name, email: session.email, roleId: sameAccount && parsed?.roleId ? parsed.roleId : session.roleId }
+    }
+    return parsed ? { ...DEFAULT_ACTOR, ...parsed } : DEFAULT_ACTOR
   } catch {
     return DEFAULT_ACTOR
   }
@@ -214,13 +258,38 @@ const FIELD_KEY = PROFILE_KEYS.fields
  * user adds in the Add Company panel must be there after a reload, and must
  * follow the same storage rules as the records themselves.
  */
+/** Built-ins shipped after a list was saved are appended ONCE per device
+ *  (remembered in OFFERED_KEY), so a built-in the user later removes on
+ *  purpose is not resurrected on every load. */
+const OFFERED_KEY = 'geocorp.fields.extraOffered.v1'
+function withExtraBuiltins(defs: CustomFieldDef[]): CustomFieldDef[] {
+  let offered: string[] = []
+  try { offered = JSON.parse(localStorage.getItem(OFFERED_KEY) ?? '[]') as string[] } catch { offered = [] }
+  const have = new Set(defs.map((d) => d.id))
+  const haveKeys = new Set(defs.map((d) => d.key))
+  const add = EXTRA_BUILTINS.filter((d) => !have.has(d.id) && !haveKeys.has(d.key) && !offered.includes(d.id))
+  const mark = EXTRA_BUILTINS.map((d) => d.id)
+  try { localStorage.setItem(OFFERED_KEY, JSON.stringify(mark)) } catch { /* private mode */ }
+  if (!add.length) return defs
+  /* Insert next to related built-ins rather than at the very end. */
+  const out = [...defs]
+  const after: Record<string, string> = { region: 'governorate', tags: 'note', employees: 'registerCode', revenue: 'employees' }
+  for (const def of add) {
+    const anchor = out.findIndex((d) => d.key === after[def.key])
+    const copy = { ...def }
+    if (anchor >= 0) out.splice(anchor + 1, 0, copy)
+    else out.push(copy)
+  }
+  return out
+}
+
 function readFields(): CustomFieldDef[] {
   try {
     const raw = localStorage.getItem(FIELD_KEY)
     if (!raw) return SEED_FIELD_DEFS
     const parsed = JSON.parse(raw) as CustomFieldDef[]
     if (!Array.isArray(parsed) || !parsed.length) return SEED_FIELD_DEFS
-    return parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string')
+    return withExtraBuiltins(parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string'))
   } catch {
     return SEED_FIELD_DEFS
   }
@@ -266,7 +335,7 @@ function readCategories(): Category[] {
 
 function readData(): { companies: Company[]; form: FormDef } | null {
   try {
-    const raw = localStorage.getItem(DATA_KEY)
+    const raw = readCached(DATA_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as { companies?: Company[]; form?: FormDef }
     if (!parsed.companies?.length || !parsed.form) return null
@@ -326,6 +395,12 @@ interface Store {
   /** Permanent, irreversible removal — offered only on the archive screen. */
   deleteCompany: (id: string) => void
   duplicateCompany: (id: string) => void
+  /** Put deleted records back exactly as they were (Undo). Records still present are left alone. */
+  reinstateCompanies: (records: Company[]) => void
+  /** True while any shipped sample company is still in the registry. */
+  hasSampleData: boolean
+  /** Remove every shipped sample company (archived ones too). Returns what was removed, for Undo. */
+  deleteSampleData: () => Company[]
   categories: Category[]
   addCategory: (draft: { name: string; description?: string; color: string; icon: Category['icon'] }) => Category
   updateCategory: (id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon'>>) => void
@@ -333,6 +408,16 @@ interface Store {
   removeCategory: (id: string) => boolean
   pendingCount: number
   conflictCount: number
+  /** Live save / sync state for the header indicator and the error banner. */
+  syncStatus: SyncStatus
+  /** Open conflicts (same field changed differently on two devices). */
+  conflicts: SyncConflict[]
+  resolveConflict: (id: string, keep: 'local' | 'server') => Promise<{ ok: boolean; error?: string }>
+  retrySync: () => void
+  /** Throw away this device's unsent edits and reload the saved (server) copy. */
+  discardPending: () => Promise<boolean>
+  organization: Organization
+  setOrganization: (next: Organization) => void
 
   /* forms */
   form: FormDef
@@ -382,7 +467,7 @@ interface Store {
   setPhotoVisibility: (visibility: PhotoVisibility) => void
 
   /* password */
-  changePassword: (currentPassword: string, newPassword: string) => Promise<{ ok: boolean; error?: 'current' | 'policy' | 'same' }>
+  changePassword: (currentPassword: string, newPassword: string) => Promise<ChangePasswordResult>
 
   /* audit */
   audit: AuditEntry[]
@@ -396,7 +481,7 @@ interface Store {
   /** Pending self-registration accounts awaiting administrator review. */
   pendingUsers: number
   /** Approve or reject a pending registration; keeps bell notifications in step. */
-  reviewAccount: (accountId: string, decision: 'approve' | 'reject') => { ok: boolean; name?: string }
+  reviewAccount: (accountId: string, decision: 'approve' | 'reject') => Promise<{ ok: boolean; name?: string }>
 }
 
 export type NotificationAction =
@@ -417,6 +502,41 @@ export interface NotificationItem {
 
 const NOTIFICATIONS_KEY = 'geocorp.notifications.v1'
 
+/** Sync runs whenever a GeoCorp server is (or was) available. */
+const syncEnabled = (): boolean => getProfileStatus().mode === 'file' || serverKnown()
+
+/** New ids never collide across devices (two devices offline could pick the same 4-digit id before). */
+export const newCompanyId = (): string => `c-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+
+export interface Organization { name: string; country: string; currency: string; timezone: string; units?: 'metric' | 'imperial'; dateFormat?: string }
+export const DEFAULT_ORGANIZATION: Organization = { name: '', country: '', currency: 'USD', timezone: '' }
+const readOrganization = (): Organization => {
+  try {
+    const raw = localStorage.getItem(PROFILE_KEYS.organization)
+    return raw ? { ...DEFAULT_ORGANIZATION, ...(JSON.parse(raw) as Partial<Organization>) } : DEFAULT_ORGANIZATION
+  } catch { return DEFAULT_ORGANIZATION }
+}
+
+/** Stored role list, with the administrator always holding every permission. */
+const sanitizeRoles = (input: RoleDef[] | null | undefined): RoleDef[] => {
+  if (!Array.isArray(input) || !input.length) return SEEDED_ROLES
+  const byId = new Map(input.filter((r) => r && typeof r.id === 'string').map((r) => [r.id, r]))
+  return SEEDED_ROLES.map((seed) => {
+    const stored = byId.get(seed.id)
+    if (!stored || seed.id === 'admin') return seed
+    return { ...seed, permissions: Array.isArray(stored.permissions) ? stored.permissions : seed.permissions }
+  })
+}
+const readRoles = (): RoleDef[] => {
+  try {
+    const raw = localStorage.getItem(PROFILE_KEYS.roles)
+    return sanitizeRoles(raw ? (JSON.parse(raw) as RoleDef[]) : null)
+  } catch { return SEEDED_ROLES }
+}
+
+/** Ids of the companies that ship with the app (sample data until real data is imported). */
+export const SAMPLE_IDS: ReadonlySet<string> = new Set(seedCompanies.map((c) => c.id))
+
 const StoreCtx = createContext<Store | null>(null)
 
 export const useStore = () => {
@@ -430,7 +550,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefs] = useState<Prefs>(readPrefs)
   const [online, setOnlineState] = useState(() => navigator.onLine)
   const [syncing, setSyncing] = useState(false)
-  const [lastSyncAt, setLastSyncAt] = useState<string | null>('2026-11-22T08:04:00Z')
+  const [lastSyncAt, setLastSyncAt] = useState<string | null>(() => {
+    try { return localStorage.getItem('geocorp.sync.lastAt.v1') } catch { return null }
+  })
+  useEffect(() => {
+    try { if (lastSyncAt) localStorage.setItem('geocorp.sync.lastAt.v1', lastSyncAt) } catch { /* private mode */ }
+  }, [lastSyncAt])
   /* Categories register themselves with the normalize registry inside readCategories,
      and MUST run before the records are normalised below. */
   const [categoryList, setCategoryList] = useState<Category[]>(readCategories)
@@ -442,25 +567,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [fieldDefs, setFieldDefs] = useState<CustomFieldDef[]>(readFields)
   const companiesRef = useRef<Company[]>(companies)
   useEffect(() => { companiesRef.current = companies }, [companies])
+  const schedulePushRef = useRef<(delay?: number) => void>(() => undefined)
   const [actor, setActor] = useState<Actor>(readActor)
   const actorRef = useRef(actor)
   useEffect(() => { actorRef.current = actor }, [actor])
-  const [roles, setRoles] = useState<RoleDef[]>(SEEDED_ROLES)
+  const [roles, setRoles] = useState<RoleDef[]>(readRoles)
+  useEffect(() => {
+    try {
+      const next = JSON.stringify(roles)
+      if (localStorage.getItem(PROFILE_KEYS.roles) !== next) {
+        localStorage.setItem(PROFILE_KEYS.roles, next)
+        scheduleProfileSave()
+      }
+    } catch { /* storage unavailable — roles stay in memory */ }
+  }, [roles])
+  const [organization, setOrganizationState] = useState<Organization>(readOrganization)
+  const setOrganization = useCallback((next: Organization) => {
+    setOrganizationState(next)
+    try { localStorage.setItem(PROFILE_KEYS.organization, JSON.stringify(next)) } catch { /* private mode */ }
+    scheduleProfileSave()
+  }, [])
   /* The signed-in member's profile picture (object URL) and the audit trail. */
   const [profilePhotoUrl, setProfilePhotoUrl] = useState<string | null>(null)
   const [audit, setAudit] = useState<AuditEntry[]>(readAudit)
 
   /* First run: materialise the seeded accounts (hashed with PBKDF2) before any
      sign-in, and load this member's profile picture. */
-  const seededRef = useRef(false)
-  useEffect(() => {
-    if (seededRef.current) return
-    seededRef.current = true
-    void ensureSeededAccounts().then(() => {
-      setPendingUsers(countPendingAccounts())
-      void loadProfilePhoto(actor.id)
-    })
-  }, [actor.id])
+  useEffect(() => { setPendingUsers(countPendingAccounts()) }, [])
   useEffect(() => { void loadProfilePhoto(actor.id) }, [actor.id])
   /* Keep every profile-picture view in sync with the IndexedDB store. */
   useEffect(() => {
@@ -479,12 +612,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     } catch {
       /* private mode — fall through to seeds */
     }
-    return [
-      { id: 'n1', title: tx('notifItem.n1.title', 'Conflict requires review'), body: tx('notifItem.n1.body', 'MediCore Labs has 2 conflicting field edits.'), at: '2026-11-22T09:10:00Z', read: false },
-      { id: 'n2', title: tx('notifItem.n2.title', 'Import completed'), body: tx('notifItem.n2.body', '128 records imported into Companies with 3 skipped.'), at: '2026-11-22T07:40:00Z', read: false },
-      { id: 'n3', title: tx('notifItem.n3.title', 'Backup verified'), body: tx('notifItem.n3.body', 'Overnight backup of Acme Holding passed checksum verification.'), at: '2026-11-21T02:00:00Z', read: false },
-      { id: 'n4', title: tx('notifItem.n4.title', 'Storage warning'), body: tx('notifItem.n4.body', 'Offline map storage is at 78% of the device quota.'), at: '2026-11-20T19:15:00Z', read: true },
-    ]
+    return []
   })
   useEffect(() => {
     try {
@@ -542,12 +670,64 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [prefs, resolvedTheme])
 
+  /* Queue every user edit for the field-level sync (all mutation paths land
+     here), relabel the badges and schedule the automatic send. */
+  const trackedRef = useRef<Company[]>(companies)
+  const historyReady = useRef(false)
+  useEffect(() => {
+    const flush = () => flushHistory()
+    window.addEventListener('pagehide', flush)
+    return () => window.removeEventListener('pagehide', flush)
+  }, [])
+  const legacyAdopted = useRef(false)
+  useEffect(() => {
+    if (!legacyAdopted.current) {
+      legacyAdopted.current = true
+      if (syncEnabled()) adoptLegacyPending(companies)
+    }
+    const prev = trackedRef.current
+    trackedRef.current = companies
+    if (historyReady.current) { try { recordHistory(prev, companies, actorRef.current.name) } catch { /* history is best effort */ } }
+    historyReady.current = true
+    if (!syncEnabled()) return
+    if (trackChanges(prev, companies)) {
+      setCompanies((list) => relabel(list))
+      schedulePushRef.current(400)
+    }
+  }, [companies])
+
+  /* Photos / documents still stored inside records (older versions, offline
+     uploads, archive imports) move to the server file store automatically:
+     uploaded once, then the record keeps only the short /api/files URL. The
+     replacement is applied to the CURRENT list, so an edit made meanwhile is
+     never overwritten; it syncs like any other field change. */
+  const offloadBusy = useRef(false)
+  useEffect(() => {
+    if (!syncEnabled() || !getSession()?.token || offloadBusy.current) return
+    const timer = window.setTimeout(() => {
+      if (!navigator.onLine) return
+      const candidates = companiesRef.current.filter((c) => collectInline(c).size > 0)
+      if (!candidates.length) return
+      offloadBusy.current = true
+      void offloadInline(candidates)
+        .then((map) => {
+          if (!map.size) return
+          setCompanies((list) => list.map((c) => replaceInline(c, map)))
+        })
+        .catch(() => { /* retried on the next change */ })
+        .finally(() => { offloadBusy.current = false })
+    }, 2500)
+    return () => window.clearTimeout(timer)
+  }, [companies, online])
+
   useEffect(() => {
     const json = JSON.stringify({ companies, form })
     try {
       localStorage.setItem(DATA_KEY, json)
     } catch {
-      /* quota exceeded — the session continues in memory */
+      /* Quota exceeded (large registries): IndexedDB below keeps the data;
+         the older localStorage copy is removed so a reload never shows it. */
+      keepOversized(DATA_KEY, json)
     }
     void browserStoreSet(DATA_KEY, json)
     scheduleProfileSave()
@@ -679,21 +859,64 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const next = { ...c, ...patch }
         if (patch.categoryId !== undefined && !knownCategoryIds.has(patch.categoryId)) next.categoryId = c.categoryId
         if (patch.statusId !== undefined && !STATUS_IDS.has(patch.statusId)) next.statusId = c.statusId
-        return { ...next, updatedAt: new Date().toISOString(), syncState: navigator.onLine ? 'synced' : 'pending' }
+        return { ...next, updatedAt: new Date().toISOString(), syncState: 'pending' }
       }),
     )
   }, [knownCategoryIds])
 
   const pushNotification = useCallback((draft: { title: string; body: string; action?: NotificationAction; audience?: 'admin' }) => {
-    setNotifications((prev) => [
-      { id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: new Date().toISOString(), read: false, ...draft },
-      ...prev,
-    ])
+    const item: NotificationItem = { id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: new Date().toISOString(), read: false, ...draft }
+    setNotifications((prev) => [item, ...prev])
+    /* Every device (and every administrator) sees it through the server journal. */
+    const { read: _read, ...shared } = item
+    queueJournal({ ...shared, kind: 'notification' } as unknown as JournalEntry)
   }, [])
+
+  /* Pull the shared journal: audit entries and notifications from every device. */
+  const pullJournalNow = useCallback(async () => {
+    const entries = await pullJournal()
+    if (!entries) return
+    if (entries.length) {
+      mergeAudit(entries.filter((e) => e.kind === 'audit'))
+      const incoming = entries.filter((e) => e.kind === 'notification')
+      if (incoming.length) {
+        setNotifications((prev) => {
+          const known = new Set(prev.map((n) => n.id))
+          const fresh: NotificationItem[] = incoming
+            .filter((e) => !known.has(e.id))
+            .map((e) => ({
+              id: e.id, at: e.at, read: false,
+              title: String(e.title ?? ''), body: String(e.body ?? ''),
+              action: e.action as NotificationAction | undefined,
+              audience: e.audience === 'admin' ? 'admin' : undefined,
+            }))
+          return fresh.length ? [...fresh, ...prev].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 300) : prev
+        })
+      }
+    }
+    const reads = await fetchReads(actorRef.current.id)
+    if (reads && reads.size) setNotifications((prev) => (prev.some((n) => !n.read && reads.has(n.id)) ? prev.map((n) => (reads.has(n.id) ? { ...n, read: true } : n)) : prev))
+  }, [])
+  useEffect(() => {
+    void pullJournalNow()
+    const onPull = () => void pullJournalNow()
+    window.addEventListener(JOURNAL_PULL_EVENT, onPull)
+    window.addEventListener('focus', onPull)
+    window.addEventListener('online', onPull)
+    const id = window.setInterval(onPull, 60_000)
+    return () => {
+      window.removeEventListener(JOURNAL_PULL_EVENT, onPull)
+      window.removeEventListener('focus', onPull)
+      window.removeEventListener('online', onPull)
+      window.clearInterval(id)
+    }
+  }, [pullJournalNow])
+  /* Another member (or role) signing in sees their own journal at once. */
+  useEffect(() => { void pullJournalNow() }, [actor.id, actor.roleId, pullJournalNow])
 
   const createCompany = useCallback((input: Partial<Company>, opts?: { silent?: boolean }) => {
     const actorSnapshot = actorRef.current
-    const id = `c-${Math.floor(Math.random() * 9000) + 1000}`
+    const id = newCompanyId()
     const company: Company = normalizeCompany({
       id,
       name: input.name || 'Untitled company',
@@ -714,7 +937,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       tags: input.tags || [],
       contacts: input.contacts || [],
       formVersion: 3,
-      syncState: navigator.onLine ? 'synced' : 'pending',
+      syncState: 'pending',
       updatedAt: new Date().toISOString(),
       createdAt: new Date().toISOString(),
       createdBy: actorSnapshot.name,
@@ -794,7 +1017,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const deleteCompany = useCallback((id: string) => {
+    /* The sync queue records the deletion (trackChanges) and tells the
+       server — and through it every other device — even when made offline. */
     setCompanies((prev) => prev.filter((c) => c.id !== id))
+  }, [])
+
+  const reinstateCompanies = useCallback((records: Company[]) => {
+    if (!records.length) return
+    const now = new Date().toISOString()
+    setCompanies((prev) => {
+      const present = new Set(prev.map((c) => c.id))
+      const back = records.filter((c) => !present.has(c.id)).map((c) => ({ ...c, updatedAt: now, syncState: 'pending' as const }))
+      return back.length ? [...back, ...prev] : prev
+    })
+  }, [])
+
+  const hasSampleData = useMemo(() => companies.some((c) => SAMPLE_IDS.has(c.id)), [companies])
+  const deleteSampleData = useCallback(() => {
+    const removed = companiesRef.current.filter((c) => SAMPLE_IDS.has(c.id))
+    if (removed.length) {
+      setCompanies((prev) => prev.filter((c) => !SAMPLE_IDS.has(c.id)))
+      recordAudit({ actor: actorRef.current.name, action: 'Deleted sample data', target: `${removed.length} records`, kind: 'data', tone: 'warning' })
+    }
+    return removed
   }, [])
 
   const duplicateCompany = useCallback((id: string) => {
@@ -803,19 +1048,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!src) return prev
       const copy: Company = {
         ...src,
-        id: `c-${Math.floor(Math.random() * 9000) + 1000}`,
+        id: newCompanyId(),
         name: `${src.name} (copy)`,
         createdBy: actorRef.current.name,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        syncState: navigator.onLine ? 'synced' : 'pending',
+        syncState: 'pending',
       }
       return [copy, ...prev]
     })
   }, [])
 
   const markAllRead = useCallback(() => {
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+    setNotifications((prev) => {
+      void markReadOnServer(actorRef.current.id, prev.filter((n) => !n.read).map((n) => n.id))
+      return prev.map((n) => ({ ...n, read: true }))
+    })
   }, [])
 
   /**
@@ -823,27 +1071,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * Flips the account status, resolves every notification pointing at the
    * account and pushes a short result notification so the trail stays auditable.
    */
-  const reviewAccount = useCallback((accountId: string, decision: 'approve' | 'reject') => {
-    const reviewed = decision === 'approve' ? approveAccount(accountId) : rejectAccount(accountId)
+  const reviewAccount = useCallback(async (accountId: string, decision: 'approve' | 'reject') => {
+    const reviewed = decision === 'approve' ? await approveAccount(accountId) : await rejectAccount(accountId)
     if (!reviewed) return { ok: false }
-    setNotifications((prev) => [
-      {
-        id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        at: new Date().toISOString(),
-        read: false,
-        title: decision === 'approve'
-          ? tx('notif.accountApprovedTitle', 'Account approved')
-          : tx('notif.accountRejectedTitle', 'Registration rejected'),
-        body: decision === 'approve'
-          ? tx('notif.accountApprovedBody', '{name} can now sign in.', { name: reviewed.name })
-          : tx('notif.accountRejectedBody', '{name} was not granted access.', { name: reviewed.name }),
-      },
-      ...prev.map((n) => (n.action?.kind === 'account-approval' && n.action.accountId === accountId ? { ...n, read: true, action: undefined } : n)),
-    ])
+    setNotifications((prev) => prev.map((n) => (n.action?.kind === 'account-approval' && n.action.accountId === accountId ? { ...n, read: true, action: undefined } : n)))
+    pushNotification({
+      title: decision === 'approve'
+        ? tx('notif.accountApprovedTitle', 'Account approved')
+        : tx('notif.accountRejectedTitle', 'Registration rejected'),
+      body: decision === 'approve'
+        ? tx('notif.accountApprovedBody', '{name} can now sign in.', { name: reviewed.name })
+        : tx('notif.accountRejectedBody', '{name} was not granted access.', { name: reviewed.name }),
+      audience: 'admin',
+    })
+    recordAudit({ actor: actorRef.current.name, action: decision === 'approve' ? 'Approved registration' : 'Rejected registration', target: reviewed.name, kind: 'access', tone: decision === 'approve' ? 'success' : 'warning' })
     return { ok: true, name: reviewed.name }
-  }, [])
+  }, [pushNotification])
 
-  /* Simulated sync: flips pending records to synced and stamps the clock */
   /* ---------------------------- Field definitions --------------------------- */
   const addField = useCallback((draft: FieldDraft) => {
     let created: CustomFieldDef | null = null
@@ -901,187 +1145,333 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setFieldDefs(SEED_FIELD_DEFS.map((d) => ({ ...d, options: d.options ? [...d.options] : undefined })))
   }, [])
 
+  /* ---------------------------- record sync v2 ----------------------------
+     Field-level, conflict-safe and fully automatic (see lib/recordSync.ts):
+     every edit is queued per field the moment it is made, sent within ~0.4 s,
+     retried with growing pauses when the server is unreachable, and merged
+     into other devices live. Nothing here depends on device clocks. */
+  const [syncStatus, setSyncStatusState] = useState<SyncStatus>(getSyncStatus)
+  const [conflicts, setConflicts] = useState<SyncConflict[]>(getConflicts)
+  useEffect(() => onSyncStatus(() => {
+    setSyncStatusState(getSyncStatus())
+    setConflicts(getConflicts())
+  }), [])
+
+  /** Merge server records (+ relabel sync badges) into the live list. */
+  const applyMerged = useCallback((incoming: PulledRecord[]): boolean => {
+    const { merged, changed } = mergePulled(companiesRef.current, incoming)
+    const labelled = relabel(changed ? merged : companiesRef.current)
+    if (labelled !== companiesRef.current) {
+      companiesRef.current = labelled
+      setCompanies(labelled)
+    }
+    return changed
+  }, [])
+
+  const pushTimer = useRef<number | undefined>(undefined)
+  const pushing = useRef(false)
+  const pushAgain = useRef(false)
+  const pushFailures = useRef(0)
+  const runPushRef = useRef<() => Promise<boolean>>(async () => true)
+  const schedulePush = useCallback((delay = 400) => {
+    window.clearTimeout(pushTimer.current)
+    /* Automatic sync switched off on this device: edits stay safely queued
+       until “Sync now” (or the switch goes back on). */
+    if (!readDevicePrefs().autoSync) return
+    pushTimer.current = window.setTimeout(() => { void runPushRef.current() }, delay)
+  }, [])
+  schedulePushRef.current = schedulePush
+
+  /** Send the queued edits now. Resolves true when nothing is left to send. */
+  const runPush = useCallback(async (): Promise<boolean> => {
+    if (!syncEnabled()) return true
+    if (!queuedCount()) {
+      if (getSyncStatus().state !== 'saved') setSyncState('saved', { error: null, nextRetryAt: null })
+      return true
+    }
+    if (pushing.current) { pushAgain.current = true; return false }
+    pushing.current = true
+    setSyncState('saving')
+    try {
+      const out = await pushQueued(companiesRef.current, actorRef.current.name)
+      if (out.ok) {
+        pushFailures.current = 0
+        applyMerged(out.results.map((r) => ({ data: r.record ?? ({ id: r.id } as Company), deleted: r.deleted, writeRev: r.writeRev })))
+        markProfileOnline()
+        setLastSyncAt(new Date().toISOString())
+        setSyncState(queuedCount() ? 'saving' : 'saved', { error: null, nextRetryAt: null })
+        if (queuedCount()) schedulePush(60)
+        return !queuedCount()
+      }
+      pushFailures.current += 1
+      const delay = [2, 5, 15, 30, 60, 120, 300][Math.min(pushFailures.current - 1, 6)] * 1000
+      setSyncState(out.offline || !navigator.onLine ? 'offline' : 'error', { error: out.error, nextRetryAt: Date.now() + delay })
+      if (!out.offline) noteSyncError(out.error)
+      schedulePush(delay)
+      return false
+    } finally {
+      pushing.current = false
+      if (pushAgain.current) { pushAgain.current = false; schedulePush(60) }
+    }
+  }, [applyMerged, schedulePush])
+  runPushRef.current = runPush
+
   /**
-   * Real server sync: pull other devices' records/meta (per-record
-   * last-write-wins), push the local set, then flip queued records to
-   * synced. Resolves ok:false when no API answers (static hosting) so the
-   * caller can keep the legacy simulated behaviour.
+   * Once per device and server data folder: compare the full record lists.
+   * Records the server has never seen (sample data on a fresh server, edits
+   * made before this build) are queued for sending; server records and
+   * deletions are merged in. Afterwards only deltas travel.
+   */
+  const reconcileOnce = useCallback(async () => {
+    const KEY = 'geocorp.sync.reconciled.v2'
+    const instance = await fetchServerInstance()
+    if (!instance) return
+    try { if (localStorage.getItem(KEY) === instance.id) return } catch { return }
+    const listing = await listServerRecords()
+    if (!listing) return
+    const known = new Set(listing.records.map((r) => r.data?.id))
+    applyMerged(listing.records)
+    const missing = companiesRef.current.filter((c) => !known.has(c.id))
+    if (missing.length) {
+      queueWhole(missing)
+      setCompanies((list) => relabel(list))
+    }
+    try { localStorage.setItem(KEY, instance.id) } catch { /* private mode */ }
+  }, [applyMerged])
+
+  /**
+   * Pull other devices' changes (and send ours first unless told not to).
+   * Resolves ok:false when no server answers.
    */
   const syncInFlight = useRef(false)
+  const syncAgain = useRef(false)
   const runSync = useCallback(async (opts?: { push?: boolean }): Promise<{ ok: boolean }> => {
-    /* Single-flight: the boot tick, the 30 s cadence, focus/online wakes and
-       the manual button all coalesce into one in-progress sync. */
-    if (syncInFlight.current) return { ok: true }
+    if (syncInFlight.current) {
+      syncAgain.current = true
+      return { ok: true }
+    }
     syncInFlight.current = true
     try {
-      const pulled = await pullServerChanges()
-      let next = companiesRef.current
-      if (pulled) {
-        const { merged, changed } = mergeServerCompanies(next, pulled.companies)
-        if (changed) {
-          next = merged
-          setCompanies(merged)
-        }
-        /* Meta written by another device since our cursor — adopt it wholesale. */
-        for (const entry of pulled.meta) {
-          try {
-            if (entry.key === PROFILE_KEYS.fields && Array.isArray(entry.value)) {
-              setFieldDefs(entry.value as CustomFieldDef[])
-            } else if (entry.key === PROFILE_KEYS.categories && Array.isArray(entry.value)) {
-              setCategoryList(entry.value as Category[])
-            } else if (entry.key === PROFILE_KEYS.records && entry.value && typeof entry.value === 'object') {
-              const form = (entry.value as { form?: FormDef }).form
-              if (form && typeof form === 'object' && form.id) setForm(form)
-            } else if (entry.key === PREFS_KEY && entry.value && typeof entry.value === 'object') {
-              /* Preferences apply live (the theme/layout effect re-runs);
-                 merge over the previous value so missing fields keep defaults. */
-              const incoming = entry.value as Partial<Prefs>
-              if (incoming.appearance && typeof incoming.appearance === 'object') {
-                setPrefs((prev) => ({ ...prev, ...incoming, appearance: { ...prev.appearance, ...incoming.appearance } }) as Prefs)
-              }
-            } else {
-              /* Everything else in the envelope (layer tombstones, imagery-kind
-                 overrides) lands straight in browser storage — the modules that
-                 own those keys re-read them on their next render. */
-              localStorage.setItem(entry.key, JSON.stringify(entry.value))
-              if (entry.key.startsWith('geocorp.raster.')) window.dispatchEvent(new Event(RASTER_EVENT))
+      await reconcileOnce()
+      await pushTombstones() /* deletions queued by earlier builds */
+      if (opts?.push !== false) await runPush()
+      const pulled = await pullChanges()
+      if (!pulled) return { ok: false }
+      applyServerConflicts(pulled.conflicts)
+      const changed = applyMerged(pulled.records)
+      if (changed) noteReceived(pulled.records.length)
+      /* Meta written by another device since our cursor — adopt it. */
+      for (const entry of pulled.meta) {
+        try {
+          if (DEVICE_VIEW_KEYS.has(entry.key)) continue /* each device keeps its own map view */
+          if (entry.key === PROFILE_KEYS.fields && Array.isArray(entry.value)) {
+            setFieldDefs(entry.value as CustomFieldDef[])
+          } else if (entry.key === PROFILE_KEYS.categories && Array.isArray(entry.value)) {
+            setCategoryList(entry.value as Category[])
+          } else if (entry.key === PROFILE_KEYS.roles && Array.isArray(entry.value)) {
+            setRoles(sanitizeRoles(entry.value as RoleDef[]))
+          } else if (entry.key === PROFILE_KEYS.organization && entry.value && typeof entry.value === 'object') {
+            setOrganizationState({ ...DEFAULT_ORGANIZATION, ...(entry.value as Partial<Organization>) })
+          } else if (entry.key === PROFILE_KEYS.records && entry.value && typeof entry.value === 'object') {
+            const form = (entry.value as { form?: FormDef }).form
+            if (form && typeof form === 'object' && form.id) setForm(form)
+          } else if (entry.key === PREFS_KEY && entry.value && typeof entry.value === 'object') {
+            const incoming = entry.value as Partial<Prefs>
+            if (incoming.appearance && typeof incoming.appearance === 'object') {
+              setPrefs((prev) => ({ ...prev, ...incoming, appearance: { ...prev.appearance, ...incoming.appearance } }) as Prefs)
             }
-          } catch {
-            /* a malformed server value never blocks the rest of the sync */
+          } else {
+            /* Layer tombstones, imagery-kind overrides — straight to browser
+               storage; the owning modules re-read on their next render. */
+            const before = localStorage.getItem(entry.key)
+            const after = JSON.stringify(entry.value)
+            if (before !== after) {
+              localStorage.setItem(entry.key, after)
+              if (entry.key.startsWith('geocorp.raster.')) {
+                window.dispatchEvent(new Event(RASTER_EVENT))
+                window.dispatchEvent(new Event('geocorp:raster-stack'))
+              }
+              if (entry.key.startsWith('geocorp.basemap.')) window.dispatchEvent(new Event('geocorp:basemap'))
+            }
           }
+        } catch {
+          /* a malformed server value never blocks the rest of the sync */
         }
       }
-      /* Pushing rides the profile flush (debounced on every change); the
-         explicit push stays available for "Synchronize now". */
-      const pushed = opts?.push === false ? null : await pushServerChanges(next)
-      if (pushed !== null) {
-        setCompanies((prev) =>
-          prev.some((c) => c.syncState === 'pending' || c.syncState === 'syncing')
-            ? prev.map((c) => (c.syncState === 'pending' || c.syncState === 'syncing' ? { ...c, syncState: 'synced' } : c))
-            : prev,
-        )
-        setLastSyncAt(new Date().toISOString())
-        return { ok: true }
-      }
-      if (pulled !== null) {
-        /* Received other devices' changes — record the contact, but do not
-           flip pending records: only a push (or a flush) proves ours landed. */
-        setLastSyncAt(new Date().toISOString())
-        return { ok: true }
-      }
-      return { ok: false }
+      setLastSyncAt(new Date().toISOString())
+      return { ok: true }
     } finally {
       syncInFlight.current = false
+      if (syncAgain.current) {
+        syncAgain.current = false
+        window.setTimeout(() => { void runSyncRef.current?.({ push: false }) }, 0)
+      }
+    }
+  }, [runPush, applyMerged, reconcileOnce])
+  const runSyncRef = useRef<typeof runSync | null>(null)
+  runSyncRef.current = runSync
+
+  /* Live updates from every device on the network (Server-Sent Events). The
+     30 s poll below stays as a backup; EventSource reconnects by itself. */
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return
+    let source: EventSource | null = null
+    let timer: number | undefined
+    try {
+      source = new EventSource('/api/events')
+    } catch {
+      return
+    }
+    source.onmessage = (e) => {
+      let msg: { type?: string; rev?: number; id?: string; collection?: string } = {}
+      try { msg = JSON.parse(e.data) } catch { return }
+      switch (msg.type) {
+        case 'maps': window.dispatchEvent(new Event(RASTER_EVENT)); return
+        case 'shared': window.dispatchEvent(new Event(msg.collection === 'basemaps' ? 'geocorp:basemap' : 'geocorp:vector-layers')); return
+        case 'accounts': void refreshAccounts(); return
+        case 'sessions': window.dispatchEvent(new Event(SESSION_CHECK_EVENT)); return
+        case 'journal': window.dispatchEvent(new Event(JOURNAL_PULL_EVENT)); return
+        case 'backups': window.dispatchEvent(new Event(BACKUP_EVENT)); return
+        default: break
+      }
+      if (msg.type !== 'records' && msg.type !== 'hello' && msg.type !== 'restored') return
+      if (!readDevicePrefs().autoSync && msg.type !== 'restored') return
+      if (msg.type === 'records' && typeof msg.rev === 'number' && msg.rev <= getSyncRev()) return
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => { void runSyncRef.current?.({ push: false }) }, 120)
+    }
+    return () => {
+      window.clearTimeout(timer)
+      source?.close()
     }
   }, [])
 
   const syncNow = useCallback(() => {
-    if (!online) {
-      toast('Cannot synchronize while offline', 'warning')
+    if (!navigator.onLine) {
+      toast(tx('sync.toastOffline', 'You are offline — changes are kept on this device and sent automatically when the connection returns.'), 'warning')
       return
     }
     setSyncing(true)
     void runSync()
       .then((result) => {
         if (!result.ok) {
-          /* No API — keep the demo behaviour: queued records flip locally. */
-          setCompanies((prev) =>
-            prev.map((c) => (c.syncState === 'pending' || c.syncState === 'syncing' ? { ...c, syncState: 'synced' } : c)),
-          )
-          setLastSyncAt(new Date().toISOString())
+          toast(syncEnabled()
+            ? tx('sync.toastUnreachable', 'The GeoCorp server is not reachable — your changes are safe on this device and will be sent automatically.')
+            : tx('sync.toastLocalOnly', 'This copy runs without a server — everything is saved in this browser.'), 'warning')
+          return
         }
-        toast('All changes synchronized')
+        const left = queuedCount()
+        toast(left
+          ? tx('sync.toastPartial', '{n} changes are still waiting — they are retried automatically.', { n: left })
+          : tx('sync.toastDone', 'All changes are synchronized'), left ? 'warning' : 'success')
       })
-      .catch(() => toast('Synchronization failed — changes stay on this device', 'warning'))
+      .catch(() => toast(tx('sync.toastFailed', 'Synchronization failed — changes stay on this device and are retried automatically.'), 'warning'))
       .finally(() => setSyncing(false))
-  }, [online, toast, runSync])
+  }, [toast, runSync])
 
-  /* One silent pull shortly after mount: when IndexedDB already had a local
-     working set the profile-file pull is skipped (apply:false), so this is
-     what brings in another device's records without any user action. */
+  const discardPending = useCallback(async (): Promise<boolean> => {
+    const listing = await listServerRecords()
+    if (!listing) return false
+    const createdOnly = new Set(dirtyIds().filter((id) => dirtyEntry(id)?.created))
+    clearQueue()
+    const kept = companiesRef.current.filter((c) => !createdOnly.has(c.id))
+    const byId = new Map(listing.records.filter((r) => !r.deleted && r.data).map((r) => [r.data!.id, r.data as Company]))
+    const restored = kept.map((c) => byId.get(c.id) ?? c)
+    for (const [id, data] of byId) if (!restored.some((c) => c.id === id)) restored.push(data)
+    const next = relabel(restored.map((c) => ({ ...c, syncState: 'synced' as const })))
+    trackedRef.current = next
+    companiesRef.current = next
+    setCompanies(next)
+    recordAudit({ actor: actorRef.current.name, action: 'Discarded unsent changes', target: tx('sync.thisDeviceName', 'This device'), kind: 'system', tone: 'warning' })
+    return true
+  }, [])
+
+  /** Retry sending now (the error banner's "Retry now" button). */
+  const retrySync = useCallback(() => {
+    pushFailures.current = 0
+    void runSync()
+  }, [runSync])
+
+  const resolveConflict = useCallback(async (id: string, keep: 'local' | 'server') => {
+    const conflict = getConflicts().find((c) => c.id === id)
+    const result = await resolveConflictOnServer(id, keep, actorRef.current.name)
+    if (result.ok) {
+      if (conflict) {
+        const company = companiesRef.current.find((c) => c.id === conflict.companyId)
+        recordAudit({
+          actor: actorRef.current.name,
+          action: keep === 'local' ? 'Resolved conflict — kept the proposed value' : 'Resolved conflict — kept the saved value',
+          target: `${company?.name ?? conflict.companyId} · ${conflict.field}`,
+          kind: 'record', tone: 'info',
+        })
+      }
+      await runSync({ push: false })
+    }
+    return result
+  }, [runSync])
+
+  /* One silent pull shortly after mount (brings other devices' changes in). */
   useEffect(() => {
-    if (!navigator.onLine) return
+    if (!navigator.onLine || !readDevicePrefs().autoSync) return
     const id = window.setTimeout(() => {
       setSyncing(true)
-      void runSync({ push: false }).finally(() => setSyncing(false))
-    }, 1500)
+      void runSync().finally(() => setSyncing(false))
+    }, 1200)
     return () => window.clearTimeout(id)
   }, [runSync])
 
-  /* Fully automatic synchronization: a delta pull every 30 seconds while the
-     tab is visible, plus an immediate sync when the tab regains focus or the
-     network comes back. Pushes ride the profile flush (debounced on every
-     change), so these ticks only receive other devices' changes. Without a
-     server the cadence backs off (30 s → 10 min) until a focus/online wake
-     resets it — static hosting stays quiet. */
+  /* Fully automatic synchronization: a pull every 30 s while visible, an
+     immediate sync on focus / network return, a last-chance send on close. */
   useEffect(() => {
-    if (!online) return
     let disposed = false
-    let running = false
     let failures = 0
     let nextAllowedAt = 0
     const tick = async (wake = false) => {
-      if (wake) {
-        failures = 0
-        nextAllowedAt = 0
+      if (wake) { failures = 0; nextAllowedAt = 0; pushFailures.current = 0 }
+      if (disposed || Date.now() < nextAllowedAt) return
+      if (!readDevicePrefs().autoSync) return
+      if (document.visibilityState === 'hidden' || !navigator.onLine) {
+        if (!navigator.onLine && queuedCount()) setSyncState('offline')
+        return
       }
-      if (disposed || running || Date.now() < nextAllowedAt) return
-      if (document.visibilityState === 'hidden' || !navigator.onLine) return
-      running = true
-      setSyncing(true)
-      try {
-        const result = await runSync({ push: false })
-        if (result.ok) {
-          failures = 0
-          nextAllowedAt = 0
-        } else {
-          failures += 1
-          nextAllowedAt = Date.now() + Math.min(30_000 * 2 ** Math.min(failures, 5), 600_000)
-        }
-      } finally {
-        running = false
-        if (!disposed) setSyncing(false)
+      const result = await runSync({ push: wake })
+      if (result.ok) { failures = 0; nextAllowedAt = 0 } else {
+        failures += 1
+        nextAllowedAt = Date.now() + Math.min(30_000 * 2 ** Math.min(failures, 5), 600_000)
       }
     }
     const interval = window.setInterval(() => void tick(), 30_000)
-    const wake = () => {
-      if (document.visibilityState === 'visible') void tick(true)
-    }
+    const wake = () => { if (document.visibilityState === 'visible') void tick(true) }
+    const offline = () => { if (queuedCount()) setSyncState('offline') }
+    const closing = () => { if (readDevicePrefs().autoSync) beaconQueued(companiesRef.current, actorRef.current.name) }
     window.addEventListener('focus', wake)
     window.addEventListener('online', wake)
+    window.addEventListener('offline', offline)
+    window.addEventListener('pagehide', closing)
     document.addEventListener('visibilitychange', wake)
     return () => {
       disposed = true
       window.clearInterval(interval)
       window.removeEventListener('focus', wake)
       window.removeEventListener('online', wake)
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('pagehide', closing)
       document.removeEventListener('visibilitychange', wake)
     }
-  }, [online, runSync])
+  }, [runSync])
 
-  /* The profile flush IS the automatic push: every change reaches the server
-     within ~400 ms, so a successful flush means queued records are synced —
-     flip them and stamp "last sync" with no manual step. */
+  /* Automatic sync switched back on → send and receive right away. */
   useEffect(() => {
-    const onFlushed = () => {
-      setCompanies((prev) =>
-        prev.some((c) => c.syncState === 'pending' || c.syncState === 'syncing')
-          ? prev.map((c) => (c.syncState === 'pending' || c.syncState === 'syncing' ? { ...c, syncState: 'synced' } : c))
-          : prev,
-      )
-      setLastSyncAt(new Date().toISOString())
-    }
-    window.addEventListener(PROFILE_FLUSHED_EVENT, onFlushed)
-    return () => window.removeEventListener(PROFILE_FLUSHED_EVENT, onFlushed)
-  }, [])
+    let last = readDevicePrefs().autoSync
+    return subscribeDevicePrefs(() => {
+      const now = readDevicePrefs().autoSync
+      if (now && !last) { pushFailures.current = 0; void runSync() }
+      last = now
+    })
+  }, [runSync])
 
-  const pendingCount = useMemo(
-    () =>
-      seedQueue.filter((q) => q.state === 'pending' || q.state === 'syncing').length +
-      companies.filter((c) => c.syncState === 'pending').length,
-    [companies],
-  )
-  const conflictCount = useMemo(() => companies.filter((c) => c.syncState === 'conflict').length + 1, [companies])
+  const pendingCount = syncStatus.pending
+  const conflictCount = syncStatus.conflicts
 
   /* ----------------------------- access control ---------------------------- */
   const permissions = useMemo(() => permissionsFor(actor, roles), [actor, roles])
@@ -1143,7 +1533,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    */
   const switchRole = useCallback(async (roleId: string) => {
     const actorNow = actorRef.current
-    if (!permissionsFor(actorNow, roles).has('settings.users.manage')) {
+    /* The account's real role decides (an administrator previewing a smaller
+       role can always switch back). */
+    const realRole = getSession()?.accountId === actorNow.id ? getSession()!.roleId : actorNow.roleId
+    if (!permissionsFor({ ...actorNow, roleId: realRole }, roles).has('settings.users.manage')) {
       toast('Only administrators can switch accounts or roles', 'warning')
       return { ok: false, reason: 'forbidden' }
     }
@@ -1164,7 +1557,63 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return { ok: true }
   }, [roles, toast])
 
+  /* Session watchdog: this device is signed out at once when another device
+     signs it out, the password changes, or the account is suspended — and a
+     name or role changed by an administrator applies without a reload. */
+  useEffect(() => {
+    let stopped = false
+    const check = async () => {
+      if (!getSession()) return
+      const result = await checkSession()
+      if (stopped) return
+      if (result.state === 'invalid' && getSession()) {
+        endSession()
+        releaseProfilePhotosRef.current()
+        try { localStorage.removeItem(ACTOR_KEY) } catch { /* private mode */ }
+        setActor(DEFAULT_ACTOR)
+        try { sessionStorage.setItem('geocorp.signedOutReason', 'remote') } catch { /* ignore */ }
+        window.location.assign('/login')
+        return
+      }
+      if (result.state === 'valid') {
+        const session = getSession()
+        const account = result.account
+        if (!session) return
+        if (session.name !== account.name || session.roleId !== account.roleId || session.email !== account.email) {
+          startSession(account, session.token)
+          const roleChanged = session.roleId !== account.roleId
+          setActor((cur) => {
+            const next = { ...cur, name: account.name, email: account.email, roleId: roleChanged ? account.roleId : cur.roleId }
+            try { localStorage.setItem(ACTOR_KEY, JSON.stringify(next)) } catch { /* private mode */ }
+            return next
+          })
+        }
+      }
+    }
+    void check()
+    const interval = window.setInterval(() => void check(), 5 * 60_000)
+    const onFocus = () => void check()
+    window.addEventListener('focus', onFocus)
+    window.addEventListener(SESSION_CHECK_EVENT, onFocus)
+    return () => {
+      stopped = true
+      window.clearInterval(interval)
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener(SESSION_CHECK_EVENT, onFocus)
+    }
+  }, [])
+  const releaseProfilePhotosRef = useRef<() => void>(() => undefined)
+
   const canManageAccounts = permissions.has('settings.users.manage')
+
+  /* Approval buttons only while the account is still waiting (it may have
+     been approved on another device); admin-only alerts only for admins. */
+  const visibleNotifications = useMemo(() => {
+    void pendingUsers
+    return notifications
+      .filter((n) => n.audience !== 'admin' || canManageAccounts)
+      .map((n) => (n.action?.kind === 'account-approval' && getAccount(n.action.accountId)?.status !== 'pending' ? { ...n, action: undefined } : n))
+  }, [notifications, canManageAccounts, pendingUsers])
 
   /** Ownership-safe lookup: a member only ever sees their own account. */
   const viewAccount = useCallback((id: string) => {
@@ -1182,6 +1631,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     })
     clearProfilePhotoCache()
   }, [])
+
+  releaseProfilePhotosRef.current = releaseProfilePhotos
 
   /** End the session: clear storage, reset the actor, free cached photos. */
   const signOut = useCallback(() => {
@@ -1227,6 +1678,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       archiveCompany,
       restoreCompany,
       deleteCompany,
+      reinstateCompanies,
+      hasSampleData,
+      deleteSampleData,
       duplicateCompany,
       categories: categoryList.map((cat) => ({
         ...cat,
@@ -1237,6 +1691,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       removeCategory,
       pendingCount,
       conflictCount,
+      syncStatus,
+      conflicts,
+      resolveConflict,
+      retrySync,
+      discardPending,
+      organization,
+      setOrganization,
       form,
       setForm,
       fieldDefs,
@@ -1249,7 +1710,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setFieldHidden,
       replaceFieldDefs,
       restoreDefaultFieldDefs,
-      notifications,
+      notifications: visibleNotifications,
       markAllRead,
       pushNotification,
       pendingUsers,
@@ -1274,10 +1735,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       canAny: (codes: PermissionCode[]) => canAny(actor, codes, roles),
     }),
     [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
-      archiveCompany, restoreCompany, deleteCompany, duplicateCompany, pendingCount, conflictCount, form, fieldDefs,
+      archiveCompany, restoreCompany, deleteCompany, duplicateCompany, reinstateCompanies, hasSampleData, deleteSampleData, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
       addField, updateField, removeField, reorderField, addOption, removeOption, setFieldHidden,
       replaceFieldDefs, restoreDefaultFieldDefs,
-      setTheme, toggleTheme, setSidebarCollapsed, setDensity, setFormLayout, setAppearance, setUiOverride, resetUiOverride, resetUiOverrides, setFormSections, resetFormSections, prefs.nav, setNav, resetNav, notifications, markAllRead, pushNotification, pendingUsers, reviewAccount, syncNow,
+      setTheme, toggleTheme, setSidebarCollapsed, setDensity, setFormLayout, setAppearance, setUiOverride, resetUiOverride, resetUiOverrides, setFormSections, resetFormSections, prefs.nav, setNav, resetNav, visibleNotifications, markAllRead, pushNotification, pendingUsers, reviewAccount, syncNow,
       actor, applyActor, signOut, switchRole, roles, setRolePermissions, permissions, canManageAccounts, viewAccount,
       profilePhotoUrl, setProfilePhoto, clearProfilePhoto, setPhotoVisibility, changePassword, audit],
   )

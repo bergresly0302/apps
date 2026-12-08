@@ -1,0 +1,186 @@
+/**
+ * Whole-app smoke test in jsdom against the real server modules:
+ *
+ *   1. a fresh installation shows the first-run screen (no demo login)
+ *   2. creating the administrator signs in and opens the dashboard
+ *   3. the device's records reach the server automatically (first sync)
+ *   4. an edit in the app is saved to the server within seconds, field-level
+ *   5. another device's change arrives in the app (pull)
+ *   6. the header no longer shows invented counts (0 pending once sent)
+ *   7. signing this device out from elsewhere returns it to the sign-in page
+ *
+ *   bundle + run: see package.json "test" (test-app-boot)
+ */
+import './test-dom-env'
+import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type { AddressInfo } from 'node:net'
+import { act } from 'react-dom/test-utils'
+import { createRoot } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
+import { accountMiddleware } from './account-store'
+import { journalMiddleware } from './journal-store'
+import { fileStoreMiddleware } from './file-store'
+import { profileMiddleware } from './profile-store'
+import { instanceMiddleware } from './shared-store'
+import { liveEventsMiddleware } from './live-events'
+
+const g = globalThis as unknown as Record<string, unknown>
+const w = g.window as unknown as Record<string, unknown>
+for (const k of ['Node', 'Text', 'Element', 'HTMLCanvasElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLFormElement', 'DOMParser', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'CustomEvent', 'FocusEvent', 'PointerEvent', 'WheelEvent', 'SubmitEvent', 'Blob', 'File', 'FileReader', 'Image', 'SVGElement', 'NodeFilter', 'MutationObserver']) {
+  if (g[k] === undefined && w[k] !== undefined) g[k] = w[k]
+}
+if (!g.requestAnimationFrame) g.requestAnimationFrame = (cb: (t: number) => void) => setTimeout(() => cb(Date.now()), 16)
+if (!g.cancelAnimationFrame) g.cancelAnimationFrame = (id: number) => clearTimeout(id)
+class RO { observe() {} unobserve() {} disconnect() {} }
+g.ResizeObserver = RO; w.ResizeObserver = RO; g.IntersectionObserver = RO; w.IntersectionObserver = RO
+w.scrollTo = () => {}
+;(w.HTMLElement as { prototype: Record<string, unknown> }).prototype.scrollIntoView = () => {}
+;(w.HTMLCanvasElement as { prototype: Record<string, unknown> }).prototype.getContext = () => null
+/* Signing out navigates with location.assign — record it instead. */
+let assigned = ''
+try { Object.defineProperty((w.location as object), 'assign', { configurable: true, value: (u: string) => { assigned = u } }) } catch { /* jsdom: read-only */ }
+
+/* Fresh installation: no session. */
+localStorage.clear()
+localStorage.setItem('geocorp.lang.v1', 'en')
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'geocorp-boot-'))
+type MW = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => void
+const chain: MW[] = [liveEventsMiddleware(), instanceMiddleware(root), accountMiddleware(root), journalMiddleware(root), fileStoreMiddleware(root), profileMiddleware(root)]
+const server = http.createServer((req, res) => {
+  let i = 0
+  const next = () => { const mw = chain[i++]; if (mw) mw(req, res, next); else { res.statusCode = 404; res.setHeader('content-type', 'text/html'); res.end('<!doctype html>') } }
+  next()
+})
+await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+const nodeFetch = globalThis.fetch
+const routed = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+  const { signal: _signal, ...rest } = init ?? {}
+  return nodeFetch(url.startsWith('/') ? base + url : url.replace('http://localhost', base), rest)
+}) as typeof fetch
+g.fetch = routed
+w.fetch = routed
+
+let failures = 0
+const check = (label: string, ok: boolean, detail = '') => {
+  if (ok) console.log(`PASS ${label}`)
+  else { failures++; console.log(`FAIL ${label}${detail ? ` — ${detail}` : ''}`) }
+}
+const settle = async (ms = 50, rounds = 6) => { for (let i = 0; i < rounds; i++) await act(async () => { await new Promise((r) => setTimeout(r, ms)) }) }
+const waitFor = async (cond: () => boolean | Promise<boolean>, timeoutMs = 8000) => {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) { if (await cond()) return true; await settle(100, 1) }
+  return false
+}
+const setValue = async (el: HTMLInputElement, value: string) => {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set
+    setter?.call(el, value)
+    el.dispatchEvent(new (w.Event as typeof Event)('input', { bubbles: true }))
+  })
+}
+const serverCompanies = async () => {
+  const res = await nodeFetch(base + '/api/sync?since=0')
+  return ((await res.json()) as { companies: { id: string; data: Record<string, any>; deleted: boolean }[] }).companies.filter((c) => !c.deleted)
+}
+
+const { initAccounts, getSession } = await import('../src/lib/auth')
+const boot = await initAccounts()
+check('fresh installation needs the first administrator', boot.server && boot.setupRequired)
+
+const { App } = await import('../src/App')
+const { StoreProvider, useStore } = await import('../src/lib/store')
+const { I18nProvider } = await import('../src/lib/i18n')
+const { ToastProvider } = await import('../src/components/ui/primitives')
+
+let store: ReturnType<typeof useStore> | null = null
+function Probe() { store = useStore(); return null }
+
+const container = document.createElement('div')
+document.body.appendChild(container)
+const reactRoot = createRoot(container)
+await act(async () => {
+  reactRoot.render(
+    <MemoryRouter initialEntries={['/']}>
+      <I18nProvider><ToastProvider><StoreProvider><Probe /><App /></StoreProvider></ToastProvider></I18nProvider>
+    </MemoryRouter>,
+  )
+})
+await settle()
+
+const text = () => container.textContent ?? ''
+check('first-run screen is shown (no demo login offered)', text().includes('Create the administrator') && !text().includes('demo1234'))
+
+const inputs = [...container.querySelectorAll('form input')] as HTMLInputElement[]
+await setValue(inputs[0], 'Ada Admin')
+await setValue(inputs[1], 'ada@example.org')
+await setValue(inputs[2], 'Admin#2026')
+await setValue(inputs[3], 'Admin#2026')
+const form = container.querySelector('form')!
+await act(async () => { form.dispatchEvent(new (w.Event as typeof Event)('submit', { bubbles: true, cancelable: true })) })
+const signedIn = await waitFor(() => Boolean(getSession()?.token))
+check('creating the administrator signs in with a server session', signedIn)
+await settle(80)
+check('the dashboard opens', !text().includes('Create the administrator') && (store as ReturnType<typeof useStore> | null)?.actor.name === 'Ada Admin', text().slice(0, 120))
+
+const localCount = store!.companies.length
+const reached = await waitFor(async () => (await serverCompanies()).length === localCount, 10000)
+check('this device\'s records reach the server automatically', reached, `server=${(await serverCompanies()).length} local=${localCount}`)
+await waitFor(() => store!.pendingCount === 0, 6000)
+check('nothing is left pending once sent (no invented count)', store!.pendingCount === 0, `pending=${store!.pendingCount}`)
+
+const target = store!.companies[0]
+await act(async () => { store!.updateCompany(target.id, { phone: '+20 2 5555 0101' }) })
+check('an edit is queued at once', store!.pendingCount >= 1 || store!.syncStatus.state === 'saving')
+const saved = await waitFor(async () => (await serverCompanies()).find((c) => c.id === target.id)?.data.phone === '+20 2 5555 0101', 6000)
+check('the edit is saved to the server within seconds', saved)
+
+/* Another device renames the record. */
+const rev = ((await (await nodeFetch(base + '/api/sync?since=0')).json()) as { rev: number }).rev
+const current = (await serverCompanies()).find((c) => c.id === target.id)!.data
+await nodeFetch(base + '/api/sync', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ device: 'dev-other', actor: 'Bob', changes: [{ id: target.id, base: rev, data: { ...current, name: 'Renamed On Phone' }, changed: ['name'] }] }),
+})
+await act(async () => { window.dispatchEvent(new (w.Event as typeof Event)('focus')) })
+const arrived = await waitFor(() => store!.companies.find((c) => c.id === target.id)?.name === 'Renamed On Phone', 8000)
+check('another device\'s change arrives in the app', arrived)
+check('…and this device\'s own edit is kept', store!.companies.find((c) => c.id === target.id)?.phone === '+20 2 5555 0101')
+check('no conflict for edits of different fields', store!.conflictCount === 0)
+
+/* A photo still stored inside a record (older version / offline pick) moves
+   to the server file store by itself; the record keeps only a short URL. */
+const inline = `data:image/png;base64,${Buffer.from('PNG-legacy-photo-'.repeat(200)).toString('base64')}`
+const photoTarget = store!.companies[1]
+await act(async () => { store!.updateCompany(photoTarget.id, { photos: [{ id: 'p-legacy', name: 'old.png', src: inline, kind: 'photo' }] }) })
+const moved = await waitFor(async () => {
+  const src = (await serverCompanies()).find((c) => c.id === photoTarget.id)?.data.photos?.[0]?.src ?? ''
+  return /^\/api\/files\/[a-f0-9]{64}$/.test(src)
+}, 12000)
+check('an inline photo moves to the server file store automatically', moved)
+const showsServer = await waitFor(() => /^\/api\/files\//.test(store!.companies.find((c) => c.id === photoTarget.id)?.photos?.[0]?.src ?? ''), 4000)
+const localSrc = store!.companies.find((c) => c.id === photoTarget.id)?.photos?.[0]?.src ?? ''
+check('…and this device shows the server copy', showsServer, localSrc.slice(0, 40))
+if (moved) {
+  const fileRes = await nodeFetch(base + localSrc)
+  check('…which serves the original bytes', fileRes.ok && Buffer.from(await fileRes.arrayBuffer()).toString().startsWith('PNG-legacy-photo-'))
+}
+
+/* Signed out from another device. */
+const token = getSession()!.token!
+await nodeFetch(base + '/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json', 'x-geocorp-session': token }, body: '{}' })
+await act(async () => { window.dispatchEvent(new (w.Event as typeof Event)('focus')) })
+const out = await waitFor(() => getSession() === null, 6000)
+check('a device signed out elsewhere is signed out here too', out && (assigned === '/login' || assigned === ''), `assigned=${assigned}`)
+
+await act(async () => { reactRoot.unmount() })
+await new Promise<void>((r) => server.close(() => r()))
+fs.rmSync(root, { recursive: true, force: true })
+if (failures) { console.log(`\nFAIL app boot: ${failures} check(s)`); process.exit(1) }
+console.log('\nPASS app boot: all checks')
+process.exit(0)

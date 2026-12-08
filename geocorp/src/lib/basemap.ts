@@ -10,6 +10,8 @@
  */
 import { feature } from 'topojson-client'
 import type { FeatureCollection, Geometry } from 'geojson'
+import { readStringPref, scheduleProfileSave } from './profileFile'
+import { reconcile, uploadRecord, deleteRecord, type LocalCopy } from './sharedLayers'
 
 export interface StoredBasemap {
   id: string
@@ -20,6 +22,9 @@ export interface StoredBasemap {
   /** Bytes of the (normalised) payload. */
   size: number
   createdAt: string
+  /** Saved on the GeoCorp server (shared with every device on the network). */
+  shared?: boolean
+  updatedAt?: string
 }
 
 const DB_NAME = 'geocorp-maps'
@@ -150,12 +155,35 @@ const lsWrite = (list: StoredBasemap[]) => {
   localStorage.setItem(LS_FALLBACK, JSON.stringify(list))
 }
 
-export async function loadBasemaps(): Promise<StoredBasemap[]> {
+const localAll = async (): Promise<StoredBasemap[]> => {
   try {
     return await idbAll()
   } catch {
     return lsRead()
   }
+}
+const localPut = async (record: StoredBasemap): Promise<void> => {
+  try {
+    await idbPut(record)
+  } catch {
+    /* localStorage fallback only for small maps */
+    if (record.text.length > LS_FALLBACK_BYTES) throw new Error('The map is too large for browser storage')
+    lsWrite([...lsRead().filter((r) => r.id !== record.id), record])
+  }
+}
+const localRemove = async (id: string): Promise<void> => {
+  try {
+    await idbDelete(id)
+  } catch {
+    lsWrite(lsRead().filter((r) => r.id !== id))
+  }
+}
+const localCopy: LocalCopy<StoredBasemap> = { all: localAll, put: localPut, remove: localRemove }
+
+/** Custom basemaps — the server's shared set merged with this browser's copy. */
+export async function loadBasemaps(): Promise<StoredBasemap[]> {
+  const list = await reconcile('basemaps', localCopy).catch(() => localAll())
+  return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
 }
 
 export async function saveBasemap(name: string, rawText: string): Promise<StoredBasemap> {
@@ -169,40 +197,33 @@ export async function saveBasemap(name: string, rawText: string): Promise<Stored
     size: text.length,
     createdAt: new Date().toISOString(),
   }
+  /* Saved on the server first — every device on the network gets it and a
+     reload never loses it; the browser copy keeps it usable offline. */
   try {
-    await idbPut(record)
-  } catch {
-    /* localStorage fallback only for small maps */
-    if (text.length > LS_FALLBACK_BYTES) throw new Error('The map is too large for browser storage')
-    lsWrite([...lsRead().filter((r) => r.id !== record.id), record])
-  }
+    await uploadRecord('basemaps', record)
+    record.shared = true
+  } catch { /* no server right now — uploaded automatically later */ }
+  await localPut(record).catch((e) => { if (!record.shared) throw e })
   window.dispatchEvent(new Event(BASEMAP_EVENT))
   return record
 }
 
 export async function removeBasemap(id: string): Promise<void> {
-  try {
-    await idbDelete(id)
-  } catch {
-    lsWrite(lsRead().filter((r) => r.id !== id))
-  }
+  await localRemove(id)
+  await deleteRecord('basemaps', id)
   if (getActiveBasemapId() === id) setActiveBasemapId(null)
   window.dispatchEvent(new Event(BASEMAP_EVENT))
 }
 
-export const getActiveBasemapId = (): string | null => {
-  try {
-    return localStorage.getItem(ACTIVE_KEY)
-  } catch {
-    return null
-  }
-}
+export const getActiveBasemapId = (): string | null => readStringPref(ACTIVE_KEY)
 
 export const setActiveBasemapId = (id: string | null): void => {
+  const changed = getActiveBasemapId() !== id
   try {
-    if (id) localStorage.setItem(ACTIVE_KEY, id)
-    else localStorage.removeItem(ACTIVE_KEY)
+    /* 'null' (not removal) so "no custom basemap" also syncs to other devices */
+    localStorage.setItem(ACTIVE_KEY, id ?? 'null')
   } catch { /* session keeps it in memory via the event */ }
+  if (changed) scheduleProfileSave()
   window.dispatchEvent(new Event(BASEMAP_EVENT))
 }
 

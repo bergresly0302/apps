@@ -26,6 +26,7 @@
  * Bundled packs stay as MBTiles files fetched with the app — sql.js opens them
  * on demand and caches the handle (they are a few MB).
  */
+import { currentLang, translate } from './i18n'
 import type { Database, SqlJsStatic } from 'sql.js'
 import {
   SqliteReader, blobSource, openUrlSource, readLocatedBlob,
@@ -33,7 +34,7 @@ import {
 } from './sqliteFile'
 import { isPmtilesBytes, openPmtiles, type PmtilesArchive } from './pmtiles'
 import { RASTER_EVENT } from './events'
-import { scheduleProfileSave } from './profileFile'
+import { scheduleProfileSave, readStringPref } from './profileFile'
 
 /* ------------------------------- Types -------------------------------- */
 export type RasterKind = 'satellite' | 'terrain' | 'standard' | 'custom'
@@ -45,7 +46,7 @@ export interface RasterLayer {
   /** Where the bytes live: bundled file in the app, an indexed pack in IndexedDB,
    *  a file referenced in place on disk ('file' — tiles read on demand, almost
    *  no browser storage), or streamed on demand from a URL template. */
-  source: 'bundled' | 'mbtiles' | 'streaming' | 'file'
+  source: 'bundled' | 'mbtiles' | 'streaming' | 'file' | 'server'
   attribution: string
   minZoom: number
   maxZoom: number
@@ -244,14 +245,15 @@ export const DOWNLOAD_SOURCES: TileSource[] = [
 ]
 
 /* --------------------------- Active layer ------------------------------- */
-export const getActiveRasterId = (): string | null => {
-  try { return localStorage.getItem(ACTIVE_KEY) || null } catch { return null }
-}
+export const getActiveRasterId = (): string | null => readStringPref(ACTIVE_KEY)
 export const setActiveRasterId = (id: string | null) => {
+  const changed = getActiveRasterId() !== id
   try {
     if (id) localStorage.setItem(ACTIVE_KEY, id)
-    else localStorage.removeItem(ACTIVE_KEY)
+    else localStorage.setItem(ACTIVE_KEY, 'null')
   } catch { /* private mode */ }
+  /* shared with every device + restored after a reload (profile envelope) */
+  if (changed) scheduleProfileSave()
   window.dispatchEvent(new Event(RASTER_EVENT))
 }
 /* No first-run imagery default: a layer only ever displays when the user
@@ -605,7 +607,49 @@ const getSql = () => {
 }
 
 const dbCache = new Map<string, Promise<Database>>()
+/* D5: an opened pack is a full in-memory copy of the file. Packs nobody has
+   read for DB_IDLE_MS are closed (they reopen on the next tile request), and
+   no more than DB_MAX_OPEN stay open. Callers use the database synchronously
+   right after awaiting it, so a close from this timer can never cut a query. */
+const DB_IDLE_MS = 3 * 60_000
+const DB_MAX_OPEN = 2
+const dbUsed = new Map<string, number>()
+let dbSweepTimer: ReturnType<typeof setTimeout> | null = null
+const closePack = (id: string) => {
+  dbCache.get(id)?.then((db) => { try { db.close() } catch { /* already closed */ } }).catch(() => {})
+  dbCache.delete(id)
+  dbUsed.delete(id)
+}
+/** Which open packs to close, given when each was last read (pure — tested). */
+export const packsToClose = (lastUsed: Iterable<[string, number]>, now: number, idleMs = DB_IDLE_MS, maxOpen = DB_MAX_OPEN): string[] => {
+  const closed: string[] = []
+  const remaining: [string, number][] = []
+  for (const [id, at] of lastUsed) {
+    if (now - at > idleMs) closed.push(id)
+    else remaining.push([id, at])
+  }
+  /* Too many open: close the least recently used, never one read in the last 30 s. */
+  remaining.sort((a, b) => a[1] - b[1])
+  while (remaining.length > maxOpen && now - remaining[0][1] > 30_000) closed.push(remaining.shift()![0])
+  return closed
+}
+export const sweepOpenPacks = (now = Date.now()): string[] => {
+  const closed = packsToClose([...dbUsed.entries()], now)
+  for (const id of closed) closePack(id)
+  return closed
+}
+export const openPackCount = (): number => dbCache.size
+const scheduleSweep = () => {
+  if (dbSweepTimer || typeof setTimeout === 'undefined') return
+  dbSweepTimer = setTimeout(() => {
+    dbSweepTimer = null
+    sweepOpenPacks()
+    if (dbUsed.size) scheduleSweep()
+  }, 60_000)
+}
 const openMbtiles = (id: string, bytes: () => Promise<Uint8Array>): Promise<Database> => {
+  dbUsed.set(id, Date.now())
+  scheduleSweep()
   let cached = dbCache.get(id)
   if (!cached) {
     cached = (async () => {
@@ -645,10 +689,16 @@ export const listLayers = async (): Promise<RasterLayer[]> => {
      minus the ones the user deleted on this device. */
   const hiddenStreaming = new Set(getHiddenStreaming())
   const streaming = (await listStreamingLayers()).filter((l) => !hiddenStreaming.has(l.id))
+  /* Packs stored on the device disk by the local server — shared with every
+     device on the network, limited only by free disk space. */
+  const onDisk = await listServerLayers()
+  /* Built-in layer names render in the interface language (`layer.name.<id>`);
+     names of packs the user imported stay exactly as given. */
+  const localName = <T extends RasterLayer>(l: T): T => ({ ...l, name: translate(currentLang(), `layer.name.${l.id}`, undefined, l.name) })
   return applyKindOverrides([
-    ...BUNDLED.filter((b) => !hidden.has(b.id)).map(({ url: _u, ...meta }) => meta),
-    ...streaming,
-    ...imported.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    ...BUNDLED.filter((b) => !hidden.has(b.id)).map(({ url: _u, ...meta }) => localName(meta as RasterLayer)),
+    ...streaming.map(localName),
+    ...[...imported, ...onDisk].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
   ])
 }
 
@@ -656,6 +706,15 @@ export const getLayer = async (id: string): Promise<RasterLayer | null> =>
   (await listLayers()).find((l) => l.id === id) ?? null
 
 export const removeLayer = async (id: string) => {
+  if (isServerId(id)) {
+    const res = await fetch(`/api/maps/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null)
+    if (!res?.ok) throw new Error('The map could not be removed from the device disk — is the GeoCorp server running?')
+    openedFiles.delete(id)
+    pmtilesUrlOpen.delete(id)
+    serverListCache = null
+    try { window.dispatchEvent(new Event(RASTER_EVENT)) } catch { /* non-DOM */ }
+    return
+  }
   if (isBundledId(id)) {
     /* Built-in demo: tombstone it on this device + reclaim its tiles */
     try {
@@ -676,8 +735,7 @@ export const removeLayer = async (id: string) => {
     sessionFiles.delete(id)
     openedFiles.delete(id)
     pmtilesOpen.delete(id)
-    dbCache.get(id)?.then((db) => { try { db.close() } catch { /* already closed */ } }).catch(() => {})
-    dbCache.delete(id)
+    closePack(id)
     if (!existing) {
       /* No IndexedDB record and not bundled → a manifest streaming layer
          (GIBS / OpenTopoMap …). Tombstone it so the manifest list stops
@@ -899,7 +957,7 @@ const openTilesTable = async (reader: SqliteReader): Promise<OpenedTiles> => {
     }
     return { info, container: 'gpkg', meta }
   }
-  const info = await reader.findTable('tiles')
+  const info = await reader.findTilesTable()
   if (!info) throw new Error('The archive has no tiles table')
   return { info, container: 'mbtiles', meta: await reader.readMetadata() }
 }
@@ -1323,22 +1381,30 @@ interface OpenedArchive {
 }
 /** Per-layer reader cache: schema + index metadata + an 8 MB page LRU are
  *  built once, then every tile is O(depth) page reads. */
-const openedFiles = new Map<string, OpenedArchive>()
-const cacheOpened = async (
+const openedFiles = new Map<string, Promise<OpenedArchive | null>>()
+/* The PROMISE is cached, not the result: the first paint asks for dozens of
+   tiles at once, and every one of them used to build its own reader (schema
+   walk + metadata) before the first finished. Now they all await one. */
+const cacheOpened = (
   id: string,
   load: () => Promise<OpenedArchive | null>,
 ): Promise<OpenedArchive | null> => {
   const hit = openedFiles.get(id)
   if (hit) return hit
-  const built = await load()
-  if (built) {
-    if (openedFiles.size > 6) {
-      const oldest = openedFiles.keys().next().value
-      if (oldest !== undefined) openedFiles.delete(oldest)
-    }
-    openedFiles.set(id, built)
+  const pending = load().then((built) => {
+    /* A failed open (file not reachable yet) must not stick — retry later. */
+    if (!built && openedFiles.get(id) === pending) openedFiles.delete(id)
+    return built
+  }, () => {
+    if (openedFiles.get(id) === pending) openedFiles.delete(id)
+    return null
+  })
+  if (openedFiles.size >= 6) {
+    const oldest = openedFiles.keys().next().value
+    if (oldest !== undefined) openedFiles.delete(oldest)
   }
-  return built
+  openedFiles.set(id, pending)
+  return pending
 }
 const buildOpened = async (blob: Blob, meta: { scheme?: string }): Promise<OpenedArchive | null> => {
   try {
@@ -1369,6 +1435,170 @@ const sessionArchiveFor = (layer: RasterLayer): Promise<OpenedArchive | null> =>
     return buildOpened(file, layer)
   })
 
+/* ----------------- map packs on the DEVICE DISK (local server) ----------------- */
+const SERVER_PREFIX = 'disk-'
+const isServerId = (id: string) => id.startsWith(SERVER_PREFIX)
+const serverFileUrl = (id: string) => `/api/maps/${encodeURIComponent(id)}/file`
+let serverListCache: { at: number; layers: RasterLayer[] } | null = null
+
+/** Disk + map-store figures from the local server; null when there is none. */
+export const deviceDiskInfo = async (): Promise<{ total: number; free: number; mapBytes: number; mapCount: number } | null> => {
+  try {
+    const res = await fetch('/api/storage', { headers: { accept: 'application/json' } })
+    if (!res.ok) return null
+    const body = (await res.json()) as { ok?: boolean; disk?: { total: number; free: number } | null; maps?: { bytes: number; count: number } }
+    if (!body.ok || !body.disk) return null
+    return { total: body.disk.total, free: body.disk.free, mapBytes: body.maps?.bytes ?? 0, mapCount: body.maps?.count ?? 0 }
+  } catch {
+    return null
+  }
+}
+
+const listServerLayers = async (): Promise<RasterLayer[]> => {
+  if (serverListCache && Date.now() - serverListCache.at < 1500) return serverListCache.layers
+  try {
+    const res = await fetch('/api/maps', { headers: { accept: 'application/json' } })
+    if (!res.ok) return []
+    const body = (await res.json()) as { ok?: boolean; maps?: Record<string, unknown>[] }
+    const layers = (body.maps ?? [])
+      .filter((m) => typeof m.id === 'string' && isServerId(m.id as string))
+      .map((m) => ({ ...(m as unknown as RasterLayer), source: 'server' as const, builtin: false, stored: 0, size: Number(m.size ?? 0) }))
+    serverListCache = { at: Date.now(), layers }
+    return layers
+  } catch {
+    return []
+  }
+}
+
+const serverArchiveFor = (layer: RasterLayer): Promise<OpenedArchive | null> =>
+  cacheOpened(layer.id, async () => {
+    try {
+      const reader = await SqliteReader.open(await openUrlSource(serverFileUrl(layer.id)))
+      const opened = await openTilesTable(reader)
+      return {
+        file: new Blob(),
+        reader,
+        info: opened.info,
+        scheme: String(opened.meta.scheme ?? (layer as { scheme?: string }).scheme ?? 'tms').toLowerCase(),
+      }
+    } catch {
+      return null
+    }
+  })
+
+const pmtilesUrlOpen = new Map<string, Promise<PmtilesArchive>>()
+const pmtilesForUrl = (id: string): Promise<PmtilesArchive> => {
+  let p = pmtilesUrlOpen.get(id)
+  if (!p) {
+    p = openUrlSource(serverFileUrl(id)).then((src) => openPmtiles(src))
+    p.catch(() => pmtilesUrlOpen.delete(id))
+    pmtilesUrlOpen.set(id, p)
+  }
+  return p
+}
+
+/**
+ * Save a map pack on the DEVICE DISK through the local GeoCorp server.
+ *
+ * No browser quota applies — only the disk's free space — and the pack is
+ * immediately available on every device connected to this server. The file
+ * is validated locally first (raster tiles, readable index) so nothing
+ * useless is uploaded; the upload streams (multi-GB safe) and the server
+ * writes it atomically. Progress reports bytes sent.
+ */
+export const importToDeviceDisk = async (file: File, onProgress?: ImportProgress): Promise<RasterLayer> => {
+  const disk = await deviceDiskInfo()
+  if (!disk) throw new Error('Saving to the device disk needs the GeoCorp server (npm run dev / preview) — it is not reachable from this page.')
+  if (file.size > disk.free - 256 * 1024 * 1024) {
+    throw new Error(`Not enough free disk space: the file needs ${formatGb(file.size)}, ${formatGb(Math.max(0, disk.free))} is free.`)
+  }
+  /* Validate + collect metadata locally — exactly what the no-copy import checks. */
+  let fields: ReturnType<typeof archiveMeta>
+  let container: RasterLayer['container'] = 'mbtiles'
+  let scheme = 'tms'
+  let tileCount: number | undefined
+  const fallbackName = file.name.replace(/\.(mbtiles|gpkg|pmtiles)$/i, '') || 'Imported map'
+  if (await looksLikePmtiles(file)) {
+    const archive = await openPmtiles(blobSource(file))
+    const { header } = archive
+    if (header.tileType === 1 || header.tileType === 6) throw new Error('This PMTiles archive holds vector tiles — raster imagery packs only')
+    const meta = await archive.getMetadata()
+    const strings: Record<string, string> = { scheme: 'xyz', minzoom: String(header.minZoom), maxzoom: String(header.maxZoom) }
+    if (typeof meta.name === 'string') strings.name = meta.name
+    if (typeof meta.attribution === 'string') strings.attribution = meta.attribution
+    if (header.bounds.every(Number.isFinite)) strings.bounds = header.bounds.join(',')
+    if (header.center.every(Number.isFinite)) strings.center = header.center.join(',')
+    fields = archiveMeta(strings, fallbackName)
+    container = 'pmtiles'
+    scheme = 'xyz'
+    tileCount = header.numAddressedTiles || undefined
+  } else {
+    const reader = await SqliteReader.open(blobSource(file))
+    const opened = await openTilesTable(reader)
+    let first: TileRow | null = null
+    for await (const row of reader.locateTiles(opened.info)) { first = row; break }
+    if (!first) throw new Error('The archive contains no tiles')
+    if (!isRasterBytes(await reader.readBlob(first.loc))) throw new Error('This pack holds vector or unreadable tiles — raster imagery only (PNG/JPEG/WebP/GIF)')
+    fields = archiveMeta(opened.meta, fallbackName)
+    container = opened.container
+    scheme = String(opened.meta.scheme ?? 'tms').toLowerCase()
+  }
+  const id = `${SERVER_PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+  await uploadWithProgress(serverFileUrl(id), file, (sent) => onProgress?.(sent, file.size, sent, file.size))
+  const meta = { ...fields, container, scheme, tileCount, fileName: file.name, createdAt: new Date().toISOString() }
+  const res = await fetch(`/api/maps/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(meta) })
+  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
+  if (!res.ok || !body.ok) {
+    await fetch(`/api/maps/${id}`, { method: 'DELETE' }).catch(() => {})
+    throw new Error(body.error ?? `The server could not save the map (HTTP ${res.status})`)
+  }
+  serverListCache = null
+  try { window.dispatchEvent(new Event(RASTER_EVENT)) } catch { /* non-DOM */ }
+  return { ...(meta as unknown as RasterLayer), id, source: 'server', builtin: false, size: file.size, stored: 0 }
+}
+
+/**
+ * Move a pack that lives only in this browser (stored copy, or opened from a
+ * file) onto the GeoCorp server's disk: it then appears on every device on
+ * the network and never needs its file again after a reload. The browser
+ * copy is removed once the server has it.
+ */
+export const shareLayerOnServer = async (layerId: string, onProgress?: ImportProgress): Promise<RasterLayer> => {
+  const record = await idbGet(layerId)
+  if (!record || record.source !== 'file') throw new Error('Layer not found')
+  let file: File | null = null
+  if (record.durable && record.data instanceof Blob) {
+    file = record.data instanceof File ? record.data : new File([record.data], record.fileName ?? `${record.name}.mbtiles`)
+  } else {
+    file = await resolveLayerFile(record)
+  }
+  if (!file) throw new Error('Reconnect the file once before saving it')
+  const shared = await importToDeviceDisk(file, onProgress)
+  await removeLayer(layerId).catch(() => { /* the shared copy exists either way */ })
+  return shared
+}
+
+/** PUT a File with upload progress (XHR — fetch has no upload progress). */
+const uploadWithProgress = (url: string, file: File, onSent: (bytes: number) => void): Promise<void> =>
+  new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('PUT', url)
+    xhr.setRequestHeader('content-type', 'application/octet-stream')
+    xhr.upload.onprogress = (e) => onSent(e.loaded)
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) { onSent(file.size); resolve(); return }
+      let message = `Upload failed (HTTP ${xhr.status})`
+      try { message = (JSON.parse(xhr.responseText) as { error?: string }).error ?? message } catch { /* not JSON */ }
+      reject(new Error(message))
+    }
+    xhr.onerror = () => reject(new Error('The connection to the GeoCorp server was lost during the upload — nothing was saved. Try again.'))
+    xhr.onabort = () => reject(new Error('Upload cancelled — nothing was saved.'))
+    xhr.send(file)
+  })
+
+const formatGb = (bytes: number) =>
+  bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`
+
 /** One tile as raw bytes (XYZ y orientation; IndexedDB first, legacy SQLite fallback). */
 export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: number): Promise<Uint8Array | null> => {
   try {
@@ -1385,11 +1615,19 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
       const ab = await res.arrayBuffer()
       return new Uint8Array(ab)
     }
+    if (layer.source === 'server') {
+      if (layer.container === 'pmtiles') return await (await pmtilesForUrl(layer.id)).getTile(z, x, y)
+      const opened = await serverArchiveFor(layer)
+      if (!opened) return null
+      const tmsY = opened.scheme === 'xyz' ? y : 2 ** z - 1 - y
+      const row = await opened.reader.locateTile(opened.info, z, x, tmsY)
+      return row ? await opened.reader.readBlob(row.loc) : null
+    }
     if (layer.source === 'bundled') {
       const db = await layerDb(layer)
       const stmt = db.prepare('SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?')
       try {
-        const tmsY = (1 << z) - 1 - y
+        const tmsY = 2 ** z - 1 - y
         stmt.bind([z, x, tmsY])
         if (stmt.step()) return (stmt.getAsObject().tile_data as unknown as Uint8Array).slice()
         return null
@@ -1408,7 +1646,11 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
       }
       /* Legacy offset-indexed pack (imported before single-write): the
          tile's location is in the index — fastest path, keep it. */
-      const loc = await offsetGet(layer.id, z, x, y)
+      /* Only legacy referenced packs carry an offset index in the browser
+         (stored > 0, not durable). Skipping the probe for every other layer
+         saves one IndexedDB transaction PER TILE on the hot path. */
+      const hasOffsetIndex = !layer.durable && (layer.stored ?? 0) > 0
+      const loc = hasOffsetIndex ? await offsetGet(layer.id, z, x, y) : null
       if (loc) {
         const file = await resolveLayerFile(layer)
         if (!file) return null
@@ -1421,7 +1663,7 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
          indexed point query — O(btree depth) page reads, never a scan. */
       const opened = layer.durable ? await durableArchiveFor(layer) : await sessionArchiveFor(layer)
       if (!opened) return null
-      const tmsY = opened.scheme === 'xyz' ? y : (1 << z) - 1 - y
+      const tmsY = opened.scheme === 'xyz' ? y : 2 ** z - 1 - y
       const row = await opened.reader.locateTile(opened.info, z, x, tmsY)
       return row ? await opened.reader.readBlob(row.loc) : null
     }
@@ -1432,7 +1674,7 @@ export const getTileBytes = async (layer: RasterLayer, z: number, x: number, y: 
     if (record?.data) {
       const db = await openMbtiles(layer.id, async () => new Uint8Array(await record.data!.arrayBuffer()))
       const scheme = String((record as unknown as { scheme?: string }).scheme ?? 'tms').toLowerCase()
-      const row = scheme === 'xyz' ? y : (1 << z) - 1 - y
+      const row = scheme === 'xyz' ? y : 2 ** z - 1 - y
       const stmt = db.prepare('SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?')
       try {
         stmt.bind([z, x, row])

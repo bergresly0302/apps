@@ -119,7 +119,7 @@ export function Categories() {
                   <span className="t-2xs t-subtle">{c.color.toUpperCase()}</span>
                 </div>
                 <div className="row" style={{ gap: 2 }}>
-                  <IconButton name="eye" label={`View ${c.name} records`} size={14} onClick={() => navigate(`/companies?cat=${c.id}`)} />
+                  <IconButton name="eye" label={t('cat.viewRecords', 'View {name} records').replace('{name}', categoryLabel(t, c))} size={14} onClick={() => navigate(`/companies?cat=${c.id}`)} />
                   <IconButton name="edit" label={t('action.edit')} size={14} onClick={() => openEdit(c)} />
                   <IconButton name="trash" label={t('action.delete')} size={14} onClick={() => setConfirm(c)} />
                 </div>
@@ -170,7 +170,7 @@ export function Categories() {
                   className="icon-choice"
                   data-active={draft.icon === i}
                   onClick={() => setDraft({ ...draft, icon: i })}
-                  aria-label={t('categories.useIcon', { icon: i })}
+                  aria-label={t('categories.useIcon', { icon: t(`icon.${i}`, i) })}
                 >
                   <Icon name={i} size={16} />
                 </button>

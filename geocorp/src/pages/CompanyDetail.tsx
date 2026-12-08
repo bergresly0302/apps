@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
-  Badge, Button, Card, ConfirmDialog, EmptyState, Field, IconButton, Menu, Modal,
+  Badge, Button, Card, ConfirmDialog, EmptyState, IconButton, Menu,
   Tabs, useToast,
 } from '../components/ui/primitives'
 import { HealthRing } from '../components/ui/charts'
@@ -17,6 +17,13 @@ import { statuses } from '../lib/seed'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { useT } from '../lib/i18n'
 import { categoryLabel } from '../lib/categoryLabels'
+import { LazyCompanyForm as CompanyForm } from '../components/LazyCompanyForm'
+import { ContactDialog, LinkIcon, LocationEditor, RecordHistory, TagEditor } from '../components/company/RecordPanels'
+import { documentFromFile, downloadAttachment, mailHref, printHtml, recordPrintHtml, telHref, websiteHref } from '../lib/recordActions'
+import { fileToAttachment } from '../lib/photoStore'
+import { formatFieldValue, readField } from '../lib/customFields'
+import { currentLang } from '../lib/i18n'
+import type { AttachedFile, Contact } from '../lib/types'
 
 type Tab = 'overview' | 'map' | 'contacts' | 'documents' | 'history'
 
@@ -27,13 +34,21 @@ export function CompanyDetail() {
   const navigate = useNavigate()
   const toast = useToast()
   const guard = useGuardedAction()
-  const { companies, categories, updateCompany, archiveCompany, duplicateCompany } = useStore()
+  const { companies, categories, updateCompany, archiveCompany, restoreCompany, duplicateCompany, addPhoto, fieldDefs, organization, can } = useStore()
   const company = companies.find((c) => c.id === id)
   const [tab, setTab] = useState<Tab>('overview')
   const [confirmArchive, setConfirmArchive] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
-  const [draft, setDraft] = useState({ name: '', description: '', city: '', email: '', phone: '' })
+  const [picking, setPicking] = useState(false)
+  const [contactEdit, setContactEdit] = useState<{ index: number | null } | null>(null)
+  const [docDelete, setDocDelete] = useState<AttachedFile | null>(null)
+  const [uploading, setUploading] = useState<'photo' | 'document' | null>(null)
+  const photoInput = useRef<HTMLInputElement>(null)
+  const docInput = useRef<HTMLInputElement>(null)
+  const editable = can('companies.edit')
 
+  const companiesRef = useRef(companies)
+  companiesRef.current = companies
   const peers = useMemo(
     () => companies.filter((c) => c.categoryId === company?.categoryId && c.id !== company?.id).slice(0, 4),
     [companies, company],
@@ -55,22 +70,108 @@ export function CompanyDetail() {
   const cat = categories.find((c) => c.id === company.categoryId)
   const st = statuses.find((s) => s.id === company.statusId)
 
-  const openEdit = () => {
-    setDraft({
-      name: company.name,
-      description: company.description,
-      city: company.city,
-      email: company.email,
-      phone: company.phone,
+  const openEdit = () => setEditOpen(true)
+  const requireEdit = (fn: () => void) => guard('companies.edit', fn)
+
+  /* Export → the print dialog (“Save as PDF”), with every visible field. */
+  const exportRecord = () => {
+    const lang = currentLang()
+    const locale = lang === 'ar' ? 'ar-EG' : 'en-GB'
+    const rows: [string, string][] = fieldDefs
+      .filter((d) => !d.hidden && !d.private && d.type !== 'password' && d.key !== 'photos' && d.key !== 'logo' && d.key !== 'name')
+      .map((d) => {
+        const v = readField(company, d)
+        const text = formatFieldValue(d, v as never, (k, f) => t(k, f), locale)
+        return [t(`field.${d.key}`, d.label), text === '—' ? '' : text]
+      })
+    const html = recordPrintHtml({
+      title: company.name,
+      subtitle: [cat ? categoryLabel(t, cat) : '', st ? t('status.' + st.id, st.name) : '', [company.city, company.country].filter(Boolean).join(', ')].filter(Boolean).join(' · '),
+      lang, dir: lang === 'ar' ? 'rtl' : 'ltr',
+      image: company.logo?.src || company.photos[0]?.src || null,
+      sections: [
+        { title: t('detail.profile'), rows },
+        { title: t('detail.contactPersons'), rows: company.contacts.map((c) => [c.name, [c.role, c.email, c.phone].filter(Boolean).join(' · ')] as [string, string]) },
+        { title: t('details.documents'), rows: company.documents.map((d) => [d.name, d.size ?? ''] as [string, string]) },
+      ],
+      footer: `${organization.name ? organization.name + ' · ' : ''}${t('detail.recordId')}: ${company.id} · ${dateTime(new Date().toISOString())}`,
     })
-    setEditOpen(true)
+    printHtml(html)
   }
 
-  const saveEdit = () => {
-    updateCompany(company.id, draft)
-    setEditOpen(false)
-    toast(t('detail.companyUpdated'))
+  const copyShareLink = async () => {
+    const url = `${window.location.origin}${window.location.pathname}${window.location.hash || ''}`
+    try {
+      await navigator.clipboard.writeText(url)
+      toast(t('detail.shareCopied', 'Share link copied to clipboard'))
+    } catch {
+      window.prompt(t('detail.copyShareLink'), url)
+    }
   }
+
+  const archiveWithUndo = () => {
+    archiveCompany(company.id)
+    const cid = company.id
+    toast(t('detail.archivedToast', { name: company.name }), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => restoreCompany(cid) } })
+  }
+
+  const saveContact = (c: Contact) => {
+    const list = [...company.contacts]
+    if (contactEdit?.index != null) list[contactEdit.index] = c
+    else list.push(c)
+    updateCompany(company.id, { contacts: list })
+    setContactEdit(null)
+    toast(t('detail.contactSaved', 'Contact saved'))
+  }
+  const deleteContact = () => {
+    if (contactEdit?.index == null) return
+    const before = company.contacts
+    const removed = before[contactEdit.index]
+    updateCompany(company.id, { contacts: before.filter((_, i) => i !== contactEdit.index) })
+    setContactEdit(null)
+    const cid = company.id
+    toast(t('detail.contactDeleted', '{name} removed').replace('{name}', removed?.name ?? ''), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => updateCompany(cid, { contacts: before }) } })
+  }
+
+  const onPhotos = async (files: FileList | null) => {
+    if (!files?.length) return
+    setUploading('photo')
+    let added = 0
+    for (const [i, file] of Array.from(files).entries()) {
+      const r = await fileToAttachment(file, i)
+      if ('photo' in r) { addPhoto(company.id, r.photo); added += 1 } else toast(`${file.name}: ${r.error}`, 'error')
+    }
+    setUploading(null)
+    if (added) toast(t('detail.photosAdded', '{n} photo(s) added').replace('{n}', String(added)))
+  }
+  const onDocuments = async (files: FileList | null) => {
+    if (!files?.length) return
+    setUploading('document')
+    const added: AttachedFile[] = []
+    let offline = false
+    for (const file of Array.from(files)) {
+      const r = await documentFromFile(file)
+      if ('file' in r) { added.push(r.file); offline = offline || Boolean(r.offline) } else toast(r.error, 'error')
+    }
+    setUploading(null)
+    if (!added.length) return
+    const latest = companiesRef.current.find((c) => c.id === company.id) ?? company
+    updateCompany(company.id, { documents: [...latest.documents, ...added] })
+    toast(offline
+      ? t('detail.docsAddedOffline', '{n} document(s) added — they go to the server when it is reachable').replace('{n}', String(added.length))
+      : t('detail.docsAdded', '{n} document(s) added').replace('{n}', String(added.length)))
+  }
+  const removeDocument = (f: AttachedFile) => {
+    const before = company.documents
+    updateCompany(company.id, { documents: before.filter((d) => d.id !== f.id) })
+    setDocDelete(null)
+    const cid = company.id
+    toast(t('detail.removedNamed', { name: f.name }), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => updateCompany(cid, { documents: before }) } })
+  }
+
+  const tel = telHref(company.phone)
+  const mail = mailHref(company.email)
+  const web = websiteHref(company.website)
 
   const detailRow = (label: string, value: React.ReactNode) => (
     <div className="detail-row">
@@ -115,17 +216,17 @@ export function CompanyDetail() {
         <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
           <Button variant="secondary" icon="edit" onClick={() => guard('companies.edit', openEdit)}>{t('action.edit')}</Button>
           <Button variant="secondary" icon="pin" onClick={() => setTab('map')}>{t('detail.showOnMap')}</Button>
-          <Button variant="primary" icon="download" onClick={() => guard('data.export', () => toast(t('detail.exportedPdf', 'Company record exported as PDF')))}>{t('action.export')}</Button>
+          <Button variant="primary" icon="download" onClick={() => guard('data.export', exportRecord)} title={t('detail.exportHint', 'Print or save as PDF')}>{t('action.export')}</Button>
           <Menu trigger={(p) => <IconButton name="more" label={t('detail.moreActions')} {...p} />}>
             {(close) => (
               <>
                 <button className="menu__item" onClick={() => { close(); duplicateCompany(company.id); toast(t('list.duplicatedOne', 'Record duplicated')) }}>
                   <Icon name="copy" size={14} /> {t('detail.duplicateRecord', 'Duplicate record')}
                 </button>
-                <button className="menu__item" onClick={() => { close(); toast(t('detail.shareCopied', 'Share link copied to clipboard')) }}>
+                <button className="menu__item" onClick={() => { close(); void copyShareLink() }}>
                   <Icon name="external" size={14} /> {t('detail.copyShareLink')}
                 </button>
-                <button className="menu__item" onClick={() => { close(); updateCompany(company.id, { statusId: 'pending' }); toast(t('detail.sentForReview')) }}>
+                <button className="menu__item" onClick={() => { close(); requireEdit(() => { updateCompany(company.id, { statusId: 'pending' }); toast(t('detail.sentForReview')) }) }}>
                   <Icon name="eye" size={14} /> {t('detail.submitForReview')}
                 </button>
                 <div className="menu__sep" />
@@ -159,27 +260,22 @@ export function CompanyDetail() {
                   {detailRow(t('detail.legalName'), company.name)}
                   {detailRow(t('detail.category'), cat ? categoryLabel(t, cat) : undefined)}
                   {detailRow(t('common.status'), st ? t('status.' + st.id, st.name) : undefined)}
-                  {detailRow(t('detail.registrationNo'), `BG-${company.id.replace('c-', '')}-2026`)}
+                  {detailRow(t('detail.registrationNo'), company.registerCode)}
                   {detailRow(t('detail.employees'), num(company.employees))}
                   {detailRow(t('detail.annualRevenue'), money(company.revenue))}
-                  {detailRow(t('detail.revenuePerEmployee'), money(company.revenue / (company.employees || 1)))}
+                  {detailRow(t('detail.revenuePerEmployee'), company.employees > 0 ? money(company.revenue / company.employees) : '')}
                   {detailRow(t('detail.formVersion'), `v${company.formVersion}`)}
                 </div>
                 <div className="divider" style={{ margin: 'var(--sp-4) 0' }} />
                 <p className="t-sm t-muted" style={{ lineHeight: 1.65 }}>{company.description}</p>
-                <div className="row" style={{ gap: 6, marginTop: 'var(--sp-4)', flexWrap: 'wrap' }}>
-                  {company.tags.map((t) => <Badge key={t} tone="neutral">{t}</Badge>)}
-                  <button className="tag-add" onClick={() => toast(t('detail.tagEditorOpened'))}>
-                    <Icon name="plus" size={11} /> {t('detail.addTag')}
-                  </button>
-                </div>
+                <TagEditor tags={company.tags} editable={editable} onChange={(tags) => updateCompany(company.id, { tags })} />
               </Card>
 
               <Card title={t('detail.contactInfo')}>
                 <div className="detail-grid">
-                  {detailRow(t('detail.email'), <a href={`mailto:${company.email}`} style={{ color: 'var(--accent)' }}>{company.email}</a>)}
-                  {detailRow(t('detail.phone'), company.phone)}
-                  {detailRow(t('detail.website'), <a href={company.website} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>{company.website.replace('https://', '')}</a>)}
+                  {detailRow(t('detail.email'), mail ? <a href={mail} dir="ltr" style={{ color: 'var(--accent)' }}>{company.email}</a> : company.email)}
+                  {detailRow(t('detail.phone'), tel ? <a href={tel} dir="ltr" style={{ color: 'var(--accent)' }}>{company.phone}</a> : company.phone)}
+                  {detailRow(t('detail.website'), web ? <a href={web} target="_blank" rel="noopener noreferrer" dir="ltr" style={{ color: 'var(--accent)' }}>{company.website.replace(/^https?:\/\//, '')}</a> : company.website)}
                   {detailRow(t('detail.address'), company.address)}
                   {detailRow(t('detail.city'), company.city)}
                   {detailRow(t('detail.country'), company.country)}
@@ -205,13 +301,25 @@ export function CompanyDetail() {
             <Card
               title={t('section.location')}
               actions={
-                <Button size="sm" variant="secondary" icon="pin" onClick={() => toast(t('detail.coordinatePickerOpened'))}>
-                  {t('detail.pickOnMap')}
-                </Button>
+                picking ? null : (
+                  <Button size="sm" variant="secondary" icon="pin" onClick={() => requireEdit(() => setPicking(true))}>
+                    {t('detail.pickOnMap')}
+                  </Button>
+                )
               }
               flush
             >
-              {company.lat !== null && company.lng !== null ? (
+              {picking ? (
+                <LocationEditor
+                  company={company}
+                  onCancel={() => setPicking(false)}
+                  onSave={(lat, lng) => {
+                    updateCompany(company.id, { lat, lng })
+                    setPicking(false)
+                    toast(t('detail.locationSaved', 'Location saved'))
+                  }}
+                />
+              ) : company.lat !== null && company.lng !== null ? (
                 <>
                   <div className="map-overlay-host">
                     {activeLayer ? (
@@ -246,7 +354,6 @@ export function CompanyDetail() {
                     {detailRow(t('detail.coordinates'), coord(company.lat, company.lng))}
                     {detailRow(t('detail.datum'), 'WGS 84')}
                     {detailRow(t('detail.streetAddress'), company.address)}
-                    {detailRow(t('detail.geocoding'), <Badge tone="success" dot>{t('detail.verified')}</Badge>)}
                   </div>
                 </>
               ) : (
@@ -254,7 +361,7 @@ export function CompanyDetail() {
                   icon="pin"
                   title={t('detail.noCoords')}
                   text={t('detail.addCoordsText')}
-                  action={<Button variant="primary" icon="pin" onClick={() => guard('companies.edit', openEdit)}>{t('details.addCoordinates')}</Button>}
+                  action={<Button variant="primary" icon="pin" onClick={() => requireEdit(() => setPicking(true))}>{t('details.addCoordinates')}</Button>}
                 />
               )}
             </Card>
@@ -263,22 +370,26 @@ export function CompanyDetail() {
           {tab === 'contacts' && (
             <Card
               title={t('detail.contactPersons')}
-              actions={<Button size="sm" variant="primary" icon="plus" onClick={() => toast(t('detail.contactFormOpened'))}>{t('detail.addContact')}</Button>}
+              actions={<Button size="sm" variant="primary" icon="plus" onClick={() => requireEdit(() => setContactEdit({ index: null }))}>{t('detail.addContact')}</Button>}
               flush
             >
               <div className="stack-0">
-                {company.contacts.map((p) => (
-                  <div key={p.email} className="contact-row">
-                    <span className="avatar avatar--md">{p.name.split(' ').map((x) => x[0]).join('')}</span>
+                {company.contacts.map((p, index) => (
+                  <div key={`${index}-${p.email}-${p.name}`} className="contact-row">
+                    <span className="avatar avatar--md">{p.name.split(/\s+/).filter(Boolean).slice(0, 2).map((x) => x[0]).join('').toUpperCase()}</span>
                     <div className="grow">
                       <div className="t-sm fw-550">{p.name}</div>
                       <div className="t-xs t-subtle">{p.role}</div>
                     </div>
-                    <a href={`mailto:${p.email}`} className="t-xs c-accent">{p.email}</a>
-                    <span className="t-xs t-muted hide-sm">{p.phone}</span>
-                    <IconButton name="phone" label={t('detail.callPerson', { name: p.name })} onClick={() => toast(t('detail.callingPerson', { name: p.name }))} />
+                    {mailHref(p.email) ? <a href={mailHref(p.email) ?? undefined} dir="ltr" className="t-xs c-accent">{p.email}</a> : <span className="t-xs t-muted">{p.email}</span>}
+                    <span className="t-xs t-muted hide-sm" dir="ltr">{p.phone}</span>
+                    <LinkIcon href={telHref(p.phone)} icon="phone" label={t('detail.callPerson', { name: p.name })} />
+                    {editable && <IconButton name="edit" label={t('detail.editContact', 'Edit contact')} onClick={() => setContactEdit({ index })} />}
                   </div>
                 ))}
+                {company.contacts.length === 0 && (
+                  <div className="p-5"><EmptyState icon="users" title={t('detail.noContacts', 'No contact persons yet')} text={t('detail.noContactsText', 'Add the people you deal with at this company.')} /></div>
+                )}
               </div>
             </Card>
           )}
@@ -288,7 +399,7 @@ export function CompanyDetail() {
               <Card
                 title={t('common.photographs')}
                 actions={
-                  <Button size="sm" variant="secondary" icon="upload" onClick={() => toast(t('detail.photoUploaderOpened'))}>
+                  <Button size="sm" variant="secondary" icon="upload" loading={uploading === 'photo'} onClick={() => requireEdit(() => photoInput.current?.click())}>
                     {t('detail.upload')}
                   </Button>
                 }
@@ -301,7 +412,7 @@ export function CompanyDetail() {
 
               <Card
                 title={t('details.documents')}
-                actions={<Button size="sm" variant="secondary" icon="upload" onClick={() => toast(t('detail.filePickerOpened'))}>{t('detail.upload')}</Button>}
+                actions={<Button size="sm" variant="secondary" icon="upload" loading={uploading === 'document'} onClick={() => requireEdit(() => docInput.current?.click())}>{t('detail.upload')}</Button>}
                 flush
               >
                 <div className="stack-0">
@@ -312,8 +423,8 @@ export function CompanyDetail() {
                         <div className="t-sm t-truncate fw-550">{f.name}</div>
                         <div className="t-xs t-subtle">{t('detail.documentKind')} · {f.size ?? '—'}</div>
                       </div>
-                      <IconButton name="download" label={t('detail.downloadNamed', { name: f.name })} onClick={() => toast(t('detail.downloadedNamed', { name: f.name }))} />
-                      <IconButton name="trash" label={t('detail.deleteNamed', { name: f.name })} onClick={() => toast(t('detail.removedNamed', { name: f.name }), 'warning')} />
+                      <IconButton name="download" label={t('detail.downloadNamed', { name: f.name })} onClick={() => { if (!downloadAttachment(f)) toast(t('detail.fileMissing', '{name} has no stored file to download').replace('{name}', f.name), 'warning') }} />
+                      {editable && <IconButton name="trash" label={t('detail.deleteNamed', { name: f.name })} onClick={() => setDocDelete(f)} />}
                     </div>
                   ))}
                   {company.documents.length === 0 && (
@@ -328,23 +439,7 @@ export function CompanyDetail() {
 
           {tab === 'history' && (
             <Card title={t('detail.changeHistory')} flush>
-              <div className="timeline">
-                {[
-                  { actor: 'Elena Petrova', action: t('detail.histStatusActive'), at: '2026-11-21T14:02:00Z', tone: 'success' },
-                  { actor: 'Marco Rossi', action: t('detail.histRevenue'), at: '2026-11-19T10:31:00Z', tone: 'info' },
-                  { actor: t('detail.systemActor'), action: t('detail.histSynced'), at: '2026-11-18T08:04:00Z', tone: 'neutral' },
-                  { actor: 'Ana Kovač', action: t('detail.histUploaded', { file: 'trade-licence-2026.pdf' }), at: '2026-11-12T16:20:00Z', tone: 'info' },
-                  { actor: 'Elena Petrova', action: t('detail.histCreated'), at: company.createdAt, tone: 'success' },
-                ].map((h, i) => (
-                  <div key={i} className="timeline__item">
-                    <span className="timeline__dot" data-tone={h.tone} />
-                    <div className="flex-1">
-                      <div className="t-sm"><strong className="fw-550">{h.actor}</strong> <span className="t-muted">{h.action}</span></div>
-                      <div className="t-xs t-subtle" style={{ marginTop: 1 }}>{dateTime(h.at)}</div>
-                    </div>
-                  </div>
-                ))}
-              </div>
+              <RecordHistory company={company} editable={editable} />
             </Card>
           )}
         </div>
@@ -368,7 +463,7 @@ export function CompanyDetail() {
                 { label: t('detail.healthMandatory'), done: true },
                 { label: t('detail.healthCoords'), done: company.lat !== null },
                 { label: t('detail.healthContact'), done: company.contacts.length > 0 },
-                { label: t('detail.healthDocuments'), done: true },
+                { label: t('detail.healthDocuments'), done: company.documents.length > 0 || company.photos.length > 0 },
               ].map((x) => (
                 <div key={x.label} className="row t-xs" style={{ gap: 7 }}>
                   <Icon
@@ -388,52 +483,28 @@ export function CompanyDetail() {
               {detailRow(t('detail.created'), dateTime(company.createdAt))}
               {detailRow(t('detail.lastModified'), dateTime(company.updatedAt))}
               {detailRow(t('field.syncState'), <Badge tone={company.syncState === 'synced' ? 'success' : company.syncState === 'conflict' ? 'danger' : 'warning'}>{t('sync.state.' + company.syncState, company.syncState)}</Badge>)}
-              {detailRow(t('detail.owner'), 'Elena Petrova')}
+              {detailRow(t('detail.owner'), company.createdBy)}
             </div>
           </Card>
 
           <Card title={t('detail.quickActions')}>
             <div className="stack-2">
-              <Button block variant="secondary" icon="mail" onClick={() => toast(t('detail.composingEmail', { email: company.email }))}>{t('detail.emailCompany')}</Button>
-              <Button block variant="secondary" icon="phone" onClick={() => toast(t('detail.callingPhone', { phone: company.phone }))}>{t('detail.callCompany')}</Button>
-              <Button block variant="secondary" icon="external" onClick={() => toast(t('detail.websiteOpened'))}>{t('detail.openWebsite')}</Button>
+              <a className="btn btn--secondary btn--block" href={mail ?? undefined} aria-disabled={!mail || undefined} title={mail ? company.email : t('detail.noValue', 'Not filled in')}><Icon name="mail" size={15} />{t('detail.emailCompany')}</a>
+              <a className="btn btn--secondary btn--block" href={tel ?? undefined} aria-disabled={!tel || undefined} title={tel ? company.phone : t('detail.noValue', 'Not filled in')}><Icon name="phone" size={15} />{t('detail.callCompany')}</a>
+              <a className="btn btn--secondary btn--block" href={web ?? undefined} target="_blank" rel="noopener noreferrer" aria-disabled={!web || undefined} title={web ?? t('detail.noValue', 'Not filled in')}><Icon name="external" size={15} />{t('detail.openWebsite')}</a>
               <Button block variant="ghost" icon="archive" onClick={() => guard('companies.archive', () => setConfirmArchive(true))}>{t('details.archiveConfirm')}</Button>
             </div>
           </Card>
         </aside>
       </div>
 
-      <Modal
+      {/* Edit uses the full company form — every field (hidden ones included),
+          photos, logo and attachments, with the same validation as Add. */}
+      <CompanyForm
         open={editOpen}
+        company={company}
         onClose={() => setEditOpen(false)}
-        title={t('detail.editTitle', { name: company.name })}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setEditOpen(false)}>{t('action.cancel')}</Button>
-            <Button variant="primary" icon="check" onClick={saveEdit}>{t('action.saveChanges')}</Button>
-          </>
-        }
-      >
-        <div className="stack-4">
-          <Field label={t('export.col.name', 'Company name')} required htmlFor="ed-name">
-            <input id="ed-name" className="input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-          </Field>
-          <div className="form-grid-2">
-            <Field label={t('export.col.city', 'City')} htmlFor="ed-city">
-              <input id="ed-city" className="input" value={draft.city} onChange={(e) => setDraft({ ...draft, city: e.target.value })} />
-            </Field>
-            <Field label={t('export.col.phone', 'Telephone')} htmlFor="ed-phone">
-              <input id="ed-phone" className="input" value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} />
-            </Field>
-          </div>
-          <Field label={t('export.col.email', 'Email')} htmlFor="ed-email">
-            <input id="ed-email" className="input" value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} />
-          </Field>
-          <Field label={t('export.col.description', 'Description')} htmlFor="ed-desc">
-            <textarea id="ed-desc" className="textarea" rows={4} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
-          </Field>
-        </div>
-      </Modal>
+      />
 
       <ConfirmDialog
         open={confirmArchive}
@@ -441,13 +512,34 @@ export function CompanyDetail() {
         body={t('detail.archiveBody', { name: company.name })}
         confirmLabel={t('detail.archiveRecord')}
         onConfirm={() => {
-          archiveCompany(company.id)
+          archiveWithUndo()
           setConfirmArchive(false)
-          toast(t('detail.archivedToast', { name: company.name }))
           navigate('/companies')
         }}
         onCancel={() => setConfirmArchive(false)}
       />
+
+      <ContactDialog
+        open={contactEdit !== null}
+        contact={contactEdit?.index != null ? company.contacts[contactEdit.index] ?? null : null}
+        onSave={saveContact}
+        onDelete={deleteContact}
+        onClose={() => setContactEdit(null)}
+      />
+
+      <ConfirmDialog
+        open={docDelete !== null}
+        title={t('detail.deleteDocTitle', 'Delete this document?')}
+        body={t('detail.deleteDocBody', '{name} will be removed from the company. You can undo for a few seconds.').replace('{name}', docDelete?.name ?? '')}
+        confirmLabel={t('action.delete', 'Delete')}
+        onConfirm={() => docDelete && removeDocument(docDelete)}
+        onCancel={() => setDocDelete(null)}
+      />
+
+      <input ref={photoInput} type="file" accept="image/*" multiple className="file-input-hidden" tabIndex={-1} aria-hidden="true"
+        onChange={(e) => { const f = e.target.files; void onPhotos(f).finally(() => { e.target.value = '' }) }} />
+      <input ref={docInput} type="file" multiple className="file-input-hidden" tabIndex={-1} aria-hidden="true"
+        onChange={(e) => { const f = e.target.files; void onDocuments(f).finally(() => { e.target.value = '' }) }} />
     </main>
   )
 }

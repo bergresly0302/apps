@@ -462,5 +462,65 @@ console.log('9. display side: one side at a time, enabled-only, vector fallback'
   ok(getActiveRasterId() === null && !vis('cus-a'), 'disabling falls back to the vector basemap')
 }
 
+console.log('10. Open without copying — mbutil view schema, concurrent first paint, deep zoom')
+{
+  /* Deduplicated MBTiles (tiles = VIEW over map + images) — mbutil/MapTiler/gdal
+     write this; it used to fail with "The archive has no tiles table". */
+  const db = new SQL.Database()
+  db.run('CREATE TABLE metadata (name text, value text)')
+  db.run("INSERT INTO metadata VALUES ('name', 'Dedup satellite'), ('format', 'jpg'), ('bounds', '34.2,29.4,35.9,33.4'), ('minzoom', '0'), ('maxzoom', '3')")
+  db.run('CREATE TABLE map (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_id TEXT)')
+  db.run('CREATE TABLE images (tile_data blob, tile_id text)')
+  db.run('CREATE UNIQUE INDEX map_index ON map (zoom_level, tile_column, tile_row)')
+  db.run('CREATE UNIQUE INDEX images_id ON images (tile_id)')
+  db.run('CREATE VIEW tiles AS SELECT map.zoom_level AS zoom_level, map.tile_column AS tile_column, map.tile_row AS tile_row, images.tile_data AS tile_data FROM map JOIN images ON images.tile_id = map.tile_id')
+  const xyz = new Map<string, Uint8Array>()
+  const seen = new Set<string>()
+  for (let z = 0; z <= 3; z++) {
+    for (let x = 0; x < 2 ** z; x++) {
+      for (let tmsY = 0; tmsY < 2 ** z; tmsY++) {
+        const water = (x + tmsY) % 3 === 0 /* shared "ocean" image */
+        const id = water ? 'ocean' : `t${z}-${x}-${tmsY}`
+        const data = new Uint8Array(water ? 5000 : 20000 + z * 1000 + x * 37 + tmsY)
+        data[0] = 0xff; data[1] = 0xd8; data[2] = 0xff
+        if (!water) { data[3] = z; data[4] = x; data[5] = tmsY }
+        for (let i = 6; i < data.length; i++) data[i] = (i * 31 + (water ? 0 : x * 7 + tmsY)) & 0xff
+        if (!seen.has(id)) { seen.add(id); db.run('INSERT INTO images VALUES (?, ?)', [data, id]) }
+        db.run('INSERT INTO map VALUES (?, ?, ?, ?)', [z, x, tmsY, id])
+        xyz.set(`${z}|${x}|${2 ** z - 1 - tmsY}`, data)
+      }
+    }
+  }
+  const bytes = db.export()
+  db.close()
+  const file = new File([bytes as unknown as BlobPart], 'dedup-satellite.mbtiles', { type: 'application/x-sqlite3' })
+  const layer = await importMbtilesByReference(file)
+  ok(layer.source === 'file' && (layer.stored ?? -1) === 0 && layer.kind === 'satellite', `view schema opens without copying (stored=${layer.stored}, kind=${layer.kind})`)
+  ok(Array.isArray(layer.bounds) && layer.bounds[0] === 34.2, 'bounds metadata kept for fit-to-layer')
+  /* The first paint asks for every visible tile at once. */
+  const keys = [...xyz.keys()]
+  const t0 = performance.now()
+  const results = await Promise.all(keys.map(async (key) => {
+    const [z, x, y] = key.split('|').map(Number)
+    const got = await getTileBytes(layer, z, x, y)
+    return Boolean(got && eq(got, xyz.get(key)!))
+  }))
+  const ms = performance.now() - t0
+  ok(results.every(Boolean), `${keys.length} concurrent tile reads byte-identical (${ms.toFixed(0)} ms)`)
+  ok((await getTileBytes(layer, 3, 99, 99)) === null, 'hole → null')
+  /* z31+ must not overflow 32-bit math (TMS flip used 1 << z). */
+  ok((await getTileBytes(layer, 33, 5, 2 ** 33 - 1)) === null, 'z33 request resolves cleanly (no 32-bit overflow)')
+  const copied = await importMbtiles(new File([bytes as unknown as BlobPart], 'dedup-satellite.mbtiles', { type: 'application/x-sqlite3' }))
+  let copyOk = 0
+  for (const key of keys) {
+    const [z, x, y] = key.split('|').map(Number)
+    const got = await getTileBytes(copied, z, x, y)
+    if (got && eq(got, xyz.get(key)!)) copyOk++
+  }
+  ok(copyOk === keys.length, `copy import of the view schema reads ${copyOk}/${keys.length} tiles`)
+  await removeLayer(layer.id)
+  await removeLayer(copied.id)
+}
+
 console.log(failures === 0 ? 'ALL PASS' : failures + ' FAILURE(S)')
 process.exit(failures === 0 ? 0 : 1)

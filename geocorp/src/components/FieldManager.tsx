@@ -120,6 +120,8 @@ export function FieldManager() {
         defaultValue: fd.defaultValue,
         span: fd.span,
         sectionId: fd.sectionId,
+        readOnly: fd.readOnly || undefined,
+        private: fd.private || undefined,
       })
       toast(t('fields.updated', { name: label }))
     } else {

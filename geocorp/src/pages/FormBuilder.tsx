@@ -10,7 +10,8 @@ import { fieldGroups, fieldTypeMeta, fieldTypes } from '../lib/fieldTypes'
 import { relative } from '../lib/format'
 import type { FieldDef, FieldType, FormDef } from '../lib/types'
 import { useGuardedAction } from '../components/ui/PermissionGate'
-import { useT, useI18n } from '../lib/i18n'
+import { useT, useI18n, builtinLabel, optionLabel } from '../lib/i18n'
+import { recordAudit } from '../lib/audit'
 import { fieldTypeLabel, fieldTypeDescription, FIELD_GROUP_AR } from '../lib/fieldTypes'
 
 export function FormBuilder() {
@@ -18,7 +19,7 @@ export function FormBuilder() {
   const { lang } = useI18n()
   const toast = useToast()
   const guard = useGuardedAction()
-  const { form, setForm } = useStore()
+  const { form, setForm, actor } = useStore()
   const [draft, setDraft] = useState<FormDef>(form)
   const [activeSection, setActiveSection] = useState<string>(form.sections[0]?.id ?? '')
   const [selectedField, setSelectedField] = useState<string | null>(null)
@@ -63,7 +64,7 @@ export function FormBuilder() {
     }
     setDraft((d) => ({ ...d, fields: [...d.fields, next] }))
     setSelectedField(id)
-    toast(`${meta.label} field added to ${draft.sections.find((s) => s.id === activeSection)?.title}`)
+    toast(t('fb.fieldAdded', { field: t(`fieldType.${meta.type}`, meta.label), section: (() => { const sec = draft.sections.find((x) => x.id === activeSection); return sec ? builtinLabel(t, `formSection.${sec.id}`, sec.title) : '' })() }))
   }
 
   const removeField = (id: string) => {
@@ -91,10 +92,15 @@ export function FormBuilder() {
   }
 
   const publish = () => {
-    const next = { ...draft, version: draft.version + 1, status: 'published' as const, updatedAt: new Date().toISOString() }
+    const at = new Date().toISOString()
+    const v = draft.version + 1
+    const { history = [], ...rest } = draft
+    const entry = { v, at, author: actor.name, name: rest.name, sections: rest.sections, fields: rest.fields }
+    const next = { ...rest, version: v, status: 'published' as const, updatedAt: at, history: [...history, entry].slice(-20) }
     setDraft(next)
     setForm(next)
-    toast(`Form published as version ${draft.version + 1}`)
+    recordAudit({ actor: actor.name, action: `Published form v${v}`, target: rest.name, kind: 'form', tone: 'success' })
+    toast(`Form published as version ${v}`)
     setPublishOpen(false)
   }
 
@@ -103,7 +109,7 @@ export function FormBuilder() {
       <PageHeader
         eyebrow={t('nav.build')}
         title={t('fb.title')}
-        description={t('fb.description', { name: form.name, fields: fields.length, sections: draft.sections.length })}
+        description={t('fb.description', { name: form.name === 'Company registration' ? t('forms.companyRegistration', form.name) : form.name, fields: fields.length, sections: draft.sections.length })}
         actions={
           <>
             <Badge tone={draft.status === 'published' ? 'success' : 'warning'} dot>
@@ -179,7 +185,7 @@ export function FormBuilder() {
                   data-active={activeSection === s.id}
                   onClick={() => setActiveSection(s.id)}
                 >
-                  {t(`formSection.${s.id}`, s.title)}
+                  {builtinLabel(t, `formSection.${s.id}`, s.title)}
                   <span className="t-2xs t-subtle">{fields.filter((f) => f.sectionId === s.id).length}</span>
                 </button>
               ))}
@@ -192,7 +198,7 @@ export function FormBuilder() {
           <div className="builder__sheet">
             <div className="builder__sheet-head">
               <div>
-                <div className="t-h3">{(() => { const s = draft.sections.find((x) => x.id === activeSection); return s ? t(`formSection.${s.id}`, s.title) : t('fb.section') })()}</div>
+                <div className="t-h3">{(() => { const s = draft.sections.find((x) => x.id === activeSection); return s ? builtinLabel(t, `formSection.${s.id}`, s.title) : t('fb.section') })()}</div>
                 <div className="t-xs t-subtle mt-1">
                   {(() => { const s = draft.sections.find((x) => x.id === activeSection); return s ? t(`formSectionHint.${s.id}`, s.hint ?? '') : t('fb.dragHint') })()}
                 </div>
@@ -221,7 +227,7 @@ export function FormBuilder() {
                       </span>
                       <div className="grow">
                         <div className="row" style={{ gap: 7, flexWrap: 'wrap' }}>
-                          <span className="t-sm fw-550">{t(`field.seed.${f.key}`, f.label)}</span>
+                          <span className="t-sm fw-550">{builtinLabel(t, `field.seed.${f.key}`, f.label)}</span>
                           {f.required && <span style={{ color: 'var(--danger)', fontSize: 'var(--fs-sm)' }}>*</span>}
                           <span className="badge badge--neutral" style={{ fontSize: 9 }}>{t(`fieldType.${f.type}`, fieldTypeLabel(meta, lang))}</span>
                         </div>
@@ -237,7 +243,7 @@ export function FormBuilder() {
                           trigger={(p) => (
                             <IconButton
                               name="more"
-                              label={t('fb.fieldActions', { name: t(`field.seed.${f.key}`, f.label) })}
+                              label={t('fb.fieldActions', { name: builtinLabel(t, `field.seed.${f.key}`, f.label) })}
                               size={13}
                               {...p}
                               onClick={(e) => { e.stopPropagation(); p.onClick() }}
@@ -300,7 +306,7 @@ export function FormBuilder() {
                 </Field>
                 <Field label={t('forms.section')} htmlFor="bf-section">
                   <select id="bf-section" className="select" value={editing.sectionId} onChange={(e) => updateField(editing.id, { sectionId: e.target.value })}>
-                    {draft.sections.map((s) => <option key={s.id} value={s.id}>{t(`formSection.${s.id}`, s.title)}</option>)}
+                    {draft.sections.map((s) => <option key={s.id} value={s.id}>{builtinLabel(t, `formSection.${s.id}`, s.title)}</option>)}
                   </select>
                 </Field>
                 {editing.options && (
@@ -315,8 +321,6 @@ export function FormBuilder() {
                 )}
                 <div className="divider" />
                 <ToggleRow title={t('forms.required')} description={t('fb.requiredDesc')} checked={editing.required} onChange={(v) => updateField(editing.id, { required: v })} />
-                <ToggleRow title={t('fb.readOnly')} description={t('fb.readOnlyDesc')} checked={false} onChange={() => toast(t('settings.saved'))} />
-                <ToggleRow title={t('fb.includeExport')} description={t('fb.includeExportDesc')} checked={true} onChange={() => toast(t('settings.saved'))} />
                 <div className="divider" />
                 <div className="stack-2">
                   <span className="t-2xs t-subtle">{t('fb.validation')}</span>
@@ -358,15 +362,11 @@ export function FormBuilder() {
                   <div className="form-progress"><span style={{ width: `${coverage}%` }} /></div>
                 </div>
                 <div className="divider" />
-                <ToggleRow title={t('fb.anonymous')} description={t('fb.anonymousDesc')} checked={false} onChange={() => toast(t('settings.saved'))} />
-                <ToggleRow title={t('fb.approval')} description={t('fb.approvalDesc')} checked={true} onChange={() => toast(t('settings.saved'))} />
-                <ToggleRow title={t('fb.attachPhotos')} description={t('fb.attachPhotosDesc')} checked={true} onChange={() => toast(t('settings.saved'))} />
-                <div className="divider" />
                 <div className="stack-2">
                   <span className="t-2xs t-subtle">{t('fb.archivedFields')} ({draft.fields.filter((f) => f.archived).length})</span>
                   {draft.fields.filter((f) => f.archived).map((f) => (
                     <div key={f.id} className="row-between" style={{ padding: '5px 8px', borderRadius: 6, background: 'var(--bg-raised)' }}>
-                      <span className="t-xs t-muted t-truncate">{t(`field.seed.${f.key}`, f.label)}</span>
+                      <span className="t-xs t-muted t-truncate">{builtinLabel(t, `field.seed.${f.key}`, f.label)}</span>
                       <button className="t-2xs" style={{ color: 'var(--accent)', background: 'none' }} onClick={() => updateField(f.id, { archived: false })}>{t('fb.restore')}</button>
                     </div>
                   ))}
@@ -409,24 +409,7 @@ export function FormBuilder() {
             <span className="spacer" />
             <Badge tone="neutral">v{draft.version}</Badge>
           </div>
-          <div className="preview-frame__body">
-            {draft.sections.map((s) => {
-              const fs = fields.filter((f) => f.sectionId === s.id)
-              if (!fs.length) return null
-              return (
-                <div key={s.id} className="stack-4">
-                  <div className="form-section-label">{t(`formSection.${s.id}`, s.title)}</div>
-                  <div className="form-grid-2">
-                    {fs.map((f) => (
-                      <Field key={f.id} label={t(`field.seed.${f.key}`, f.label)} required={f.required} hint={t(`field.seedHelp.${f.key}`, f.help)} style={f.type === 'long_text' ? { gridColumn: '1 / -1' } : undefined}>
-                        <PreviewControl type={f.type} options={f.options} />
-                      </Field>
-                    ))}
-                  </div>
-                </div>
-              )
-            })}
-          </div>
+          <FormPreviewBody sections={draft.sections} fields={fields} />
         </div>
       </Modal>
 
@@ -458,6 +441,31 @@ export function FormBuilder() {
   )
 }
 
+/** Read-only rendering of a form definition (builder preview, Forms → Preview). */
+export function FormPreviewBody({ sections, fields }: { sections: FormDef['sections']; fields: FieldDef[] }) {
+  const t = useT()
+  return (
+    <div className="preview-frame__body">
+      {sections.map((s) => {
+        const fs = fields.filter((f) => f.sectionId === s.id && !f.archived)
+        if (!fs.length) return null
+        return (
+          <div key={s.id} className="stack-4">
+            <div className="form-section-label">{builtinLabel(t, `formSection.${s.id}`, s.title)}</div>
+            <div className="form-grid-2">
+              {fs.map((f) => (
+                <Field key={f.id} label={builtinLabel(t, `field.seed.${f.key}`, f.label)} required={f.required} hint={f.help ? t(`field.seedHelp.${f.key}`, f.help) : undefined} style={f.type === 'long_text' ? { gridColumn: '1 / -1' } : undefined}>
+                  <PreviewControl type={f.type} options={f.options} />
+                </Field>
+              ))}
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 function PreviewControl({ type, options }: { type: FieldType; options?: string[] }) {
   /* Preview mirrors the runtime control; labels use the interface language. */
   const t = useT()
@@ -468,7 +476,7 @@ function PreviewControl({ type, options }: { type: FieldType; options?: string[]
       return (
         <select className="select" defaultValue="">
           <option value="" disabled>{t('formBuilder.select', 'Select…')}</option>
-          {options?.map((o) => <option key={o}>{o}</option>)}
+          {options?.map((o) => <option key={o} value={o}>{optionLabel(t, o)}</option>)}
         </select>
       )
     case 'boolean':

@@ -1,30 +1,35 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useWindowedList } from '../lib/useWindowedList'
 import { Badge, Button, Card, ConfirmDialog, EmptyState, Field, IconButton, Menu, Modal, PageHeader, Toggle, useToast } from '../components/ui/primitives'
 import { Icon } from '../components/ui/Icon'
 import { ProfileAvatar } from '../components/ui/ProfileAvatar'
-import { ForgotPasswordDialog } from '../components/PasswordForms'
+import { AdminPasswordDialog } from '../components/PasswordForms'
+import { SessionsList } from '../components/SessionsList'
 import { relative } from '../lib/format'
 import { useStore } from '../lib/store'
 import { PERMISSIONS, PERMISSION_DOMAINS, type PermissionCode } from '../lib/permissions'
 import { useGuardedAction } from '../components/ui/PermissionGate'
-import { createManagedAccount, getAccount, listPendingAccounts, subscribeAccounts, type PhotoVisibility } from '../lib/auth'
+import { adminUpdateAccount, createManagedAccount, getAccount, listPendingAccounts, passwordPolicyError, readAccounts, refreshAccounts, removeAccount, subscribeAccounts, type Account, type PhotoVisibility } from '../lib/auth'
 import { recordAudit } from '../lib/audit'
 import { PendingApprovalRow } from '../components/ApprovalButtons'
-import { useT, useLabels, useI18n } from '../lib/i18n'
+import { useT, useLabels, useI18n, currentLang } from '../lib/i18n'
+import { localizeMessage } from '../lib/messages'
+import { ExportMenu } from '../components/ExportMenu'
+import { downloadTable } from '../lib/recordActions'
 
 interface Member {
-  id: string; name: string; email: string; roleId: string; status: 'active' | 'invited' | 'suspended'; lastSeen: string; devices: number; accountId?: string
+  id: string; name: string; email: string; roleId: string
+  status: 'active' | 'pending' | 'rejected' | 'suspended'
+  lastSeen: string | null; devices: number; resetRequestedAt?: string; createdAt: string
 }
 
-const seedMembers: Member[] = [
-  { id: 'u1', name: 'Elena Petrova', email: 'elena@acme-holding.com', roleId: 'admin', status: 'active', lastSeen: '2026-11-22T09:40:00Z', devices: 2, accountId: 'acc-1' },
-  { id: 'u2', name: 'Marco Rossi', email: 'marco@acme-holding.com', roleId: 'form-manager', status: 'active', lastSeen: '2026-11-22T08:15:00Z', devices: 1, accountId: 'acc-2' },
-  { id: 'u3', name: 'Ana Kovač', email: 'ana@acme-holding.com', roleId: 'company-editor', status: 'active', lastSeen: '2026-11-21T17:02:00Z', devices: 3, accountId: 'acc-3' },
-  { id: 'u4', name: 'Lars Nielsen', email: 'lars@acme-holding.com', roleId: 'company-editor', status: 'active', lastSeen: '2026-11-20T13:30:00Z', devices: 1 },
-  { id: 'u5', name: 'Sofia Almeida', email: 'sofia@acme-holding.com', roleId: 'data-exchange', status: 'active', lastSeen: '2026-11-22T06:48:00Z', devices: 2, accountId: 'acc-4' },
-  { id: 'u6', name: 'Tomas Nowak', email: 'tomas@acme-holding.com', roleId: 'viewer', status: 'invited', lastSeen: '2026-11-19T09:00:00Z', devices: 0 },
-  { id: 'u7', name: 'Ruth Meyer', email: 'ruth@acme-holding.com', roleId: 'auditor', status: 'suspended', lastSeen: '2026-10-28T15:12:00Z', devices: 0 },
-]
+const ACTIVE_WINDOW_MS = 10 * 60_000
+
+const toMember = (a: Account): Member => ({
+  id: a.id, name: a.name, email: a.email, roleId: a.roleId,
+  status: (a.status ?? 'active') as Member['status'],
+  lastSeen: a.lastSeen ?? null, devices: a.devices ?? 0, resetRequestedAt: a.resetRequestedAt, createdAt: a.createdAt,
+})
 
 export function Users() {
   const t = useT()
@@ -32,62 +37,69 @@ export function Users() {
   const toast = useToast()
   const guard = useGuardedAction()
   const { roles, setRolePermissions, actor, switchRole } = useStore()
-  const [members, setMembers] = useState<Member[]>(seedMembers)
-  const [inviteOpen, setInviteOpen] = useState(false)
-  const [invite, setInvite] = useState({ email: '', roleId: 'company-editor', message: '' })
+  /* Real accounts — shared by the server, refreshed live (SSE "accounts"). */
+  const [tick, setTick] = useState(0)
+  useEffect(() => subscribeAccounts(() => setTick((n) => n + 1)), [])
+  useEffect(() => {
+    void refreshAccounts()
+    const id = window.setInterval(() => void refreshAccounts(), 60_000)
+    return () => window.clearInterval(id)
+  }, [])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const accounts = useMemo(() => readAccounts(), [tick])
+  const members = useMemo(() => accounts.filter((a) => a.status !== 'pending').map(toMember).sort((a, b) => a.name.localeCompare(b.name)), [accounts])
+  const pendingAccounts = useMemo(() => listPendingAccounts(), [accounts])
+  const [roleFilter, setRoleFilter] = useState<string | null>(null)
+  const shown = roleFilter ? members.filter((m) => m.roleId === roleFilter) : members
+  const resetRequests = members.filter((m) => m.resetRequestedAt)
+  const activeNow = members.filter((m) => m.lastSeen && Date.now() - Date.parse(m.lastSeen) < ACTIVE_WINDOW_MS).length
+
   const [addOpen, setAddOpen] = useState(false)
   const [newUser, setNewUser] = useState({ name: '', email: '', password: '', roleId: 'company-editor' })
   const [showPassword, setShowPassword] = useState(false)
-  const [resetTarget, setResetTarget] = useState<Member | null>(null)
+  const [passwordTarget, setPasswordTarget] = useState<Member | null>(null)
+  const [sessionsTarget, setSessionsTarget] = useState<Member | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const failText = (error: string) =>
+    error === 'offline' ? t('pwd.offline', 'The GeoCorp server is not reachable. Check the connection and try again.')
+      : error === 'last-admin' ? t('users.lastAdmin', 'This is the last active administrator — make someone else an administrator first.')
+        : error === 'self' ? t('users.notSelf', 'You cannot do this to your own account.')
+          : error === 'forbidden' ? t('gate.forbidden', 'Only administrators can do this.')
+            : error === 'exists' ? t('users.exists', 'A member with this email already exists.')
+              : error === 'policy' || error === 'password' ? t('pwd.hint', 'At least 8 characters, with upper- and lower-case letters, a digit and a symbol.')
+                : t('common.failed', 'That did not work — please try again.')
 
   /* Direct addition: the account is created active and can sign in at once. */
   const addUser = async () => {
     if (!newUser.name.trim()) { toast(t('auth.nameRequired', 'Enter your full name.'), 'error'); return }
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(newUser.email.trim())) { toast(t('valid.email'), 'error'); return }
-    if (newUser.password.length < 8) { toast(t('auth.shortPassword', 'Use at least 8 characters for the password.'), 'error'); return }
-    if (members.some((m) => m.email.toLowerCase() === newUser.email.trim().toLowerCase())) {
+    const policy = passwordPolicyError(newUser.password)
+    if (policy) { toast(localizeMessage(policy, currentLang()), 'error'); return }
+    if (accounts.some((m) => m.email.toLowerCase() === newUser.email.trim().toLowerCase())) {
       toast(t('users.exists', 'A member with this email already exists.'), 'error'); return
     }
+    setBusy(true)
     const result = await createManagedAccount({ name: newUser.name, email: newUser.email, password: newUser.password, roleId: newUser.roleId })
-    if (!result.ok) {
-      toast(result.error === 'exists' ? t('users.exists', 'A member with this email already exists.') : t('valid.email'), 'error')
-      return
-    }
-    setMembers((prev) => [
-      ...prev,
-      {
-        id: `u${Date.now()}`, name: result.account.name, email: result.account.email,
-        roleId: result.account.roleId, status: 'active', lastSeen: new Date().toISOString(), devices: 1,
-        accountId: result.account.id,
-      },
-    ])
+    setBusy(false)
+    if (!result.ok) { toast(failText(result.error), 'error'); return }
     setAddOpen(false)
     setNewUser({ name: '', email: '', password: '', roleId: 'company-editor' })
     recordAudit({ actor: actor.name, action: 'Added user', target: result.account.name, kind: 'access', tone: 'info' })
     toast(t('users.added', 'User {name} added — they can sign in now.').replace('{name}', result.account.name))
   }
-  const [pendingTick, setPendingTick] = useState(0)
-  useEffect(() => subscribeAccounts(() => setPendingTick((n) => n + 1)), [])
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const pendingAccounts = useMemo(() => listPendingAccounts(), [pendingTick])
-  const [editingRole, setEditingRole] = useState<string | null>(null)
+
+  const setStatus = async (m: Member, status: 'active' | 'suspended') => {
+    const r = await adminUpdateAccount(m.id, { status })
+    if (!r.ok) { toast(failText(r.error), 'error'); return }
+    recordAudit({ actor: actor.name, action: status === 'suspended' ? 'Suspended user' : 'Reactivated user', target: m.name, kind: 'access', tone: status === 'suspended' ? 'warning' : 'success' })
+    toast(status === 'suspended' ? t('users.suspended', { name: m.name }) : t('users.reactivated', { name: m.name }), status === 'suspended' ? 'warning' : 'success')
+  }
+
   const roleName = (id: string) => roles.find((r) => r.id === id)?.name ?? id
+  const [editingRole, setEditingRole] = useState<string | null>(null)
   const [removeTarget, setRemoveTarget] = useState<Member | null>(null)
   const [roleTarget, setRoleTarget] = useState<Member | null>(null)
-
-  const sendInvite = () => {
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(invite.email)) { toast(t('valid.email'), 'error'); return }
-    setMembers((prev) => [
-      ...prev,
-      {
-        id: `u${Date.now()}`, name: invite.email.split('@')[0].replace('.', ' '), email: invite.email,
-        roleId: invite.roleId, status: 'invited', lastSeen: new Date().toISOString(), devices: 0,
-      },
-    ])
-    setInviteOpen(false)
-    setInvite({ email: '', roleId: 'company-editor', message: '' })
-    toast(t('users.inviteSent', { email: invite.email }))
-  }
 
   return (
     <main className="page">
@@ -96,10 +108,7 @@ export function Users() {
         title={t('nav.users')}
         description={t('users.description')}
         actions={(
-          <>
-            <Button variant="secondary" icon="mail" onClick={() => guard('settings.users.manage', () => setInviteOpen(true))}>{t('users.invite')}</Button>
-            <Button variant="primary" icon="plus" onClick={() => guard('settings.users.manage', () => setAddOpen(true))}>{t('users.add', 'Add user')}</Button>
-          </>
+          <Button variant="primary" icon="plus" onClick={() => guard('settings.users.manage', () => setAddOpen(true))}>{t('users.add', 'Add user')}</Button>
         )}
       />
 
@@ -117,71 +126,99 @@ export function Users() {
         </div>
       )}
 
+      {resetRequests.length > 0 && (
+        <div className="pending-panel" role="region" aria-label={t('users.resetRequests', 'Password reset requests')}>
+          <div className="pending-panel__head">
+            <Icon name="key" size={14} />
+            {t('users.resetRequests', 'Password reset requests')}
+            <span className="nav-badge" style={{ position: 'static' }}>{resetRequests.length}</span>
+          </div>
+          <div className="pending-panel__hint">{t('users.resetRequestsHint', 'These members cannot sign in. Set a new password or give them a one-time code.')}</div>
+          {resetRequests.map((m) => (
+            <div key={m.id} className="row-between" style={{ padding: '6px 0', gap: 8, flexWrap: 'wrap' }}>
+              <span className="stack-1"><span className="fw-550">{m.name}</span><span className="t-xs t-subtle">{m.email} · {relative(m.resetRequestedAt!)}</span></span>
+              <Button size="sm" variant="primary" icon="key" onClick={() => guard('settings.users.manage', () => setPasswordTarget(m))}>{t('pwd.adminTitle', 'Reset password')}</Button>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="grid-4">
         <Card><div className="row-between"><span className="t-xs t-subtle">{t('users.members')}</span><span className="t-sm t-num fw-600">{members.length}</span></div></Card>
-        <Card><div className="row-between"><span className="t-xs t-subtle">{t('users.activeNow')}</span><Badge tone="success" dot>3</Badge></div></Card>
-        <Card><div className="row-between"><span className="t-xs t-subtle">{t('users.pendingInvites')}</span><span className="t-sm t-num fw-600">{members.filter((m) => m.status === 'invited').length}</span></div></Card>
+        <Card><div className="row-between"><span className="t-xs t-subtle">{t('users.activeNow')}</span><Badge tone="success" dot>{activeNow}</Badge></div></Card>
+        <Card><div className="row-between"><span className="t-xs t-subtle">{t('users.pendingApprovals', 'Pending registrations')}</span><span className="t-sm t-num fw-600">{pendingAccounts.length}</span></div></Card>
         <Card><div className="row-between"><span className="t-xs t-subtle">{t('users.rolesConfigured')}</span><span className="t-sm t-num fw-600">{roles.length}</span></div></Card>
       </div>
 
-      <Card>
-        {members.length === 0 ? (
-          <EmptyState icon="users" title={t('users.noMembers')} text={t('users.noMembersText')} action={<Button variant="primary" onClick={() => setInviteOpen(true)}>{t('users.invite')}</Button>} />
+      <Card
+        title={roleFilter ? t('users.filteredBy', 'Members with the role {role}').replace('{role}', roleLabel(roleFilter, roleName(roleFilter))) : undefined}
+        actions={roleFilter ? <Button size="sm" variant="ghost" icon="x" onClick={() => setRoleFilter(null)}>{t('users.showAll', 'Show everyone')}</Button> : undefined}
+      >
+        {shown.length === 0 ? (
+          <EmptyState icon="users" title={t('users.noMembers')} text={t('users.noMembersTextAdd', 'Add the people who work with you — each one signs in with their own email and password.')}
+            action={<Button variant="primary" onClick={() => guard('settings.users.manage', () => setAddOpen(true))}>{t('users.add', 'Add user')}</Button>} />
         ) : (
           <div className="table-wrap">
             <table className="table">
               <thead><tr><th>{t('users.member')}</th><th>{t('users.role')}</th><th>{t('common.status')}</th><th className="num">{t('users.devices')}</th><th>{t('users.lastActive')}</th><th style={{ width: 44 }} /></tr></thead>
               <tbody>
-                {members.map((m) => {
-                  const account = m.accountId ? getAccount(m.accountId) : null
+                {shown.map((m) => {
+                  const account = getAccount(m.id)
                   const visibility = (account?.photoVisibility ?? 'public') as PhotoVisibility
+                  const isMe = m.id === actor.id
                   return (
                   <tr key={m.id}>
                     <td>
                       <div className="row" style={{ gap: 9 }}>
-                        <ProfileAvatar accountId={m.accountId ?? m.id} name={m.name} size="sm" visibility={visibility} />
+                        <ProfileAvatar accountId={m.id} name={m.name} size="sm" visibility={visibility} />
                         <div className="stack-1">
-                          <span className="fw-550">{m.name}</span>
+                          <span className="fw-550">{m.name}{isMe && <> <Badge tone="success">{t('users.you')}</Badge></>}</span>
                           <span className="t-xs t-subtle">{m.email}</span>
                         </div>
                       </div>
                     </td>
                     <td>
-                      <button className="badge badge--neutral" style={{ cursor: 'pointer' }} onClick={() => setRoleTarget(m)}>
+                      <button className="badge badge--neutral" style={{ cursor: 'pointer' }} onClick={() => guard('settings.users.manage', () => setRoleTarget(m))}>
                         {roleLabel(m.roleId, roleName(m.roleId))} <Icon name="chevronDown" size={10} />
                       </button>
                     </td>
                     <td>
-                      <Badge tone={m.status === 'active' ? 'success' : m.status === 'invited' ? 'warning' : 'danger'} dot>
+                      <Badge tone={m.status === 'active' ? 'success' : m.status === 'suspended' ? 'danger' : 'warning'} dot>
                         {t(`memberStatus.${m.status}`, m.status)}
                       </Badge>
                     </td>
-                    <td className="num t-num t-muted">{m.devices}</td>
-                    <td className="t-xs t-muted">{m.status === 'invited' ? t('users.invitePending') : relative(m.lastSeen)}</td>
+                    <td className="num t-num t-muted">
+                      <button type="button" className="t-num" style={{ background: 'none', color: 'inherit', textDecoration: m.devices ? 'underline dotted' : undefined }}
+                        onClick={() => guard('settings.users.manage', () => setSessionsTarget(m))} aria-label={t('users.devicesOf', 'Signed-in devices of {name}').replace('{name}', m.name)}>
+                        {m.devices}
+                      </button>
+                    </td>
+                    <td className="t-xs t-muted">{m.lastSeen ? relative(m.lastSeen) : t('users.neverSignedIn', 'Not signed in yet')}</td>
                     <td>
                       <Menu trigger={(p) => <IconButton name="more" label={t('users.memberActions', { name: m.name })} {...p} />}>
                         {(close) => (
                           <>
-                            <button className="menu__item" onClick={() => { close(); setRoleTarget(m) }}>
+                            <button className="menu__item" onClick={() => { close(); guard('settings.users.manage', () => setRoleTarget(m)) }}>
                               <Icon name="shield" size={14} /> {t('users.changeRole')}
                             </button>
-                            <button className="menu__item" onClick={() => { close(); setResetTarget(m) }}>
-                              <Icon name="mail" size={14} /> {t('users.sendReset')}
+                            <button className="menu__item" onClick={() => { close(); guard('settings.users.manage', () => setPasswordTarget(m)) }}>
+                              <Icon name="key" size={14} /> {t('pwd.adminTitle', 'Reset password')}
                             </button>
-                            <button className="menu__item" onClick={() => {
-                              const nextStatus = m.status === 'suspended' ? 'active' : 'suspended'
-                              close()
-                              setMembers((p) => p.map((x) => x.id === m.id ? { ...x, status: nextStatus } : x))
-                              recordAudit({ actor: actor.name, action: nextStatus === 'suspended' ? 'Suspended user' : 'Reactivated user', target: m.name, kind: 'access', tone: nextStatus === 'suspended' ? 'warning' : 'success' })
-                              toast(nextStatus === 'suspended' ? t('users.suspended', { name: m.name }) : t('users.reactivated', { name: m.name }), 'warning')
-                            }}>
-                              <Icon name={m.status === 'suspended' ? 'check' : 'pause'} size={14} />
-                              {m.status === 'suspended' ? t('users.reactivate') : t('users.suspend')}
+                            <button className="menu__item" onClick={() => { close(); guard('settings.users.manage', () => setSessionsTarget(m)) }}>
+                              <Icon name="globe" size={14} /> {t('users.manageDevices', 'Signed-in devices')}
                             </button>
-                            <div className="menu__sep" />
-                            <button className="menu__item menu__item--danger" onClick={() => { close(); setRemoveTarget(m) }}>
-                              <Icon name="trash" size={14} /> {t('users.remove')}
-                            </button>
+                            {!isMe && (
+                              <button className="menu__item" onClick={() => { close(); guard('settings.users.manage', () => void setStatus(m, m.status === 'suspended' ? 'active' : 'suspended')) }}>
+                                <Icon name={m.status === 'suspended' ? 'check' : 'pause'} size={14} />
+                                {m.status === 'suspended' ? t('users.reactivate') : t('users.suspend')}
+                              </button>
+                            )}
+                            {!isMe && <div className="menu__sep" />}
+                            {!isMe && (
+                              <button className="menu__item menu__item--danger" onClick={() => { close(); guard('settings.users.manage', () => setRemoveTarget(m)) }}>
+                                <Icon name="trash" size={14} /> {t('users.remove')}
+                              </button>
+                            )}
                           </>
                         )}
                       </Menu>
@@ -229,7 +266,7 @@ export function Users() {
                   <Button size="sm" variant={open ? 'primary' : 'secondary'} icon={open ? 'chevronUp' : 'split'} onClick={() => setEditingRole(open ? null : r.id)}>
                     {open ? t('users.closeEditor') : t('users.editPermissions')}
                   </Button>
-                  <Button size="sm" variant="ghost" icon="users" onClick={() => toast(t('users.membersHold', { n: members.filter((m) => m.roleId === r.id).length, role: roleLabel(r.id, r.name) }))}>
+                  <Button size="sm" variant="ghost" icon="users" onClick={() => { setRoleFilter(r.id); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>
                     {t('users.memberCount', { n: members.filter((m) => m.roleId === r.id).length })}
                   </Button>
                   {!isActor && (
@@ -328,7 +365,7 @@ export function Users() {
         footer={
           <>
             <Button variant="ghost" onClick={() => setAddOpen(false)}>{t('action.cancel', 'Cancel')}</Button>
-            <Button variant="primary" icon="check" onClick={addUser}>{t('users.add', 'Add user')}</Button>
+            <Button variant="primary" icon="check" loading={busy} onClick={addUser}>{t('users.add', 'Add user')}</Button>
           </>
         }
       >
@@ -339,7 +376,7 @@ export function Users() {
           <Field label={t('field.email')} required htmlFor="add-email">
             <input id="add-email" className="input" type="email" dir="ltr" value={newUser.email} onChange={(e) => setNewUser({ ...newUser, email: e.target.value })} placeholder={t('ph.email')} />
           </Field>
-          <Field label={t('auth.password', 'Password')} required htmlFor="add-password" hint={t('users.passwordHint', 'At least 8 characters. Share it with the user so they can sign in.')}>
+          <Field label={t('auth.password', 'Password')} required htmlFor="add-password" hint={t('users.passwordHintPolicy', 'At least 8 characters with upper- and lower-case letters, a digit and a symbol. Share it with the user; they can change it on their Profile page.')}>
             <div className="control-with-add">
               <input id="add-password" className="input" dir="ltr" type={showPassword ? 'text' : 'password'} value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} placeholder="••••••••" autoComplete="new-password" />
               <button type="button" className="btn btn--ghost btn--sm option-add-btn" aria-pressed={showPassword} onClick={() => setShowPassword((v) => !v)}>
@@ -365,42 +402,6 @@ export function Users() {
       </Modal>
 
       <Modal
-        open={inviteOpen}
-        onClose={() => setInviteOpen(false)}
-        title={t('users.inviteTitle')}
-        description={t('users.inviteDesc')}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setInviteOpen(false)}>{t('common.cancel')}</Button>
-            <Button variant="primary" icon="mail" onClick={sendInvite}>{t('users.sendInvitation')}</Button>
-          </>
-        }
-      >
-        <div className="stack-4">
-          <Field label={t('field.email')} required htmlFor="inv-email">
-            <input id="inv-email" className="input" value={invite.email} onChange={(e) => setInvite({ ...invite, email: e.target.value })} placeholder="name@company.com" autoFocus />
-          </Field>
-          <Field label={t('users.role')} hint={t('users.roleHint')}>
-            <div className="stack-2">
-              {roles.map((r) => (
-                <label key={r.id} className="role-option" data-active={invite.roleId === r.id}>
-                  <input type="radio" name="role" checked={invite.roleId === r.id} onChange={() => setInvite({ ...invite, roleId: r.id })} />
-                  <span className="flex-1">
-                    <span className="t-sm" style={{ fontWeight: 550, display: 'block' }}>{roleLabel(r.id, r.name)}</span>
-                    <span className="t-2xs t-subtle">{t('users.permCount', { n: r.permissions.length })} · {t(`roleDesc.${r.id}`, r.description)}</span>
-                  </span>
-                  {invite.roleId === r.id && <Icon name="check" size={14} style={{ color: 'var(--accent)' }} />}
-                </label>
-              ))}
-            </div>
-          </Field>
-          <Field label={t('users.message')} hint={t('users.messageHint')} htmlFor="inv-msg">
-            <textarea id="inv-msg" className="textarea" rows={2} value={invite.message} onChange={(e) => setInvite({ ...invite, message: e.target.value })} />
-          </Field>
-        </div>
-      </Modal>
-
-      <Modal
         open={Boolean(roleTarget)}
         onClose={() => setRoleTarget(null)}
         title={t('users.changeRoleTitle', { name: roleTarget?.name ?? '' })}
@@ -412,9 +413,13 @@ export function Users() {
               key={r.id}
               className="role-option"
               data-active={roleTarget?.roleId === r.id}
-              onClick={() => {
-                setMembers((p) => p.map((x) => (x.id === roleTarget!.id ? { ...x, roleId: r.id } : x)))
-                toast(t('users.nowRole', { name: roleTarget?.name ?? '', role: roleLabel(r.id, r.name) }))
+              onClick={async () => {
+                const target = roleTarget!
+                if (target.roleId === r.id) { setRoleTarget(null); return }
+                const res = await adminUpdateAccount(target.id, { roleId: r.id })
+                if (!res.ok) { toast(failText(res.error), 'error'); return }
+                recordAudit({ actor: actor.name, action: 'Changed role', target: `${target.name} → ${r.name}`, kind: 'access', tone: 'info' })
+                toast(t('users.nowRole', { name: target.name, role: roleLabel(r.id, r.name) }))
                 setRoleTarget(null)
               }}
             >
@@ -433,21 +438,31 @@ export function Users() {
         title={t('users.removeTitle', { name: removeTarget?.name ?? '' })}
         body={t('users.removeBody')}
         confirmLabel={t('users.remove')}
-        onConfirm={() => {
-          setMembers((p) => p.filter((x) => x.id !== removeTarget!.id))
-          recordAudit({ actor: actor.name, action: 'Removed user', target: removeTarget?.name ?? '', kind: 'access', tone: 'danger' })
-          toast(t('users.removed', { name: removeTarget?.name ?? '' }), 'warning')
+        onConfirm={async () => {
+          const target = removeTarget!
+          const res = await removeAccount(target.id)
           setRemoveTarget(null)
+          if (!res.ok) { toast(failText(res.error), 'error'); return }
+          recordAudit({ actor: actor.name, action: 'Removed user', target: target.name, kind: 'access', tone: 'danger' })
+          toast(t('users.removed', { name: target.name }), 'warning')
         }}
         onCancel={() => setRemoveTarget(null)}
       />
 
-      <ForgotPasswordDialog
-        open={Boolean(resetTarget)}
-        initialEmail={resetTarget?.email ?? ''}
-        onClose={() => setResetTarget(null)}
-      />
+      <AdminPasswordDialog account={passwordTarget} onClose={() => setPasswordTarget(null)} />
+      <SessionsDialog member={sessionsTarget} onClose={() => setSessionsTarget(null)} />
     </main>
+  )
+}
+
+function SessionsDialog({ member, onClose }: { member: Member | null; onClose: () => void }) {
+  const t = useT()
+  return (
+    <Modal open={Boolean(member)} onClose={onClose} title={t('users.manageDevices', 'Signed-in devices')}
+      description={member ? `${member.name} · ${member.email}` : undefined}
+      footer={<Button variant="ghost" onClick={onClose}>{t('action.done', 'Done')}</Button>}>
+      {member && <SessionsList accountId={member.id} />}
+    </Modal>
   )
 }
 
@@ -459,6 +474,7 @@ export function AuditHistory() {
   const [filter, setFilter] = useState('all')
   const events = audit
   const filtered = filter === 'all' ? events : events.filter((e) => e.kind === filter)
+  const auditWin = useWindowedList(filtered, { estimate: 52 })
 
   return (
     <main className="page">
@@ -466,7 +482,15 @@ export function AuditHistory() {
         eyebrow={t('nav.operations')}
         title={t('nav.audit')}
         description={t('audit.description')}
-        actions={<Button variant="secondary" icon="download" onClick={() => toast(t('audit.exportedLog'))}>{t('audit.exportLog')}</Button>}
+        actions={<ExportMenu label={t('audit.exportLog')} disabled={!filtered.length} onExport={async (format) => {
+          const lang = currentLang()
+          await downloadTable(
+            [t('audit.col.time', 'Time'), t('audit.col.actor', 'User'), t('audit.col.action', 'Action'), t('audit.col.target', 'Target'), t('audit.col.kind', 'Type'), t('audit.col.fields', 'Fields'), t('audit.col.record', 'Record ID')],
+            filtered.map((e) => [new Date(e.at).toLocaleString(locale), e.actor, localizeMessage(e.action, lang), localizeMessage(e.target, lang), t(`audit.kind.${e.kind}`, e.kind), (e.fields ?? []).join(', '), e.recordId ?? '']),
+            'geocorp-audit-log', format, t('nav.audit'),
+          )
+          toast(t('audit.exportedLogN', '{n} events exported').replace('{n}', String(filtered.length)))
+        }} />}
       />
       <Card flush>
         <div className="toolbar">
@@ -480,21 +504,23 @@ export function AuditHistory() {
           </select>
           <span className="t-xs t-subtle">{t('audit.events', { n: filtered.length })}</span>
         </div>
-        <div className="timeline" style={{ padding: 'var(--sp-4) var(--sp-5)' }}>
-          {filtered.map((e, i) => (
-            <div key={i} className="timeline__item">
+        <div className="timeline" style={{ padding: 'var(--sp-4) var(--sp-5)' }} ref={auditWin.containerRef}>
+          {auditWin.padTop > 0 && <div aria-hidden="true" className="win-spacer" style={{ height: auditWin.padTop }} />}
+          {auditWin.visible.map((e, i) => (
+            <div key={auditWin.start + i} data-row className="timeline__item">
               <span className="timeline__dot" data-tone={e.tone} />
               <div className="flex-1">
                 <div className="t-sm">
                   <strong className="fw-550">{e.actor}</strong>{' '}
-                  <span className="t-muted">{e.action}</span>{' '}
-                  <span>{e.target}</span>
+                  <span className="t-muted">{localizeMessage(e.action, currentLang())}</span>{' '}
+                  <span>{localizeMessage(e.target, currentLang())}</span>
                 </div>
                 <div className="t-xs t-subtle" style={{ marginTop: 1 }}>{new Date(e.at).toLocaleString(locale)}</div>
               </div>
               <Badge tone="neutral">{t(`audit.kind.${e.kind}`, e.kind)}</Badge>
             </div>
           ))}
+          {auditWin.padBottom > 0 && <div aria-hidden="true" className="win-spacer" style={{ height: auditWin.padBottom }} />}
         </div>
       </Card>
     </main>
@@ -504,7 +530,7 @@ export function AuditHistory() {
 export function Archive() {
   const t = useT()
   const toast = useToast()
-  const { companies, restoreCompany, deleteCompany, can } = useStore()
+  const { companies, restoreCompany, deleteCompany, reinstateCompanies, can } = useStore()
   const [selected, setSelected] = useState<string[]>([])
   const [deleteOne, setDeleteOne] = useState<{ id: string; name: string } | null>(null)
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
@@ -516,9 +542,10 @@ export function Archive() {
       name: c.name,
       city: c.city,
       at: c.updatedAt,
-      reason: c.id === 'c-139' ? t('archive.divestment') : c.id === 'c-110' ? t('archive.contractEnded') : t('archive.byUser'),
+      reason: t('archive.byUser'),
     }))
   const allSelected = rows.length > 0 && selected.length === rows.length
+  const archiveWin = useWindowedList(rows, { estimate: 52 })
   const toggleRow = (id: string, on: boolean) =>
     setSelected(on ? [...selected, id] : selected.filter((x) => x !== id))
   const bulkRestore = () => {
@@ -527,8 +554,9 @@ export function Archive() {
     setSelected([])
   }
   const bulkDelete = () => {
+    const removed = companies.filter((c) => selected.includes(c.id))
     selected.forEach(deleteCompany)
-    toast(t('archive.deletedBulk').replace('{n}', String(selected.length)))
+    toast(t('archive.deletedBulk').replace('{n}', String(selected.length)), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => reinstateCompanies(removed) } })
     setSelected([])
     setBulkDeleteOpen(false)
   }
@@ -539,7 +567,15 @@ export function Archive() {
         eyebrow={t('nav.operations')}
         title={t('nav.archive')}
         description={t('archive.description')}
-        actions={<Button variant="secondary" icon="download" onClick={() => toast(t('archive.manifestExported'))}>{t('archive.exportManifest')}</Button>}
+        actions={<ExportMenu label={t('archive.exportManifest')} disabled={!rows.length} onExport={async (format) => {
+          const archived = companies.filter((c) => c.archived)
+          await downloadTable(
+            [t('detail.recordId'), t('field.name', 'Name'), t('field.city', 'City'), t('field.country', 'Country'), t('archive.col.archivedAt', 'Archived / last change'), t('detail.created'), t('detail.owner'), t('common.photographs'), t('details.documents')],
+            archived.map((c) => [c.id, c.name, c.city, c.country, new Date(c.updatedAt).toLocaleString(), new Date(c.createdAt).toLocaleString(), c.createdBy ?? '', c.photos.length, c.documents.length]),
+            'geocorp-archive-manifest', format, t('nav.archive'),
+          )
+          toast(t('archive.manifestExportedN', 'Manifest of {n} archived records exported').replace('{n}', String(archived.length)))
+        }} />}
       />
       <Card flush>
         {rows.length === 0 ? (
@@ -576,11 +612,12 @@ export function Archive() {
                     <th style={{ width: 190 }} />
                   </tr>
                 </thead>
-                <tbody>
-                  {rows.map((r) => {
+                <tbody ref={archiveWin.containerRef}>
+                  {archiveWin.padTop > 0 && <tr aria-hidden="true" className="win-spacer" style={{ height: archiveWin.padTop }}><td colSpan={6} /></tr>}
+                  {archiveWin.visible.map((r) => {
                     const isSel = selected.includes(r.id)
                     return (
-                      <tr key={r.id} className={isSel ? 'is-selected' : undefined}>
+                      <tr key={r.id} data-row className={isSel ? 'is-selected' : undefined}>
                         <td className="cell-check">
                           <input
                             type="checkbox"
@@ -609,6 +646,7 @@ export function Archive() {
                       </tr>
                     )
                   })}
+                  {archiveWin.padBottom > 0 && <tr aria-hidden="true" className="win-spacer" style={{ height: archiveWin.padBottom }}><td colSpan={6} /></tr>}
                 </tbody>
               </table>
             </div>
@@ -620,8 +658,9 @@ export function Archive() {
         onCancel={() => setDeleteOne(null)}
         onConfirm={() => {
           if (!deleteOne) return
+          const removed = companies.filter((c) => c.id === deleteOne.id)
           deleteCompany(deleteOne.id)
-          toast(t('archive.deleted', { name: deleteOne.name }))
+          toast(t('archive.deleted', { name: deleteOne.name }), 'success', { action: { label: t('action.undo', 'Undo'), onClick: () => reinstateCompanies(removed) } })
           setSelected((s) => s.filter((id) => id !== deleteOne.id))
           setDeleteOne(null)
         }}

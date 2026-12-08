@@ -10,9 +10,14 @@ import { BasemapToggle } from '../components/map/BasemapToggle'
 import { useRasterLayers } from '../components/map/useRasterLayers'
 import { useStore } from '../lib/store'
 import { compact, money, num, relative } from '../lib/format'
-import { activities, statuses } from '../lib/seed'
+import { statuses } from '../lib/seed'
+import { useDevicePrefs, setDevicePrefs } from '../lib/devicePrefs'
+import { downloadTable } from '../lib/recordActions'
+import { ExportMenu } from '../components/ExportMenu'
+import { growthSeries } from '../lib/dashboardStats'
 import { useGuardedAction } from '../components/ui/PermissionGate'
-import { useT } from '../lib/i18n'
+import { useT, currentLang } from '../lib/i18n'
+import { localizeMessage } from '../lib/messages'
 import { categoryLabel } from '../lib/categoryLabels'
 
 const HUE_FALLBACK = ['#94a3b8', '#f472b6', '#38bdf8', '#fbbf24', '#34d399']
@@ -22,8 +27,6 @@ const hashHue = (s: string) => {
   return HUE_FALLBACK[Math.abs(h) % HUE_FALLBACK.length]
 }
 
-const spark = [42, 45, 43, 51, 49, 58, 62, 60, 67, 71, 69, 78]
-const spark2 = [12, 19, 16, 24, 22, 30, 27, 35, 33, 41, 38, 46]
 
 export function Dashboard() {
   const { activeLayer } = useRasterLayers()
@@ -31,7 +34,8 @@ export function Dashboard() {
   const navigate = useNavigate()
   const toast = useToast()
   const guard = useGuardedAction()
-  const { companies, categories, online, pendingCount, conflictCount, lastSyncAt, syncNow, syncing } = useStore()
+  const { companies, categories, online, pendingCount, conflictCount, conflicts, lastSyncAt, syncNow, syncing, audit, can } = useStore()
+  const devicePrefs = useDevicePrefs()
   const [range, setRange] = useState<'30d' | '90d' | '12m'>('90d')
   const [selected, setSelected] = useState<string | null>(null)
   const [mapMode, setMapMode] = useState<'markers' | 'heat'>('markers')
@@ -91,6 +95,33 @@ export function Dashboard() {
   )
 
   const recent = [...active].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 6)
+  const growth = useMemo(() => growthSeries(active, range), [active, range])
+  const added30 = useMemo(() => { const since = Date.now() - 30 * 86_400_000; return active.filter((c) => Date.parse(c.createdAt) >= since).length }, [active])
+  const lowHealth = active.filter((c) => c.healthScore < 60)
+  const unlocated = active.filter((c) => c.lat === null || c.lng === null)
+  const openConflicts = conflicts.filter((c) => !c.resolved)
+  const firstConflict = openConflicts[0]
+  const conflictName = firstConflict ? companies.find((c) => c.id === firstConflict.companyId)?.name ?? firstConflict.companyId : ''
+  const rangeLabel = range === '30d' ? t('dash.range30', 'last 30 days') : range === '90d' ? t('dash.range90', 'last 90 days') : t('dash.range12', 'last 12 months')
+
+  const exportSummary = async (format: 'csv' | 'xlsx') => {
+    const rows: (string | number)[][] = [
+      [t('dash.registered'), active.length],
+      [t('dash.revenue'), stats.revenue],
+      [t('dash.employeesSuffix', 'employees'), stats.employees],
+      [t('field.healthScore'), stats.avgHealth],
+      [t('dash.openConflicts'), conflictCount],
+      [t('dash.queued', 'queued'), pendingCount],
+      [t('dash.recordsAdded') + ` (${rangeLabel})`, growth.added],
+      [],
+      ...categories.map((c) => [`${t('dash.byCategoryTitle')}: ${categoryLabel(t, c)}`, active.filter((x) => x.categoryId === c.id).length]),
+      ...statusRows.map((r) => [`${t('dash.statusBreakdown')}: ${r.label}`, r.value]),
+      ...importanceRows.map((r) => [`${t('dash.byImportanceTitle')}: ${r.label}`, r.value]),
+      ...typeRows.map((r) => [`${t('dash.byTypeTitle')}: ${r.label}`, r.value]),
+    ]
+    await downloadTable([t('dash.metric', 'Metric'), t('dash.value', 'Value')], rows, 'geocorp-summary', format, t('dash.operations'))
+    toast(t('dash.summaryExported', 'Summary exported'))
+  }
 
   return (
     <main className="page">
@@ -106,9 +137,7 @@ export function Dashboard() {
               onChange={setRange}
               options={[{ value: '30d', label: '30d' }, { value: '90d', label: '90d' }, { value: '12m', label: '12m' }]}
             />
-            <Button variant="secondary" icon="download" onClick={() => guard('data.export', () => toast(t('dash.exportSummary')))}>
-              {t('action.export')}
-            </Button>
+            {can('data.export') && <ExportMenu label={t('action.export')} onExport={exportSummary} />}
             <Button variant="primary" icon="plus" onClick={() => guard('companies.create', () => navigate('/companies?new=1'))}>
               {t('action.newCompany')}
             </Button>
@@ -134,7 +163,7 @@ export function Dashboard() {
           value={num(active.length)}
           icon="building"
           accent="var(--accent)"
-          meta={<span className="t-xs c-success">{t('dash.thisQuarter')}</span>}
+          meta={<span className={added30 ? 't-xs c-success' : 't-xs t-subtle'}>{t('dash.added30', '+{n} in the last 30 days').replace('{n}', String(added30))}</span>}
         />
         <Stat
           label={t('dash.revenue')}
@@ -251,51 +280,75 @@ export function Dashboard() {
       </div>
 
       <div className="grid-dash-3">
-        <Card title={t('dash.growth')} actions={<Badge tone="success" dot>+18.4% YoY</Badge>}>
+        <Card
+          title={t('dash.growth')}
+          actions={growth.change !== null
+            ? <Badge tone={growth.change >= 0 ? 'success' : 'warning'} dot>{t('dash.periodChange', '{pct} vs previous period').replace('{pct}', `${growth.change >= 0 ? '+' : ''}${growth.change.toFixed(1)}%`)}</Badge>
+            : undefined}
+        >
           <div className="stack-2">
             <div>
               <div className="row-between">
-                <span className="t-xs t-subtle">{t('dash.recordsAdded')}</span>
-                <span className="t-xs t-num fw-600">78</span>
+                <span className="t-xs t-subtle">{t('dash.recordsAdded')} · {rangeLabel}</span>
+                <span className="t-xs t-num fw-600">{num(growth.added)}</span>
               </div>
-              <Sparkline data={spark} height={54} />
+              <Sparkline data={growth.addedSeries} height={54} />
             </div>
             <div>
               <div className="row-between">
-                <span className="t-xs t-subtle">{t('dash.formsSubmitted')}</span>
-                <span className="t-xs t-num fw-600">46</span>
+                <span className="t-xs t-subtle">{t('dash.recordsUpdated', 'Records changed')} · {rangeLabel}</span>
+                <span className="t-xs t-num fw-600">{num(growth.updated)}</span>
               </div>
-              <Sparkline data={spark2} height={54} color="#60a5fa" />
+              <Sparkline data={growth.updatedSeries} height={54} color="#60a5fa" />
             </div>
           </div>
         </Card>
 
         <Card title={t('dash.actionRequired')}>
           <div className="stack-2">
-            <button className="action-row" onClick={() => navigate('/sync')}>
-              <span className="action-row__icon" data-tone="danger"><Icon name="warning" size={14} /></span>
-              <span style={{ flex: 1, textAlign: 'left' }}>
-                <span className="t-sm" style={{ fontWeight: 550, display: 'block', color: 'var(--fg)' }}>{t('dash.resolveConflict')}</span>
-                <span className="t-xs t-subtle">MediCore Labs · {t('dash.fieldsDiffer', { n: 2 })}</span>
-              </span>
-              <Icon name="chevronRight" size={14} style={{ color: 'var(--fg-subtle)' }} />
-            </button>
-            <button className="action-row" onClick={() => navigate('/companies?health=low')}>
-              <span className="action-row__icon" data-tone="warning"><Icon name="shield" size={14} /></span>
-              <span style={{ flex: 1, textAlign: 'left' }}>
-                <span className="t-sm" style={{ fontWeight: 550, display: 'block', color: 'var(--fg)' }}>{t('dash.incomplete')}</span>
-                <span className="t-xs t-subtle">{t('dash.missingFields', { n: 5 })}</span>
-              </span>
-              <Icon name="chevronRight" size={14} style={{ color: 'var(--fg-subtle)' }} />
-            </button>
-            <button className="action-row" onClick={() => navigate('/import-export')}>
-              <span className="action-row__icon" data-tone="info"><Icon name="upload" size={14} /></span>
-              <span style={{ flex: 1, textAlign: 'left' }}>
-                <span className="t-sm" style={{ fontWeight: 550, display: 'block', color: 'var(--fg)' }}>{t('dash.stagedImport')}</span>
-                <span className="t-xs t-subtle">{t('dash.rowsValidated', { n: 128 })}</span>
-              </span>
-              <Icon name="chevronRight" size={14} style={{ color: 'var(--fg-subtle)' }} />
-            </button>
+            {openConflicts.length > 0 && (
+              <button className="action-row" onClick={() => navigate('/sync')}>
+                <span className="action-row__icon" data-tone="danger"><Icon name="warning" size={14} /></span>
+                <span style={{ flex: 1, textAlign: 'start' }}>
+                  <span className="t-sm" style={{ fontWeight: 550, display: 'block', color: 'var(--fg)' }}>{t('dash.resolveConflict')}</span>
+                  <span className="t-xs t-subtle">{conflictName} · {t('dash.fieldsDiffer', { n: openConflicts.filter((c) => c.companyId === firstConflict?.companyId).length })}{openConflicts.length > 1 ? ` · ${t('dash.moreConflicts', '{n} in total').replace('{n}', String(openConflicts.length))}` : ''}</span>
+                </span>
+                <Icon name="chevronRight" size={14} style={{ color: 'var(--fg-subtle)' }} />
+              </button>
+            )}
+            {lowHealth.length > 0 && (
+              <button className="action-row" onClick={() => navigate('/companies?health=low')}>
+                <span className="action-row__icon" data-tone="warning"><Icon name="shield" size={14} /></span>
+                <span style={{ flex: 1, textAlign: 'start' }}>
+                  <span className="t-sm" style={{ fontWeight: 550, display: 'block', color: 'var(--fg)' }}>{t('dash.incomplete')}</span>
+                  <span className="t-xs t-subtle">{t('dash.incompleteN', '{n} records below 60/100').replace('{n}', String(lowHealth.length))}</span>
+                </span>
+                <Icon name="chevronRight" size={14} style={{ color: 'var(--fg-subtle)' }} />
+              </button>
+            )}
+            {unlocated.length > 0 && (
+              <button className="action-row" onClick={() => navigate('/map')}>
+                <span className="action-row__icon" data-tone="info"><Icon name="pin" size={14} /></span>
+                <span style={{ flex: 1, textAlign: 'start' }}>
+                  <span className="t-sm" style={{ fontWeight: 550, display: 'block', color: 'var(--fg)' }}>{t('dash.unlocated', 'Companies without a location')}</span>
+                  <span className="t-xs t-subtle">{t('dash.unlocatedN', '{n} records cannot be shown on the map').replace('{n}', String(unlocated.length))}</span>
+                </span>
+                <Icon name="chevronRight" size={14} style={{ color: 'var(--fg-subtle)' }} />
+              </button>
+            )}
+            {pendingCount > 0 && (
+              <button className="action-row" onClick={() => navigate('/sync')}>
+                <span className="action-row__icon" data-tone="info"><Icon name="sync" size={14} /></span>
+                <span style={{ flex: 1, textAlign: 'start' }}>
+                  <span className="t-sm" style={{ fontWeight: 550, display: 'block', color: 'var(--fg)' }}>{t('dash.pendingSync')}</span>
+                  <span className="t-xs t-subtle">{t(pendingCount === 1 ? 'dash.changeWaiting' : 'dash.changesWaiting', { n: pendingCount })}</span>
+                </span>
+                <Icon name="chevronRight" size={14} style={{ color: 'var(--fg-subtle)' }} />
+              </button>
+            )}
+            {!openConflicts.length && !lowHealth.length && !unlocated.length && !pendingCount && (
+              <p className="t-sm t-subtle" style={{ padding: 'var(--sp-3) 0' }}><Icon name="check" size={13} /> {t('dash.allClear', 'Nothing needs your attention.')}</p>
+            )}
           </div>
         </Card>
       </div>
@@ -345,14 +398,15 @@ export function Dashboard() {
 
         <Card title={t('dash.activity')} actions={<Button size="sm" variant="ghost" onClick={() => navigate('/audit')}>{t('dash.history')}</Button>} flush>
           <div className="timeline">
-            {activities.slice(0, 6).map((a) => (
+            {audit.length === 0 && <p className="t-sm t-subtle p-5">{t('dash.noActivity', 'No activity yet — changes made on any device appear here.')}</p>}
+            {audit.slice(0, 6).map((a) => (
               <div key={a.id} className="timeline__item">
                 <span className="timeline__dot" data-tone={a.tone} />
                 <div className="flex-1">
                   <div className="t-sm">
                     <strong style={{ fontWeight: 550, color: 'var(--fg)' }}>{a.actor}</strong>{' '}
-                    <span className="t-muted">{a.action}</span>{' '}
-                    <span style={{ color: 'var(--fg)' }}>{a.target}</span>
+                    <span className="t-muted">{localizeMessage(a.action, currentLang())}</span>{' '}
+                    <span style={{ color: 'var(--fg)' }}>{localizeMessage(a.target, currentLang())}</span>
                   </div>
                   <div className="t-xs t-subtle" style={{ marginTop: 1 }}>{relative(a.at)}</div>
                 </div>
@@ -365,28 +419,19 @@ export function Dashboard() {
       <Card title={t('dash.quickSettings')} actions={<Button size="sm" variant="ghost" iconRight="arrowRight" onClick={() => navigate('/settings')}>{t('dash.allSettings')}</Button>}>
         <div className="grid-2" style={{ gap: '0 var(--sp-8)' }}>
           <ToggleRow
-            title={t('dash.offlineMode')}
-            description={t('dash.offlineModeDesc')}
-            checked={!online}
-            onChange={(v) => toast(v ? 'Offline mode enabled' : 'Online mode restored', 'info')}
-          />
-          <ToggleRow
             title={t('dash.autoSync')}
             description={t('dash.autoSyncDesc')}
-            checked={true}
-            onChange={() => toast(t('dash.autoSyncSaved', 'Auto-sync preference saved'))}
+            checked={devicePrefs.autoSync}
+            onChange={(v) => {
+              setDevicePrefs({ autoSync: v })
+              toast(v ? t('dash.autoSyncOn', 'Automatic sync is on') : t('dash.autoSyncOff', 'Automatic sync paused on this device — changes are kept and sent when you press Sync now'), v ? 'success' : 'warning')
+            }}
           />
           <ToggleRow
             title={t('dash.clusterMarkers')}
             description={t('dash.clusterMarkersDesc')}
-            checked={true}
-            onChange={() => toast(t('dash.clusteringSaved', 'Map clustering preference saved'))}
-          />
-          <ToggleRow
-            title={t('dash.dailySummaryEmail')}
-            description={t('dash.dailySummaryEmailDesc')}
-            checked={false}
-            onChange={(v) => toast(v ? t('dash.digestEnabled', 'Daily digest enabled') : t('dash.digestDisabled', 'Daily digest disabled'), 'info')}
+            checked={devicePrefs.clustering}
+            onChange={(v) => { setDevicePrefs({ clustering: v }); toast(t('dash.clusteringSaved', 'Map clustering preference saved')) }}
           />
         </div>
       </Card>

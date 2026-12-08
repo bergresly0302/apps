@@ -68,6 +68,7 @@ export type CoreKey =
   | 'governorate' | 'city' | 'ipAddress' | 'username' | 'password'
   | 'importance' | 'note' | 'type' | 'lat' | 'lng' | 'port' | 'logo'
   | 'number' | 'serialNumber' | 'registerCode' | 'statusId' | 'address' | 'country'
+  | 'region' | 'tags' | 'employees' | 'revenue'
 
 export interface CustomFieldDef {
   id: string
@@ -94,6 +95,8 @@ export interface CustomFieldDef {
   sectionId?: string
   /** Never included in an export (secrets). */
   private?: boolean
+  /** Shown but locked in the Add / Edit forms (its default value still applies to new records). */
+  readOnly?: boolean
   /** Pre-filled value for newly created records (stored as text; see defaultFromDef). */
   defaultValue?: string
 }
@@ -106,6 +109,15 @@ export interface CustomFieldDef {
  * list (see `SECTION_OF`), so a reorder in the field manager reorders the form
  * without a second definition anywhere.
  */
+/** Built-ins added after the first release — appended once to saved field
+ *  lists (see store `readFields`) so existing installs get them too. */
+export const EXTRA_BUILTINS: CustomFieldDef[] = [
+  { id: 'cf-region', key: 'region', label: 'Region', type: 'short_text', target: 'region', builtin: true, placeholder: 'Enter region' },
+  { id: 'cf-tags', key: 'tags', label: 'Tags', type: 'tags', target: 'tags', builtin: true, placeholder: 'Comma separated', help: 'Separate tags with commas' },
+  { id: 'cf-employees', key: 'employees', label: 'Employees', type: 'integer', target: 'employees', builtin: true, placeholder: 'e.g. 250' },
+  { id: 'cf-revenue', key: 'revenue', label: 'Annual revenue (EUR)', type: 'currency', target: 'revenue', builtin: true, placeholder: 'e.g. 1200000' },
+]
+
 export const CORE_FIELDS: CustomFieldDef[] = [
   // Identity
   { id: 'cf-name', key: 'name', label: 'Company name', type: 'short_text', target: 'name', required: true, builtin: true, placeholder: 'e.g. Acme Corporation' },
@@ -159,6 +171,10 @@ export const CORE_FIELDS: CustomFieldDef[] = [
   { id: 'cf-serial', key: 'serialNumber', label: 'Serial number', type: 'short_text', target: 'serialNumber', builtin: true, placeholder: 'Enter serial number' },
   { id: 'cf-register', key: 'registerCode', label: 'Registration code', type: 'short_text', target: 'registerCode', builtin: true, placeholder: 'Enter registration code' },
   { id: 'cf-port', key: 'port', label: 'Port', type: 'integer', target: 'port', builtin: true, placeholder: 'e.g. 443' },
+
+  /* Record properties every company carries (lists, exports, details) —
+     editable in the form like everything else. */
+  ...EXTRA_BUILTINS,
 ]
 
 export interface FormSectionDef {
@@ -180,7 +196,7 @@ export const DEFAULT_SECTIONS: FormSectionDef[] = [
   {
     id: 'details', title: 'Company details', icon: 'file',
     hint: 'Start with the essentials about the company.',
-    keys: ['name', 'website', 'description', 'summary', 'registerCode', 'number', 'serialNumber'],
+    keys: ['name', 'website', 'description', 'summary', 'registerCode', 'number', 'serialNumber', 'employees', 'revenue'],
   },
   {
     id: 'contact', title: 'Contact information', icon: 'mail',
@@ -190,7 +206,7 @@ export const DEFAULT_SECTIONS: FormSectionDef[] = [
   {
     id: 'location', title: 'Location', icon: 'pin',
     hint: 'Where is this company based?',
-    keys: ['country', 'governorate', 'city', 'address', 'lat', 'lng'],
+    keys: ['country', 'governorate', 'region', 'city', 'address', 'lat', 'lng'],
   },
   {
     id: 'access', title: 'Technical & access details', icon: 'command',
@@ -200,7 +216,7 @@ export const DEFAULT_SECTIONS: FormSectionDef[] = [
   {
     id: 'classification', title: 'Classification & notes', icon: 'diamond',
     hint: 'Add context to keep your records organized.',
-    keys: ['importance', 'type', 'statusId', 'internal_description', 'note', 'categoryId'],
+    keys: ['importance', 'type', 'statusId', 'tags', 'internal_description', 'note', 'categoryId'],
   },
   {
     id: 'media', title: 'Images & attachments', icon: 'image',
@@ -225,6 +241,10 @@ export function sectionOf(def: CustomFieldDef, sections: FormSectionDef[] = DEFA
   for (const section of sections) {
     if (section.keys.includes(def.key)) return section.id
   }
+  /* Saved section lists predate newer built-ins — use the shipped claim when
+     that section still exists, instead of dumping the field in «Custom». */
+  const shipped = DEFAULT_SECTIONS.find((section) => section.keys.includes(def.key))
+  if (shipped && sections.some((section) => section.id === shipped.id)) return shipped.id
   return sections.some((section) => section.id === 'custom') ? 'custom' : (sections[0]?.id ?? 'custom')
 }
 
@@ -296,6 +316,10 @@ export interface FieldDraft {
   sectionId?: string
   /** Pre-filled value for new records, stored as text. */
   defaultValue?: string
+  /** Locked in the forms. */
+  readOnly?: boolean
+  /** Left out of every export. */
+  private?: boolean
 }
 
 /** Validates a draft before it is committed; returns messages per field. */
@@ -330,6 +354,8 @@ export function makeField(draft: FieldDraft, existing: CustomFieldDef[]): Custom
     defaultValue: defaultValue && options && !options.includes(defaultValue) ? undefined : defaultValue,
     span: draft.span,
     sectionId: draft.sectionId,
+    ...(draft.readOnly ? { readOnly: true } : {}),
+    ...(draft.private ? { private: true } : {}),
   }
 }
 
@@ -423,23 +449,33 @@ export function readField(company: Partial<Company>, def: CustomFieldDef): Field
   return value as FieldValue
 }
 
-/** Display string used by the details panel, lists and exports. */
-export function formatFieldValue(def: CustomFieldDef, value: FieldValue): string {
+/** Display string used by the details panel, lists and exports.
+ *  `t` localises Yes/No, option labels and units; `locale` formats numbers
+ *  and dates (exports keep the stable English defaults). */
+export function formatFieldValue(
+  def: CustomFieldDef,
+  value: FieldValue,
+  t: (key: string, fallback: string) => string = (_k, fallback) => fallback,
+  locale = 'en-GB',
+): string {
   if (value === null || value === undefined || value === '') return '—'
   if (typeof value === 'object' && !Array.isArray(value)) {
     const file = value as AttachedFile
-    return file.src ? (file.caption || file.name || 'Image attached') : '—'
+    return file.src ? (file.caption || file.name || t('field.imageAttached', 'Image attached')) : '—'
   }
   if (def.type === 'password') return '••••••••'
-  if (Array.isArray(value)) return value.join(', ')
+  if (Array.isArray(value)) return value.map((v) => optionDisplayLabel(t, def, String(v), String(v))).join(', ')
   /* Stored ids are shown as the option label the user picked. */
   const labelled = optionPairs(def).find((p) => p.value === String(value))
-  if (labelled) return labelled.label
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No'
-  if (def.type === 'currency') return `${Number(value).toLocaleString('en-GB')} EUR`
-  if (def.type === 'percentage') return `${value}%`
-  if (def.type === 'integer' || def.type === 'decimal') return Number(value).toLocaleString('en-GB')
-  if (def.type === 'date') return new Date(String(value)).toLocaleDateString('en-GB')
+  if (labelled) return optionDisplayLabel(t, def, labelled.label, labelled.value)
+  if (typeof value === 'boolean') return value ? t('common.yes', 'Yes') : t('common.no', 'No')
+  if (def.type === 'currency') return `${Number(value).toLocaleString(locale)} ${t('unit.eur', 'EUR')}`
+  if (def.type === 'percentage') return `${Number(value).toLocaleString(locale)}%`
+  if (def.type === 'integer' || def.type === 'decimal') return Number(value).toLocaleString(locale)
+  if (def.type === 'date') {
+    const d = new Date(String(value))
+    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleDateString(locale)
+  }
   return String(value)
 }
 
@@ -554,6 +590,9 @@ export function optionDisplayLabel(
     case 'importance': return t(`importance.${label}`, label)
     case 'type': return t(`type.${label}`, label)
     case 'statusId': return t(`status.${value ?? label}`, label)
-    default: return label
+    /* Built-in option lists (asset class, data confidence…) translate via
+       `opt.<field>.<option>`; options the user added have no key and show
+       exactly as typed. */
+    default: return t(`opt.${def.key}.${label}`, label)
   }
 }

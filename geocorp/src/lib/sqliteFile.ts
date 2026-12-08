@@ -328,6 +328,13 @@ export interface TableInfo {
    *  tables; PK columns first (in KEY order) then the rest for WITHOUT
    *  ROWID tables — SQLite stores the b-tree key as the record prefix. */
   recordOrder: string[]
+  /** Column declared `INTEGER PRIMARY KEY` (rowid alias — stored as NULL in
+   *  the record, its value is the rowid), lowercased. */
+  rowidAlias?: string
+  /** Set when `tiles` is a VIEW over the deduplicated mbutil/MapTiler schema
+   *  (`map` holds coordinates + tile_id, `images` holds tile_id + tile_data).
+   *  `root` then points at `map`, so row counts and walks follow the map. */
+  split?: { map: TableInfo; images: TableInfo }
 }
 
 /** One `tiles` row, decoded: coordinates plus the location of `tile_data`. */
@@ -350,6 +357,9 @@ interface RawCell {
 
 const MAGIC = 'SQLite format 3\0'
 const PAGE_CACHE_BUDGET = 8 * 1024 * 1024
+/** Largest speculative contiguous read of an overflow chain. A 60 KB tile on
+ *  4 KB pages is ~15 pages — one slice instead of fifteen async reads. */
+const OVERFLOW_RUN_MAX = 1024 * 1024
 const MAX_BTREE_DEPTH = 32
 
 export class SqliteReader {
@@ -361,6 +371,11 @@ export class SqliteReader {
   private src: ByteSource
   private cache = new Map<number, Uint8Array>()
   private cacheBytes = 0
+  /** Page reads already on their way — concurrent tile lookups that descend
+   *  through the same b-tree pages share one read instead of racing. */
+  private inflight = new Map<number, Promise<Uint8Array>>()
+  /** Pages read from the source since open (cache misses) — diagnostics/tests. */
+  pageReads = 0
 
   private constructor(src: ByteSource, pageSize: number, usable: number, textEncoding: number) {
     this.src = src
@@ -399,13 +414,30 @@ export class SqliteReader {
       this.cache.set(pageNo, cached)
       return cached
     }
-    const offset = (pageNo - 1) * this.pageSize
-    if (offset < 0 || offset >= this.src.size) {
-      throw new Error('Corrupt archive (page past end of file)')
+    const pending = this.inflight.get(pageNo)
+    if (pending) return pending
+    const load = (async () => {
+      const offset = (pageNo - 1) * this.pageSize
+      if (offset < 0 || offset >= this.src.size) {
+        throw new Error('Corrupt archive (page past end of file)')
+      }
+      const bytes = await this.src.read(offset, this.pageSize)
+      if (bytes.length < this.pageSize) throw new Error('The archive is truncated')
+      this.bytesRead += bytes.length
+      this.pageReads++
+      this.cachePut(pageNo, bytes)
+      return bytes
+    })()
+    this.inflight.set(pageNo, load)
+    try {
+      return await load
+    } finally {
+      this.inflight.delete(pageNo)
     }
-    const bytes = await this.src.read(offset, this.pageSize)
-    if (bytes.length < this.pageSize) throw new Error('The archive is truncated')
-    this.bytesRead += bytes.length
+  }
+
+  private cachePut(pageNo: number, bytes: Uint8Array): void {
+    if (this.cache.has(pageNo)) return
     this.cache.set(pageNo, bytes)
     this.cacheBytes += bytes.length
     while (this.cacheBytes > PAGE_CACHE_BUDGET && this.cache.size > 1) {
@@ -415,7 +447,6 @@ export class SqliteReader {
       this.cache.delete(oldest)
       if (evicted) this.cacheBytes -= evicted.length
     }
-    return bytes
   }
 
   private pageHeader(page: Uint8Array, pageNo: number): { type: number; ncells: number; ptr: number } {
@@ -489,7 +520,8 @@ export class SqliteReader {
     for await (const cell of this.walkTable(1, 0)) {
       const payload = await this.cellPayload(cell)
       const [type, tbl, , root, sql] = decodeRecord(payload, this.textEncoding)
-      if (type !== 'table' || tbl !== name) continue
+      /* SQLite identifiers are case-insensitive: "Tiles" IS tiles. */
+      if (type !== 'table' || typeof tbl !== 'string' || tbl.toLowerCase() !== name.toLowerCase()) continue
       const rootPage = Number(root)
       if (!Number.isInteger(rootPage) || rootPage < 1) throw new Error('Corrupt archive (bad root page)')
       const sqlText = typeof sql === 'string' ? sql : ''
@@ -499,10 +531,118 @@ export class SqliteReader {
       const recordOrder = withoutRowid
         ? [...pk.map((p) => columns.find((c) => c.toLowerCase() === p) ?? p), ...columns.filter((c) => !pk.includes(c.toLowerCase()))]
         : columns
-      found = { root: rootPage, columns, withoutRowid, recordOrder }
+      const aliasMatch = withoutRowid ? null : /(?:^|[,(]\s*)["`\[]?([A-Za-z_][\w$]*)["`\]]?\s+INTEGER\s+PRIMARY\s+KEY\b/i.exec(sqlText)
+      found = { root: rootPage, columns, withoutRowid, recordOrder, rowidAlias: aliasMatch?.[1]?.toLowerCase() }
       break
     }
     return found
+  }
+
+  /** Schema object (table or view) by name: its type and DDL. */
+  private async findSchemaEntry(name: string): Promise<{ type: string; sql: string } | null> {
+    for await (const cell of this.walkTable(1, 0)) {
+      const [type, tbl, , , sql] = decodeRecord(await this.cellPayload(cell), this.textEncoding)
+      if (typeof tbl === 'string' && tbl.toLowerCase() === name.toLowerCase() && (type === 'table' || type === 'view')) return { type: String(type), sql: typeof sql === 'string' ? sql : '' }
+    }
+    return null
+  }
+
+  /**
+   * The MBTiles tile source: a real `tiles` table, or — when `tiles` is a
+   * VIEW — the deduplicated schema written by mbutil / MapTiler / gdal
+   * (`map(zoom_level, tile_column, tile_row, tile_id)` joined to
+   * `images(tile_data, tile_id)`). Both are read with point queries; the
+   * view's SQL is never executed. Null when neither shape is present.
+   */
+  async findTilesTable(): Promise<TableInfo | null> {
+    const direct = await this.findTable('tiles')
+    if (direct) return direct
+    const entry = await this.findSchemaEntry('tiles')
+    if (!entry || entry.type !== 'view') return null
+    const map = await this.findTable('map')
+    const images = await this.findTable('images')
+    if (!map || !images) return null
+    const lower = (cols: string[]) => cols.map((c) => c.toLowerCase())
+    const mc = lower(map.recordOrder)
+    const ic = lower(images.recordOrder)
+    if (!['zoom_level', 'tile_column', 'tile_row', 'tile_id'].every((c) => mc.includes(c))) return null
+    if (!['tile_id', 'tile_data'].every((c) => ic.includes(c))) return null
+    const columns = ['zoom_level', 'tile_column', 'tile_row', 'tile_data']
+    return { root: map.root, columns, withoutRowid: false, recordOrder: columns, split: { map, images } }
+  }
+
+  /** Location of column `di` (a BLOB) inside a row cell, without reading it. */
+  private async columnLocation(cell: RawCell, di: number): Promise<BlobLocation | null> {
+    const page = await this.readPage(cell.page)
+    const available = Math.min(cell.local, page.length - cell.payloadOffset)
+    let header = recordHeader(page.subarray(cell.payloadOffset, cell.payloadOffset + available), available)
+    if (!header) {
+      const full = await this.cellPayload(cell)
+      header = recordHeader(full, full.length)
+      if (!header) return null
+    }
+    let off = header.headerSize
+    for (let i = 0; i < header.serials.length && i <= di; i++) {
+      const size = serialSize(header.serials[i])
+      if (i === di) {
+        const localAvail = Math.max(0, Math.min(size, cell.local - off))
+        return {
+          page: cell.page,
+          offset: cell.payloadOffset + off,
+          local: localAvail,
+          overflow: localAvail < size ? cell.overflow : 0,
+          rest: size - localAvail,
+        }
+      }
+      off += size
+    }
+    return null
+  }
+
+  /** Decoded values of a row by column name (rowid alias filled in). */
+  private async rowValues(cell: RawCell, info: TableInfo): Promise<Map<string, string | number | null | Uint8Array>> {
+    const values = decodeRecord(await this.cellPayload(cell), this.textEncoding)
+    const out = new Map<string, string | number | null | Uint8Array>()
+    info.recordOrder.forEach((c, i) => out.set(c.toLowerCase(), values[i] ?? null))
+    if (info.rowidAlias && out.get(info.rowidAlias) == null) out.set(info.rowidAlias, cell.rowid)
+    return out
+  }
+
+  /** Split schema: `map` row → its `images.tile_data` location. */
+  private async splitRow(info: TableInfo, mapCell: RawCell): Promise<TileRow | null> {
+    const split = info.split!
+    const row = await this.rowValues(mapCell, split.map)
+    const z = Number(row.get('zoom_level'))
+    const x = Number(row.get('tile_column'))
+    const y = Number(row.get('tile_row'))
+    const tileId = row.get('tile_id') ?? null
+    if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y) || tileId === null) return null
+    const images = split.images
+    let imageCell: RawCell | null = null
+    if (images.rowidAlias === 'tile_id' && typeof tileId === 'number') {
+      imageCell = await this.findRowByRowid(images.root, tileId)
+    } else {
+      const idx = await this.findTileIndex('images', ['tile_id'])
+      if (idx) {
+        const entry = await this.searchIndex(idx.root, [tileId], 'return')
+        if (entry) {
+          const values = decodeRecord(await this.cellPayload(entry), this.textEncoding)
+          const rowid = Number(values[values.length - 1])
+          if (Number.isInteger(rowid)) imageCell = await this.findRowByRowid(images.root, rowid)
+        }
+      } else {
+        /* No index on images.tile_id (hand-made archive) — scan once per key. */
+        const ti = images.recordOrder.findIndex((c) => c.toLowerCase() === 'tile_id')
+        for await (const cell of this.walkTable(images.root, 0)) {
+          const values = decodeRecord(await this.cellPayload(cell), this.textEncoding)
+          if (compareKey(tileId as KeyValue, (values[ti] ?? null) as KeyValue) === 0) { imageCell = cell; break }
+        }
+      }
+    }
+    if (!imageCell) return null
+    const di = images.recordOrder.findIndex((c) => c.toLowerCase() === 'tile_data')
+    const loc = await this.columnLocation(imageCell, di)
+    return loc ? { rowid: mapCell.rowid, z, x, y, loc } : null
   }
 
   /** Full payload of a cell (local bytes + overflow chain). */
@@ -515,13 +655,53 @@ export class SqliteReader {
     return out
   }
 
+  /**
+   * Follow an overflow chain into `out`. SQLite writes a blob's overflow
+   * pages back-to-back in the common case, so the chain is fetched with ONE
+   * speculative contiguous read covering every page still needed; each page
+   * is then taken from that run only if the chain pointer really names it —
+   * correctness never depends on the guess. A fragmented chain falls back to
+   * single-page reads for the pages outside the run. Overflow pages bypass
+   * the b-tree page LRU so tile payloads never evict the interior pages that
+   * make point queries cheap.
+   */
   private async fillOverflow(out: Uint8Array, written0: number, firstPage: number): Promise<void> {
     let written = written0
     let next = firstPage
+    const per = this.usable - 4
+    const lastPage = Math.floor(this.src.size / this.pageSize)
+    let run: Uint8Array | null = null
+    let runStart = 0
+    let runPages = 0
+    let speculated = false
     while (written < out.length) {
-      if (!next) throw new Error('Corrupt archive (broken overflow chain)')
-      const page = await this.readPage(next)
-      const take = Math.min(this.usable - 4, out.length - written)
+      if (!next || next > lastPage) throw new Error('Corrupt archive (broken overflow chain)')
+      let page: Uint8Array | undefined
+      if (run && next >= runStart && next < runStart + runPages) {
+        const at = (next - runStart) * this.pageSize
+        page = run.subarray(at, at + this.pageSize)
+      } else {
+        page = this.cache.get(next)
+      }
+      if (!page) {
+        const remaining = Math.ceil((out.length - written) / per)
+        if (!speculated && remaining > 1) {
+          speculated = true
+          const want = Math.max(1, Math.min(remaining, Math.floor(OVERFLOW_RUN_MAX / this.pageSize), lastPage - next + 1))
+          const bytes = await this.src.read((next - 1) * this.pageSize, want * this.pageSize)
+          this.bytesRead += bytes.length
+          this.pageReads++
+          run = bytes
+          runStart = next
+          runPages = Math.floor(bytes.length / this.pageSize)
+          if (runPages < 1) throw new Error('The archive is truncated')
+          page = run.subarray(0, this.pageSize)
+        } else {
+          page = await this.readRaw((next - 1) * this.pageSize, this.pageSize)
+          this.pageReads++
+        }
+      }
+      const take = Math.min(per, out.length - written)
       if (4 + take > page.length) throw new Error('Corrupt archive (short overflow page)')
       out.set(page.subarray(4, 4 + take), written)
       written += take
@@ -586,6 +766,13 @@ export class SqliteReader {
    * locate/index pass touches only a few percent of the file.
    */
   async *locateTiles(info: TableInfo): AsyncGenerator<TileRow> {
+    if (info.split) {
+      for await (const cell of this.walkTable(info.split.map.root, 0)) {
+        const row = await this.splitRow(info, cell)
+        if (row) yield row
+      }
+      return
+    }
     /* WITHOUT ROWID records carry the PK columns first — index into the
        payload's actual column order, not the declared one. */
     const { recordOrder } = info
@@ -721,27 +908,44 @@ export class SqliteReader {
     return { z, x, y, loc }
   }
 
-  /** Memo for findTileIndex: undefined = not looked up yet, null = none. */
-  private tileIndexCache: { root: number; order: string[] } | null | undefined
+  /** Memo for findTileIndex per `table|cols`. The PROMISE is memoised so a
+   *  burst of concurrent first lookups (a whole viewport of tiles) shares ONE
+   *  schema walk instead of each walking the schema itself. */
+  private indexCache = new Map<string, Promise<{ root: number; order: string[] } | null>>()
 
   /** Find an index b-tree on `table` whose leading columns are exactly
    *  `cols` (any order) — an explicit `CREATE INDEX`, or the PK auto-index
    *  whose column order comes from the table DDL. Null → walk fallback. */
-  private async findTileIndex(table: string, cols: string[]): Promise<{ root: number; order: string[] } | null> {
-    if (this.tileIndexCache !== undefined) return this.tileIndexCache
+  private findTileIndex(table: string, cols: string[]): Promise<{ root: number; order: string[] } | null> {
+    const memoKey = `${table}|${cols.join(',')}`
+    let memo = this.indexCache.get(memoKey)
+    if (!memo) {
+      memo = this.scanForIndex(table, cols)
+      this.indexCache.set(memoKey, memo)
+      memo.catch(() => this.indexCache.delete(memoKey))
+    }
+    return memo
+  }
+
+  private async scanForIndex(table: string, cols: string[]): Promise<{ root: number; order: string[] } | null> {
     let tableSql = ''
     const explicit: { root: number; order: string[] }[] = []
     const autoRoots: number[] = []
     for await (const cell of this.walkTable(1, 0)) {
       const payload = await this.cellPayload(cell)
-      const [type, tbl, , root, sql] = decodeRecord(payload, this.textEncoding)
+      /* sqlite_schema row = (type, name, tbl_name, rootpage, sql). An index's
+         NAME is its own (`tile_index`, `sqlite_autoindex_tiles_1`); the table
+         it belongs to is tbl_name. Matching on name meant no index was ever
+         found and every tile lookup fell back to a full table walk. */
+      const [type, , owner, root, sql] = decodeRecord(payload, this.textEncoding)
+      const tbl = typeof owner === 'string' ? owner.toLowerCase() : ''
       const rootPage = Number(root)
-      if (type === 'table' && tbl === table) {
+      if (type === 'table' && tbl === table.toLowerCase()) {
         tableSql = typeof sql === 'string' ? sql : ''
-      } else if (type === 'index' && tbl === table && Number.isInteger(rootPage) && rootPage > 1) {
+      } else if (type === 'index' && tbl === table.toLowerCase() && Number.isInteger(rootPage) && rootPage > 1) {
         const sqlText = typeof sql === 'string' ? sql : ''
         if (sqlText) {
-          const order = parseIndexColumns(sqlText)
+          const order = parseIndexColumns(sqlText, 1)
           if (order) explicit.push({ root: rootPage, order })
         } else {
           autoRoots.push(rootPage)
@@ -759,7 +963,6 @@ export class SqliteReader {
         found = { root: autoRoots[0], order: pk }
       }
     }
-    this.tileIndexCache = found
     return found
   }
 
@@ -771,7 +974,7 @@ export class SqliteReader {
    *  (WITHOUT ROWID tables). */
   private async searchIndex(
     pageNo: number,
-    target: number[],
+    target: KeyValue[],
     interiorEqual: 'return' | 'continue',
     depth = 0,
   ): Promise<RawCell | null> {
@@ -779,7 +982,17 @@ export class SqliteReader {
     const page = await this.readPage(pageNo)
     const { type, ncells, ptr } = this.pageHeader(page, pageNo)
     if (type !== 10 && type !== 2) throw new Error(`Unsupported page type ${type} — expected an index btree`)
-    const readCell = (cellOff: number): RawCell => {
+    const isLeaf = type === 10
+    const cellAt = (i: number): { cell: RawCell; child: number } => {
+      const at = ptr + 2 * i
+      if (at + 2 > page.length) throw new Error('Corrupt archive (cell pointer past end of page)')
+      let cellOff = u16(page, at)
+      let child = 0
+      if (!isLeaf) {
+        if (cellOff + 4 > page.length) throw new Error('Corrupt archive (interior cell past end of page)')
+        child = u32(page, cellOff)
+        cellOff += 4
+      }
       const size = varint(page, cellOff)
       const payloadStart = size.next
       const local = Math.min(localPayloadLength(size.value, this.usable, false), this.pageSize - payloadStart)
@@ -788,42 +1001,32 @@ export class SqliteReader {
         if (payloadStart + local + 4 > page.length) throw new Error('Corrupt archive (interior cell past end of page)')
         overflow = u32(page, payloadStart + local)
       }
-      return { rowid: 0, page: pageNo, payloadOffset: payloadStart, local, overflow, payloadSize: size.value }
+      return { cell: { rowid: 0, page: pageNo, payloadOffset: payloadStart, local, overflow, payloadSize: size.value }, child }
     }
     const compare = async (cell: RawCell): Promise<number> => {
       const values = decodeRecord(await this.cellPayload(cell), this.textEncoding)
       for (let i = 0; i < target.length; i++) {
-        const b = Number(values[i])
-        if (!Number.isFinite(b)) return 1 /* corrupt key — scan past it */
-        if (target[i] < b) return -1
-        if (target[i] > b) return 1
+        const c = compareKey(target[i], values[i] ?? null)
+        if (c !== 0) return c
       }
       return 0
     }
-    if (type === 10) {
-      for (let i = 0; i < ncells; i++) {
-        const at = ptr + 2 * i
-        if (at + 2 > page.length) throw new Error('Corrupt archive (cell pointer past end of page)')
-        const cell = readCell(u16(page, at))
-        const c = await compare(cell)
-        if (c === 0) return cell
-        if (c < 0) return null /* keys ascend — the target is not here */
-      }
-      return null
-    }
-    for (let i = 0; i < ncells; i++) {
-      const at = ptr + 2 * i
-      if (at + 2 > page.length) throw new Error('Corrupt archive (cell pointer past end of page)')
-      const cellOff = u16(page, at)
-      if (cellOff + 4 > page.length) throw new Error('Corrupt archive (interior cell past end of page)')
-      const child = u32(page, cellOff)
-      const cell = readCell(cellOff + 4)
+    /* Keys ascend within a page — binary search: ~log2(n) record decodes
+       per page instead of a linear scan of every cell. Invariant: every
+       cell left of `lo` sorts strictly below the target. */
+    let lo = 0
+    let hi = ncells
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      const { cell } = cellAt(mid)
       const c = await compare(cell)
-      if (c < 0) return this.searchIndex(child, target, interiorEqual, depth + 1)
-      if (c === 0 && interiorEqual === 'return') return cell
-      /* Greater — or equal-but-must-reach-the-leaf — keep scanning right. */
+      if (c === 0 && (isLeaf || interiorEqual === 'return')) return cell
+      if (c < 0) hi = mid
+      else lo = mid + 1 /* greater — or equal-but-must-reach-the-leaf */
     }
-    return this.searchIndex(u32(page, (pageNo === 1 ? 100 : 0) + 8), target, interiorEqual, depth + 1)
+    if (isLeaf) return null
+    const child = lo < ncells ? cellAt(lo).child : u32(page, (pageNo === 1 ? 100 : 0) + 8)
+    return this.searchIndex(child, target, interiorEqual, depth + 1)
   }
 
   /** Rowid descent in a table b-tree → the leaf cell that holds the row. */
@@ -859,8 +1062,10 @@ export class SqliteReader {
         const cellOff = u16(page, at)
         if (cellOff + 4 > page.length) throw new Error('Corrupt archive (interior cell past end of page)')
         const sep = varint(page, cellOff + 4)
-        if (rowid < sep.value) return this.findRowByRowid(u32(page, cellOff), rowid, depth + 1)
-        /* rowid ≥ separator — it lives at or right of this cell. */
+        /* SQLite file format §1.6: every key in the left subtree is ≤ the
+           interior cell's key — a rowid EQUAL to the separator lives on the
+           left (descending right made those rows unreachable). */
+        if (rowid <= sep.value) return this.findRowByRowid(u32(page, cellOff), rowid, depth + 1)
       }
       return this.findRowByRowid(u32(page, (pageNo === 1 ? 100 : 0) + 8), rowid, depth + 1)
     }
@@ -882,6 +1087,25 @@ export class SqliteReader {
     const di = recordOrder.indexOf('tile_data')
     if (zi < 0 || xi < 0 || yi < 0 || di < 0) {
       throw new Error('The tiles table has an unexpected layout')
+    }
+    if (info.split) {
+      const idx = await this.findTileIndex('map', ['zoom_level', 'tile_column', 'tile_row'])
+      if (idx) {
+        const target = idx.order.map((c) => (c === 'zoom_level' ? z : c === 'tile_column' ? x : c === 'tile_row' ? y : NaN))
+        if (target.every(Number.isFinite)) {
+          const entry = await this.searchIndex(idx.root, target, 'return')
+          if (!entry) return null
+          const values = decodeRecord(await this.cellPayload(entry), this.textEncoding)
+          const rowid = Number(values[values.length - 1])
+          const mapCell = Number.isInteger(rowid) ? await this.findRowByRowid(info.split.map.root, rowid) : null
+          return mapCell ? this.splitRow(info, mapCell) : null
+        }
+      }
+      for await (const cell of this.walkTable(info.split.map.root, 0)) {
+        const row = await this.splitRow(info, cell)
+        if (row && row.z === z && row.x === x && row.y === y) return row
+      }
+      return null
     }
     if (!info.withoutRowid) {
       const idx = await this.findTileIndex('tiles', ['zoom_level', 'tile_column', 'tile_row'])
@@ -947,6 +1171,37 @@ export class SqliteReader {
   }
 }
 
+/** One index-key component: SQLite stores INTEGER/REAL/TEXT/BLOB keys. */
+export type KeyValue = number | string | Uint8Array | null
+
+const keyRank = (v: KeyValue): number =>
+  v === null ? 0 : typeof v === 'number' ? 1 : typeof v === 'string' ? 2 : 3
+
+/**
+ * SQLite key ordering (BINARY collation): NULL < numbers < TEXT < BLOB;
+ * numbers compare numerically, TEXT/BLOB byte-wise. Returns <0 when `a`
+ * sorts before `b`. Text compares by UTF-8 bytes like memcmp — not by
+ * UTF-16 code units — so non-ASCII keys order exactly as SQLite does.
+ */
+export const compareKey = (a: KeyValue, b: KeyValue): number => {
+  const ra = keyRank(a)
+  const rb = keyRank(b)
+  if (ra !== rb) return ra - rb
+  if (ra === 0) return 0
+  if (ra === 1) {
+    const x = a as number
+    const y = b as number
+    if (Number.isNaN(y)) return 1
+    return x < y ? -1 : x > y ? 1 : 0
+  }
+  const ab = ra === 2 ? utf8.encode(a as string) : (a as Uint8Array)
+  const bb = ra === 2 ? utf8.encode(b as string) : (b as Uint8Array)
+  const n = Math.min(ab.length, bb.length)
+  for (let i = 0; i < n; i++) if (ab[i] !== bb[i]) return ab[i] - bb[i]
+  return ab.length - bb.length
+}
+const utf8 = new TextEncoder()
+
 const numberOf = (b: Uint8Array, off: number, s: number): number => {
   if (s === 7) return new DataView(b.buffer, b.byteOffset + off, 8).getFloat64(0)
   if (s >= 1 && s <= 6) return serialInt(b, off, s)
@@ -986,7 +1241,7 @@ const parsePrimaryKey = (sql: string): string[] => {
 
 /** Column identifiers of `CREATE [UNIQUE] INDEX … ON tbl (a, b, c)` — the
  *  index key order, lowercased. Null when the statement doesn't parse. */
-export const parseIndexColumns = (sql: string): string[] | null => {
+export const parseIndexColumns = (sql: string, minColumns = 2): string[] | null => {
   const m = /\bon\s+["`\[]?[\w$]+["`\]]?\s*\(([^)]*)\)/i.exec(sql)
   if (!m) return null
   const cols = m[1]
@@ -996,7 +1251,7 @@ export const parseIndexColumns = (sql: string): string[] | null => {
       return (q?.[1] ?? q?.[2] ?? q?.[3] ?? q?.[4] ?? '').toLowerCase() || null
     })
     .filter((c): c is string => c !== null)
-  return cols.length >= 2 ? cols : null
+  return cols.length >= minColumns ? cols : null
 }
 
 export const parseColumnNames = (sql: string): string[] => {

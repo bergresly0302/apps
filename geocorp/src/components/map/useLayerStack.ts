@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { setActiveRasterId, type RasterLayer } from '../../lib/rasterLayers'
 import type { VectorOverlayLayer } from '../../lib/vectorLayers'
+import { scheduleProfileSave } from '../../lib/profileFile'
 
 /**
  * Unified layer stack — which overlays draw above the base map, in what order,
@@ -67,7 +68,13 @@ export const patchStackState = (fn: (s: LayerStackState) => LayerStackState): vo
 }
 
 const writeState = (state: LayerStackState) => {
-  try { localStorage.setItem(KEY, JSON.stringify(state)) } catch { /* private mode */ }
+  const next = JSON.stringify(state)
+  let before: string | null = null
+  try { before = localStorage.getItem(KEY) } catch { /* private mode */ }
+  if (before === next) return
+  try { localStorage.setItem(KEY, next) } catch { /* private mode */ }
+  /* shared with every device on the network + restored after a reload */
+  scheduleProfileSave()
   try { window.dispatchEvent(new Event(STACK_EVENT)) } catch { /* non-DOM env */ }
 }
 

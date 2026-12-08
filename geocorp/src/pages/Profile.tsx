@@ -4,9 +4,11 @@ import { Badge, Button, Card, ConfirmDialog, Field, PageHeader, Segmented, useTo
 import { Icon } from '../components/ui/Icon'
 import { ProfileAvatar } from '../components/ui/ProfileAvatar'
 import { ProfilePictureEditor } from '../components/ProfilePictureEditor'
-import { PasswordChangeForm, ForgotPasswordDialog } from '../components/PasswordForms'
+import { PasswordChangeForm } from '../components/PasswordForms'
+import { SessionsList } from '../components/SessionsList'
 import { useStore } from '../lib/store'
-import { useT, useLabels } from '../lib/i18n'
+import { useT, useLabels, currentLang } from '../lib/i18n'
+import { localizeMessage } from '../lib/messages'
 import { relative } from '../lib/format'
 
 /**
@@ -27,7 +29,6 @@ export function Profile() {
 
   const [editorOpen, setEditorOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [forgotOpen, setForgotOpen] = useState(false)
 
   const account = viewAccount(actor.id)
   const visibility = account?.photoVisibility ?? 'public'
@@ -116,17 +117,20 @@ export function Profile() {
           </Card>
 
           {/* ------------------------------ Security ------------------------------ */}
-          <Card
-            title={t('profile.security', 'Security')}
-            actions={
-              <Button size="sm" variant="ghost" icon="key" onClick={() => setForgotOpen(true)}>
-                {t('pwd.forgot', 'Forgot Password?')}
-              </Button>
-            }
-          >
+          <Card title={t('profile.security', 'Security')}>
             <div className="stack-4">
-              <p className="t-xs t-subtle">{t('pwd.sectionHint', 'Change your password any time. You stay signed in.')}</p>
+              <p className="t-xs t-subtle">{t('pwd.sectionHintDevices', 'Change your password any time, on any device. You stay signed in here; your other devices are signed out and use the new password.')}</p>
+              {account?.passwordChangedAt && (
+                <p className="t-2xs t-subtle"><Icon name="clock" size={12} /> {t('pwd.lastChanged', 'Password last changed {when}').replace('{when}', relative(account.passwordChangedAt))}</p>
+              )}
               <PasswordChangeForm />
+            </div>
+          </Card>
+
+          <Card title={t('sessions.title', 'Signed-in devices')}>
+            <div className="stack-3">
+              <p className="t-xs t-subtle">{t('sessions.hint', 'Every browser or phone where you are signed in. Sign out any device you no longer use.')}</p>
+              <SessionsList />
             </div>
           </Card>
 
@@ -159,7 +163,7 @@ export function Profile() {
                   <div key={e.id} className="timeline__item">
                     <span className="timeline__dot" data-tone={e.tone} />
                     <div className="flex-1">
-                      <div className="t-xs">{e.action} <span className="t-subtle">· {e.target}</span></div>
+                      <div className="t-xs">{localizeMessage(e.action, currentLang())} <span className="t-subtle">· {localizeMessage(e.target, currentLang())}</span></div>
                       <div className="t-2xs t-subtle">{relative(e.at)}</div>
                     </div>
                   </div>
@@ -200,7 +204,6 @@ export function Profile() {
         onSave={onSavePhoto}
         initialUrl={profilePhotoUrl}
       />
-      <ForgotPasswordDialog open={forgotOpen} onClose={() => setForgotOpen(false)} />
       <ConfirmDialog
         open={confirmDelete}
         title={t('photo.deleteTitle', 'Delete profile picture?')}

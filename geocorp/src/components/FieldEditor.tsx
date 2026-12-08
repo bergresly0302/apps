@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Button, ConfirmDialog, Field, Modal, Segmented } from './ui/primitives'
 import { FieldControl } from './FieldControl'
-import { useT } from '../lib/i18n'
+import { useT, builtinLabel } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import {
   CUSTOM_FIELD_TYPES,
@@ -67,6 +67,8 @@ export function FieldEditor({
           options: editing.options ?? [],
           span: editing.span,
           sectionId: editing.sectionId,
+          readOnly: Boolean(editing.readOnly),
+          private: Boolean(editing.private),
         }
       : EMPTY
     const nextOptions = (editing?.options ?? []).join(', ')
@@ -229,7 +231,7 @@ export function FieldEditor({
             >
               <option value="auto">{t('field.formSectionAuto', 'Automatic')}</option>
               {formSections.map((section) => (
-                <option key={section.id} value={section.id}>{t(`formSection.${section.id}`, section.title)}</option>
+                <option key={section.id} value={section.id}>{builtinLabel(t, `formSection.${section.id}`, section.title)}</option>
               ))}
             </select>
           </Field>
@@ -255,6 +257,30 @@ export function FieldEditor({
             onChange={(e) => setDraft((d) => ({ ...d, required: e.target.checked }))}
           />
           {t('field.formRequired')}
+        </label>
+
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={Boolean(draft.readOnly)}
+            onChange={(e) => setDraft((d) => ({ ...d, readOnly: e.target.checked }))}
+          />
+          <span>
+            {t('fb.readOnly')}
+            <span className="t-2xs t-subtle" style={{ display: 'block' }}>{t('fields.readOnlyHint', 'Shown in the form but cannot be changed there. Its default value still fills new records.')}</span>
+          </span>
+        </label>
+
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={!draft.private}
+            onChange={(e) => setDraft((d) => ({ ...d, private: !e.target.checked }))}
+          />
+          <span>
+            {t('fb.includeExport')}
+            <span className="t-2xs t-subtle" style={{ display: 'block' }}>{t('fields.includeExportHint', 'When off, this field is left out of CSV, Excel, GeoJSON, KML and ZIP exports and the printed record.')}</span>
+          </span>
         </label>
 
         {draft.label.trim() && draft.type && meta && (

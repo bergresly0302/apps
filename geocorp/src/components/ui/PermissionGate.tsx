@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button } from './primitives'
 import { Icon } from './Icon'
@@ -7,6 +7,7 @@ import type { PermissionCode } from '../../lib/permissions'
 import { describeRequirement } from '../../lib/permissions'
 import { useToast } from './primitives'
 import { useT } from '../../lib/i18n'
+import { recordAudit } from '../../lib/audit'
 
 /* ------------------------------- Guards ---------------------------------- */
 /**
@@ -27,9 +28,26 @@ export function PermissionGate({ codes, title, children }: {
 export function PermissionDenied({ codes, title }: { codes: PermissionCode[]; title?: string }) {
   const navigate = useNavigate()
   const toast = useToast()
-  const { actor, roles, permissions } = useStore()
+  const { actor, roles, permissions, pushNotification } = useStore()
   const t = useT()
   const roleName = roles.find((r) => r.id === actor.roleId)?.name
+  const requestKey = `geocorp.accessRequested.${actor.id}.${codes.join(',')}`
+  const [requested, setRequested] = useState(() => { try { return Boolean(sessionStorage.getItem(requestKey)) } catch { return false } })
+  /* Real request: a bell notification for every administrator (shared
+     through the server journal) and an audit entry. Once per session. */
+  const requestAccess = () => {
+    if (requested) { toast(t('gate.alreadyRequested', 'Your request was already sent — an administrator will review it'), 'info'); return }
+    const where = title ?? window.location.pathname
+    pushNotification({
+      title: t('gate.requestTitle', { name: actor.name }, `Access request — ${actor.name}`),
+      body: t('gate.requestBody', { name: actor.name, email: actor.email ?? '', codes: codes.join(', '), where }, `${actor.name} (${actor.email ?? ''}) asks for ${codes.join(', ')} to open “${where}”. Grant it on Users & roles.`),
+      audience: 'admin',
+    })
+    recordAudit({ actor: actor.name, action: 'Requested access', target: codes.join(', '), kind: 'access', tone: 'info' })
+    try { sessionStorage.setItem(requestKey, new Date().toISOString()) } catch { /* private mode */ }
+    setRequested(true)
+    toast(t('gate.accessSent', 'Access request sent to your organization administrators'), 'success')
+  }
   return (
     <main className="page">
       <div className="perm-denied-wrap">
@@ -37,8 +55,8 @@ export function PermissionDenied({ codes, title }: { codes: PermissionCode[]; ti
           <span className="perm-denied__icon"><Icon name="shield" size={22} /></span>
           <h1 className="perm-denied__title">{title ?? t('gate.noAccess', 'You do not have access to this screen')}</h1>
           <p className="perm-denied__text">
-            {t('gate.needs', { code: describeRequirement(codes) }, 'This needs the {code} permission. Your role')}
-            {roleName ? <> — <strong>{roleName}</strong> —</> : null}{' '}
+            {t('gate.needs', { code: describeRequirement(codes, t) }, 'This needs the {code} permission. Your role')}
+            {roleName ? <> — <strong>{t(`role.${actor.roleId}`, roleName)}</strong> —</> : null}{' '}
             {t('gate.grants', { n: permissions.size }, 'grants {n} of 34 codes and does not include it.')}
           </p>
 
@@ -53,9 +71,10 @@ export function PermissionDenied({ codes, title }: { codes: PermissionCode[]; ti
             <Button
               variant="secondary"
               icon="mail"
-              onClick={() => toast(t('gate.accessSent', 'Access request sent to your organization administrators'), 'info')}
+              disabled={requested}
+              onClick={requestAccess}
             >
-              {t('gate.requestAccess', 'Request access')}
+              {requested ? t('gate.requestSent', 'Request sent') : t('gate.requestAccess', 'Request access')}
             </Button>
           </div>
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Badge, Button, Card, EmptyState, IconButton, PageHeader, useDebounced, useToast,
@@ -10,9 +10,11 @@ import { useRasterLayers } from '../components/map/useRasterLayers'
 import { BasemapToggle } from '../components/map/BasemapToggle'
 import { useLayerStack, type ResolvedOverlay } from '../components/map/useLayerStack'
 import { useVectorLayers } from '../components/map/useVectorLayers'
-import type { MapOverlay } from '../components/map/TileMap'
+import type { MapExporter, MapOverlay } from '../components/map/TileMap'
+import { rasterizeSvgMap } from '../lib/mapExport'
+import { downloadBlob } from '../lib/dataExchange'
 import { DetailsPanel } from '../components/map/DetailsPanel'
-import { CompanyForm } from '../components/CompanyForm'
+import { LazyCompanyForm as CompanyForm } from '../components/LazyCompanyForm'
 import { markerColor } from '../components/map/geo'
 import { useStore } from '../lib/store'
 import { useT } from '../lib/i18n'
@@ -61,6 +63,28 @@ export function MapView() {
   const [gcps, setGcps] = useState<ControlPoint[]>(() => loadControlPoints())
   const [gcpCrs, setGcpCrs] = useState<string>(() => loadControlPointCrs())
   const [captureMode, setCaptureMode] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const exportRef = useRef<MapExporter | null>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
+
+  /* «Export image» — the current view (imagery/vector map, overlays and
+     markers) as a PNG download. */
+  const exportImage = async () => {
+    if (exporting) return
+    setExporting(true)
+    try {
+      const blob = activeLayer
+        ? await exportRef.current?.() ?? null
+        : stageRef.current ? await rasterizeSvgMap(stageRef.current) : null
+      if (!blob) throw new Error('empty')
+      downloadBlob(blob, `geocorp-map-${new Date().toISOString().slice(0, 10)}.png`)
+      toast(t('map.exported', 'Map image saved'))
+    } catch {
+      toast(t('map.exportFailed', 'The map image could not be created — try again'), 'error')
+    } finally {
+      setExporting(false)
+    }
+  }
 
   /* Control points are device-local — persist on every change. */
   useEffect(() => { saveControlPoints(gcps) }, [gcps])
@@ -194,7 +218,7 @@ export function MapView() {
           <>
             <Badge tone="neutral">{t('map.onMap', { n: located.length })}</Badge>
             {unlocated.length > 0 && <Badge tone="warning">{t('map.unlocatedCount', { n: unlocated.length })}</Badge>}
-            <Button variant="secondary" icon="download" onClick={() => guard('data.export', () => toast(t('map.exportImage')))}>{t('map.exportImage')}</Button>
+            <Button variant="secondary" icon="download" loading={exporting} onClick={() => guard('data.export', () => { void exportImage() })}>{t('map.exportImage')}</Button>
             <Button variant="primary" icon="plus" onClick={() => guard('companies.create', () => { setEditing(null); setFormOpen(true) })}>{t('action.addCompany')}</Button>
           </>
         }
@@ -335,7 +359,7 @@ export function MapView() {
         )}
 
         {/* -------------------------------- Map ------------------------------- */}
-        <div className="map-stage" data-details={detailsOpen && Boolean(selected)}>
+        <div className="map-stage" ref={stageRef} data-details={detailsOpen && Boolean(selected)}>
           {/* The map is contained on its own: if a record breaks rendering, the
               toolbar, list and details panel stay usable around it. */}
           <ErrorBoundary scope="The map" onReset={() => setSelectedId(null)}>
@@ -362,6 +386,7 @@ export function MapView() {
               overlays={overlayItems}
               vectorBoundaries={stack.boundaries}
               vectorLabels={stack.labels}
+              exportRef={exportRef}
             />
           ) : (
           <WorldMap

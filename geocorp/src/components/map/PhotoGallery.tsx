@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import { Icon } from '../ui/Icon'
 import type { AttachedFile } from '../../lib/types'
 import { placeholderFor } from '../../lib/placeholder'
-import { useT } from '../../lib/i18n'
+import { currentLang, useT } from '../../lib/i18n'
 
 /**
  * Photo browser used inside the map popup.
@@ -182,7 +182,7 @@ export function PhotoGallery({ photos, name, onIndexChange, compact = false }: P
         </span>
         {current.takenAt && (
           <span className="t-2xs t-subtle nowrap">
-            {new Date(current.takenAt).toLocaleDateString('en-GB', { month: 'short', year: 'numeric' })}
+            {new Date(current.takenAt).toLocaleDateString(currentLang() === 'ar' ? 'ar-EG' : 'en-GB', { month: 'short', year: 'numeric' })}
           </span>
         )}
       </div>

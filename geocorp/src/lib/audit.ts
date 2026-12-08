@@ -8,6 +8,8 @@
  * screen. Entries are capped so the store cannot grow without bound.
  */
 
+import { queueJournal, type JournalEntry } from './journal'
+
 export type AuditKind = 'record' | 'form' | 'data' | 'access' | 'system'
 export type AuditTone = 'success' | 'info' | 'warning' | 'danger' | 'neutral'
 
@@ -19,6 +21,10 @@ export interface AuditEntry {
   at: string
   kind: AuditKind
   tone: AuditTone
+  /** Company the entry is about (record history on the company page). */
+  recordId?: string
+  /** Field keys an edit changed. */
+  fields?: string[]
 }
 
 const KEY = 'geocorp.audit.v1'
@@ -26,26 +32,16 @@ const CAP = 600
 
 export const AUDIT_EVENT = 'geocorp:audit'
 
-const seed: AuditEntry[] = [
-  { id: 'a1', actor: 'Elena Petrova', action: 'Archived company', target: 'Ural Machinery', at: '2026-11-21T15:22:00Z', kind: 'record', tone: 'warning' },
-  { id: 'a2', actor: 'Lars Nielsen', action: 'Published form v3', target: 'Company registration', at: '2026-11-21T18:05:00Z', kind: 'form', tone: 'info' },
-  { id: 'a3', actor: 'Ana Kovač', action: 'Imported 128 records', target: 'Companies', at: '2026-11-22T07:40:00Z', kind: 'data', tone: 'info' },
-  { id: 'a4', actor: 'Marco Rossi', action: 'Changed role', target: 'Ruth Meyer → Manager', at: '2026-11-20T11:03:00Z', kind: 'access', tone: 'neutral' },
-  { id: 'a5', actor: 'System', action: 'Completed backup', target: 'Acme Holding', at: '2026-11-21T02:00:00Z', kind: 'system', tone: 'success' },
-  { id: 'a6', actor: 'Sofia Almeida', action: 'Captured record offline', target: 'Lumen Health Partners', at: '2026-11-22T07:25:00Z', kind: 'record', tone: 'info' },
-  { id: 'a7', actor: 'System', action: 'Sync conflict detected', target: 'MediCore Labs', at: '2026-11-22T09:10:00Z', kind: 'system', tone: 'danger' },
-  { id: 'a8', actor: 'Elena Petrova', action: 'Exported 42 records', target: 'Logistics', at: '2026-11-20T16:44:00Z', kind: 'data', tone: 'neutral' },
-]
-
 export function readAudit(): AuditEntry[] {
   try {
     const raw = localStorage.getItem(KEY)
-    if (!raw) return seed.map((e) => ({ ...e }))
+    if (!raw) return []
     const parsed = JSON.parse(raw) as AuditEntry[]
-    if (!Array.isArray(parsed) || !parsed.length) return seed.map((e) => ({ ...e }))
-    return parsed.filter((e) => e && typeof e.id === 'string').slice(0, CAP)
+    if (!Array.isArray(parsed)) return []
+    /* Demo entries of earlier builds (ids a1…a8) are dropped. */
+    return parsed.filter((e) => e && typeof e.id === 'string' && !/^a\d$/.test(e.id)).slice(0, CAP)
   } catch {
-    return seed.map((e) => ({ ...e }))
+    return []
   }
 }
 
@@ -66,6 +62,34 @@ export function recordAudit(entry: Omit<AuditEntry, 'id' | 'at'>): void {
     at: new Date().toISOString(),
   }
   write([full, ...readAudit()])
+  /* Shared with every device through the server journal. */
+  queueJournal({ ...full, kind: 'audit', auditKind: full.kind } as unknown as JournalEntry)
+}
+
+/** Merge audit entries from the shared journal (newest first, no duplicates). */
+export function mergeAudit(entries: Array<Record<string, unknown>>): boolean {
+  const current = readAudit()
+  const known = new Set(current.map((e) => e.id))
+  const fresh: AuditEntry[] = []
+  for (const e of entries) {
+    const id = String(e.id ?? '')
+    if (!id || known.has(id)) continue
+    known.add(id)
+    fresh.push({
+      id,
+      actor: String(e.actor ?? ''),
+      action: String(e.action ?? ''),
+      target: String(e.target ?? ''),
+      at: String(e.at ?? new Date().toISOString()),
+      kind: (e.auditKind as AuditKind) ?? 'system',
+      tone: (e.tone as AuditTone) ?? 'neutral',
+      ...(typeof e.recordId === 'string' ? { recordId: e.recordId } : {}),
+      ...(Array.isArray(e.fields) ? { fields: (e.fields as unknown[]).map(String).slice(0, 40) } : {}),
+    })
+  }
+  if (!fresh.length) return false
+  write([...fresh, ...current].sort((a, b) => b.at.localeCompare(a.at)))
+  return true
 }
 
 export function subscribeAudit(listener: () => void): () => void {

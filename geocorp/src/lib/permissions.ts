@@ -195,11 +195,12 @@ export interface Actor {
   deny?: PermissionCode[]
 }
 
+/** Placeholder identity before anyone signs in (the app shows the sign-in page). */
 export const DEFAULT_ACTOR: Actor = {
-  id: 'acc-1',
-  name: 'Elena Petrova',
-  email: 'elena@acme-holding.com',
-  roleId: 'admin',
+  id: 'guest',
+  name: 'Guest',
+  email: '',
+  roleId: 'viewer',
 }
 
 export function roleById(id: string): RoleDef {
@@ -225,8 +226,15 @@ export function canAny(actor: Actor, codes: PermissionCode[], roles?: RoleDef[])
 }
 
 /** Human-readable reason for the permission-denied screen. */
-export function describeRequirement(codes: PermissionCode[]): string {
-  if (codes.length === 0) return 'this screen'
-  const labels = codes.map((c) => PERMISSIONS.find((p) => p.code === c)?.label ?? c)
-  return labels.length === 1 ? labels[0].toLowerCase() : `${labels.slice(0, -1).join(', ').toLowerCase()} or ${labels.at(-1)!.toLowerCase()}`
+/** Permission name in the interface language (falls back to the English label). */
+export function permissionLabel(t: (key: string, fallback?: string) => string, code: string): string {
+  return t(`perm.${code}`, PERMISSIONS.find((p) => p.code === code)?.label ?? code)
+}
+
+export function describeRequirement(codes: PermissionCode[], t?: (key: string, fallback?: string) => string): string {
+  if (codes.length === 0) return t ? t('gate.thisScreen', 'this screen') : 'this screen'
+  const labels = codes.map((c) => (t ? permissionLabel(t, c) : PERMISSIONS.find((p) => p.code === c)?.label ?? c))
+  const lower = (v: string) => (t ? v : v.toLowerCase())
+  const or = t ? ` ${t('common.or', 'or')} ` : ' or '
+  return labels.length === 1 ? lower(labels[0]) : `${labels.slice(0, -1).map(lower).join(t ? t('common.listSep', ', ') : ', ')}${or}${lower(labels.at(-1)!)}`
 }

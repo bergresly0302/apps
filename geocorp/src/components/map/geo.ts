@@ -151,7 +151,8 @@ export function clusterPoints(
       const lng = Number(p.lng)
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue
       const key = `${lat.toFixed(5)},${lng.toFixed(5)}`
-      groups.set(key, [...(groups.get(key) ?? []), p])
+      const g = groups.get(key)
+      if (g) g.push(p); else groups.set(key, [p])
     }
     const out: ClusterNode[] = []
     groups.forEach((members, key) => {
@@ -177,7 +178,9 @@ export function clusterPoints(
   const buckets = new Map<string, Placed[]>()
   for (const { p, sx, sy } of screen) {
     const key = `${Math.floor(sx / radius)}:${Math.floor(sy / radius)}`
-    buckets.set(key, [...(buckets.get(key) ?? []), p])
+    /* push in place — copying the bucket per point was quadratic (5,000 markers ≈ 12 M copies per frame) */
+    const b = buckets.get(key)
+    if (b) b.push(p); else buckets.set(key, [p])
   }
 
   const out: ClusterNode[] = []

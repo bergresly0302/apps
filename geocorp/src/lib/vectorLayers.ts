@@ -9,13 +9,16 @@
  *   .shp                          — shpjs (geometry only; bundle .dbf in a .zip for attributes)
  *   .zip                          — shpjs when it contains a shapefile (.shp [+ .dbf, .shx])
  *
- * Everything is normalised to a GeoJSON FeatureCollection and stored on the
- * device in IndexedDB (same database as the raster engine, `vectorLayers`
- * store). Nothing is uploaded anywhere. There is no fixed size cap — only the
- * device's storage quota.
+ * Everything is normalised to a GeoJSON FeatureCollection. When the GeoCorp
+ * server is reachable (npm run dev / preview) the layer is saved on the
+ * server's disk (`data/shared/overlays/`), so every device on the same
+ * network sees it and a reload never loses it; this browser keeps a copy in
+ * IndexedDB (same database as the raster engine, `vectorLayers` store) so
+ * the layer also works offline. See sharedLayers.ts for the reconciliation.
  */
 import type { FeatureCollection, Geometry } from 'geojson'
 import { normalizeMapText } from './basemap'
+import { reconcile, uploadRecord, deleteRecord, patchRecord, type LocalCopy } from './sharedLayers'
 import { RASTER_IDB_NAME, RASTER_IDB_VERSION, VECTOR_LAYERS_STORE, storageInfo, requestPersistentStorage } from './rasterLayers'
 
 
@@ -41,6 +44,9 @@ export interface VectorOverlayLayer {
   color: string
   /** Normalised FeatureCollection as JSON text. */
   text: string
+  /** Saved on the GeoCorp server (shared with every device on the network). */
+  shared?: boolean
+  updatedAt?: string
 }
 
 export const VECTOR_LAYERS_EVENT = 'geocorp:vector-layers'
@@ -90,13 +96,17 @@ const idbDelete = async (id: string): Promise<void> => {
   })
 }
 
+const localCopy: LocalCopy<VectorOverlayLayer> = { all: idbAll, put: idbPut, remove: idbDelete }
+
 export const listVectorLayers = async (): Promise<VectorOverlayLayer[]> => {
-  const stored = await idbAll()
-  return stored.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  const merged = await reconcile('overlays', localCopy).catch(() => idbAll())
+  return merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 }
 
 export const removeVectorLayer = async (id: string): Promise<void> => {
   await idbDelete(id)
+  /* Removed for every device (queued if the server is unreachable right now). */
+  await deleteRecord('overlays', id)
   window.dispatchEvent(new Event(VECTOR_LAYERS_EVENT))
 }
 
@@ -108,7 +118,11 @@ export const setVectorLayerColor = async (id: string, color: string): Promise<vo
     req.onsuccess = () => resolve((req.result as VectorOverlayLayer) ?? null)
     req.onerror = () => resolve(null)
   })
-  if (record) await idbPut({ ...record, color })
+  if (record) {
+    /* every device gets the new colour (live, via /api/events) */
+    if (record.shared) await patchRecord('overlays', id, { color })
+    await idbPut({ ...record, color })
+  }
   window.dispatchEvent(new Event(VECTOR_LAYERS_EVENT))
 }
 
@@ -173,17 +187,6 @@ export const importVectorOverlayFile = async (file: File): Promise<VectorOverlay
   const normalised: FeatureCollection<Geometry> = { type: 'FeatureCollection', features }
   const text = JSON.stringify(normalised)
 
-  /* No fixed size cap — only the device's real storage quota is enforced. */
-  let est = await storageInfo()
-  if (est.quota != null && est.usage != null && text.length > est.quota - est.usage) {
-    /* Request persistent storage (can raise/reserve the quota) and re-check. */
-    await requestPersistentStorage()
-    est = await storageInfo()
-  }
-  if (est.quota != null && est.usage != null && text.length > est.quota - est.usage) {
-    throw new Error('Not enough browser storage for this overlay. Free up space and try again.')
-  }
-
   const existing = await idbAll()
   const record: VectorOverlayLayer = {
     id: `vov-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
@@ -196,7 +199,29 @@ export const importVectorOverlayFile = async (file: File): Promise<VectorOverlay
     color: colorFor(existing.length),
     text,
   }
-  await idbPut(record)
+  /* Server first (shared with every device, survives any reload); the
+     browser copy is written either way so the layer also works offline.
+     Without a reachable server it is uploaded automatically later. */
+  try {
+    await uploadRecord('overlays', record)
+    record.shared = true
+  } catch { /* no server right now — reconcile uploads it later */ }
+  if (!record.shared) {
+    /* No fixed size cap — only the device's real storage quota is enforced
+       for the browser copy (the server copy is limited by its disk only). */
+    let est = await storageInfo()
+    if (est.quota != null && est.usage != null && text.length > est.quota - est.usage) {
+      /* Request persistent storage (can raise/reserve the quota) and re-check. */
+      await requestPersistentStorage()
+      est = await storageInfo()
+    }
+    if (est.quota != null && est.usage != null && text.length > est.quota - est.usage) {
+      throw new Error('Not enough browser storage for this overlay. Free up space and try again.')
+    }
+  }
+  /* The browser copy is a cache when the server holds the layer — a full
+     browser quota then only costs offline access, never the layer. */
+  await idbPut(record).catch((e) => { if (!record.shared) throw e })
   window.dispatchEvent(new Event(VECTOR_LAYERS_EVENT))
   return record
 }

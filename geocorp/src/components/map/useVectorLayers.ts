@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { VECTOR_LAYERS_EVENT, listVectorLayers, type VectorOverlayLayer } from '../../lib/vectorLayers'
+import { adoptNewVectorLayers } from '../../lib/deviceView'
 
 /**
  * Shared subscription for the stackable vector overlay layers. The map page and
@@ -13,7 +14,7 @@ export function useVectorLayers() {
     let alive = true
     const sync = () => {
       void listVectorLayers()
-        .then((ls) => { if (alive) setLayers(ls) })
+        .then((ls) => { if (alive) { setLayers(ls); adoptNewVectorLayers(ls) } })
         .catch(() => { if (alive) setLayers([]) })
     }
     sync()

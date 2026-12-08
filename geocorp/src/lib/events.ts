@@ -10,3 +10,8 @@ export const RASTER_EVENT = 'geocorp:raster'
 /** A profile flush reached the server — every queued record is now durable
  *  on the server (companies always LWW-merge). Owner: profileFile. */
 export const PROFILE_FLUSHED_EVENT = 'geocorp:profile-flushed'
+
+/** Re-check whether this device's sign-in session is still valid (server said "sessions changed"). */
+export const SESSION_CHECK_EVENT = 'geocorp:session-check'
+/** Pull the shared audit trail / notifications now (server said "journal changed"). */
+export const JOURNAL_PULL_EVENT = 'geocorp:journal-pull'

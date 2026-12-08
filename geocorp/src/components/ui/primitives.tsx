@@ -13,7 +13,8 @@ import {
 import clsx from 'clsx'
 import { createPortal } from 'react-dom'
 import { Icon, type IconName } from './Icon'
-import { useT } from '../../lib/i18n'
+import { useI18n, useT } from '../../lib/i18n'
+import { localizeMessage } from '../../lib/messages'
 
 /* --------------------------------- Button --------------------------------- */
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'outline' | 'danger'
@@ -239,10 +240,12 @@ export function Toggle({
   checked,
   onChange,
   label,
+  disabled,
 }: {
   checked: boolean
   onChange: (v: boolean) => void
   label: string
+  disabled?: boolean
 }) {
   return (
     <button
@@ -251,7 +254,9 @@ export function Toggle({
       aria-checked={checked}
       aria-label={label}
       className="toggle"
-      onClick={() => onChange(!checked)}
+      disabled={disabled}
+      style={disabled ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+      onClick={() => { if (!disabled) onChange(!checked) }}
     />
   )
 }
@@ -261,11 +266,13 @@ export function ToggleRow({
   description,
   checked,
   onChange,
+  disabled,
 }: {
   title: string
   description?: string
   checked: boolean
   onChange: (v: boolean) => void
+  disabled?: boolean
 }) {
   return (
     <div className="toggle-row">
@@ -273,7 +280,7 @@ export function ToggleRow({
         <div className="t-sm" style={{ fontWeight: 550, color: 'var(--fg)' }}>{title}</div>
         {description && <div className="field__hint mt-1">{description}</div>}
       </div>
-      <Toggle checked={checked} onChange={onChange} label={title} />
+      <Toggle checked={checked} onChange={onChange} label={title} disabled={disabled} />
     </div>
   )
 }
@@ -583,9 +590,13 @@ interface ToastItem {
   id: number
   message: string
   tone: ToastTone
+  action?: ToastAction
 }
+/** Optional button inside a toast — e.g. Undo after a delete (shown for 10 s). */
+export interface ToastAction { label: string; onClick: () => void }
+export interface ToastOptions { action?: ToastAction; duration?: number }
 
-const ToastCtx = createContext<(message: string, tone?: ToastTone) => void>(() => {})
+const ToastCtx = createContext<(message: string, tone?: ToastTone, options?: ToastOptions) => void>(() => {})
 export const useToast = () => useContext(ToastCtx)
 
 const toneIcon: Record<ToastTone, IconName> = {
@@ -597,13 +608,14 @@ const toneIcon: Record<ToastTone, IconName> = {
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const t = useT()
+  const { lang } = useI18n()
   const [items, setItems] = useState<ToastItem[]>([])
   const seq = useRef(0)
 
-  const push = useCallback((message: string, tone: ToastTone = 'success') => {
+  const push = useCallback((message: string, tone: ToastTone = 'success', options?: ToastOptions) => {
     const id = ++seq.current
-    setItems((prev) => [...prev, { id, message, tone }])
-    window.setTimeout(() => setItems((prev) => prev.filter((t) => t.id !== id)), 4200)
+    setItems((prev) => [...prev, { id, message, tone, action: options?.action }])
+    window.setTimeout(() => setItems((prev) => prev.filter((t) => t.id !== id)), options?.duration ?? (options?.action ? 10_000 : 4200))
   }, [])
 
   const value = useMemo(() => push, [push])
@@ -617,7 +629,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <span className="toast__icon">
               <Icon name={toneIcon[item.tone]} size={12} strokeWidth={2.4} />
             </span>
-            <div className="toast__body">{item.message}</div>
+            <div className="toast__body">{localizeMessage(item.message, lang)}</div>
+            {item.action && (
+              <button
+                type="button"
+                className="toast__action"
+                onClick={() => { setItems((prev) => prev.filter((x) => x.id !== item.id)); item.action?.onClick() }}
+              >
+                {item.action.label}
+              </button>
+            )}
             <IconButton
               name="x"
               label={t('toast.dismiss')}

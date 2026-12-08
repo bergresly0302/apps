@@ -12636,3 +12636,220 @@ build 7.63 s.
 - **i18n**: `imagery.showSatellite/hideSatellite/showTerrain/hideTerrain` replaced by `imagery.selectSatellite/selectedSatellite/selectTerrain/selectedTerrain` EN+AR (parity 2142/2142).
 - **New test `test-basemap-toggle`** (17 checks, wired into `npm test`): initial unselected state + identity glyphs; click SATELLITE → persisted `satellite`, pressed/lit/title; click TERRAIN → switches; **re-click TERRAIN keeps `terrain` (regression guard against hide-to-vector)**.
 - Gates: tsc 0 · `npm test` 10/10 · build 8.47 s.
+
+## Raster viewer rewrite — smooth zoom, fallback imagery, fast open-without-copying (2026-12)
+
+**Map engine** (`src/lib/tileEngine.ts`, pure + unit-tested; `TileMap.tsx` is the React shell)
+- Missing tiles never paint a dark square: the nearest loaded ancestor is stretched, or loaded children are composited (2 levels).
+- Zoom is animated (wheel/trackpad continuous, buttons/double-click ±1 level eased, pinch 1:1, fling inertia); honours `prefers-reduced-motion`.
+- Pyramid level uses hysteresis (switches at ±0.65, not at x.5) and the previous level stays on screen as the fallback until the new one arrives.
+- Loader: centre-out priority, concurrency cap, queued requests replaced on every camera change (stale tiles never start), parent-level + ring prefetch, holes remembered, one shared in-flight map across viewers.
+- Decode via `createImageBitmap` (off main thread); repaint coalesced to one rAF per frame; device-memory-sized LRU that `close()`s evicted bitmaps.
+- Satellite ⇄ Terrain keeps the camera when the new layer covers it; camera persists per session (`geocorp.map.camera.v1`); activating a pack flies to it (`layerFocus.ts`).
+- Map → *Export image* now produces a real PNG (raster: `exportRef`; vector: `mapExport.ts`).
+
+**MBTiles reader** (`sqliteFile.ts`)
+- FIX: index discovery matched `sqlite_schema.name` instead of `tbl_name`, so no index was ever used and every lookup walked the whole table (1,013 reads → 6 for one tile in a 168 MB file). Identifiers are matched case-insensitively.
+- FIX: rowid btree descent skipped rows equal to an interior separator.
+- mbutil/MapTiler deduplicated schema (`tiles` VIEW over `map` + `images`) supported; binary search in index pages; coalesced overflow reads; in-flight page dedupe; promise-cached archive opens.
+
+**Backup** (`src/lib/backup.ts`) — the Backup page was a mock; it now takes real SHA-256-verified snapshots of all profile keys (IndexedDB, 10 kept), daily automatic snapshot when data changed, download/import file (damaged files refused, re-imports deduplicated), restore with an automatic safety snapshot first, writing both browser stores + profile file and stamping records as fresh edits so sync LWW keeps them. Map packages are listed by name, not copied.
+
+Tests: `test-tile-engine.ts`, `test-tile-map.tsx` (jsdom component), `test-backup.ts`, plus new sections in `test-sqlite-reader.ts` (6–9) and `test-import-pipeline.ts` (7).
+
+## Round 2 (2026-12) — editing, Excel, storage, import, translations, live sync
+
+1. **Edit shows every field.** Editing a company renders hidden fields and hidden
+   sections too (create form unchanged). New built-ins `region`, `tags`,
+   `employees`, `revenue` (`EXTRA_BUILTINS`) are appended once per device to saved
+   field lists (`geocorp.fields.extraOffered.v1`) so deliberate removals stay removed.
+   Fields whose section is gone land in "Other fields". Test: `test-company-form` §5.
+2. **XLSX opens cleanly in Excel.** `toXlsx` rewritten: styles linked, docProps,
+   invalid XML chars stripped, cells capped at 32 767, hyperlink targets URI-encoded,
+   Excel-safe sheet name. `parseXlsx` reads Excel-saved files (self-closing cells,
+   rich text, renamed sheets). Test: `test-xlsx.ts`.
+3. **Storage beyond the browser quota.** The "10.1 GB" is the browser's own
+   `navigator.storage.estimate()` quota — a page cannot raise it. Added:
+   - `scripts/map-store.ts` (Vite dev + preview middleware): map packs saved to
+     `data/maps/` on the server's disk (`/api/storage`, `/api/maps`, streamed
+     atomic upload, HTTP Range reads, 507 when the disk is too small). Layers with
+     `source: 'server'` are read through `openUrlSource` → nothing in IndexedDB,
+     limit = free disk space, shared with every device on the network.
+   - UI: "Save to device disk" (Offline maps), real disk total/free in Offline maps
+     and Settings, quota explanation, "Make storage permanent".
+4. **Import restores attachments.** Exports now include custom-field images and
+   real document files (`documents/<record>/…`); manifests name each record.
+   Import (`bundleForRow`) matches files by Record ID → name+city → Attachments/logo
+   cell paths; restores photos (+primary), logo, documents, custom image fields;
+   coerces typed values (numbers, yes/no, options incl. Arabic labels, lists);
+   prefers JSON > XLSX > CSV inside a ZIP. "Update existing" now only touches
+   mapped columns (previously blanked unmapped ones). Test: `test-import-attachments.ts`.
+5. **Translations.** All `t()` keys + dynamic families (field/option/section) exist
+   in en+ar; runtime/library messages are localised in every toast via
+   `src/lib/messages.ts`; `formatFieldValue` localises yes/no, options, numbers,
+   dates. Guard: `scripts/i18n-audit.ts --check` in `npm test`.
+6. **Login:** demo-account button removed (seeded account still exists).
+7. **Live updates across the network.** `scripts/live-events.ts` serves SSE at
+   `/api/events`; every applied `/api/sync` or `/api/profile` write broadcasts the
+   new rev, clients pull within ~150 ms (30 s poll remains as fallback). Deletions
+   propagate as server tombstones (queued offline in
+   `geocorp.sync.tombstones.v1`); a later edit beats an older deletion. The sync
+   cursor only advances on our own writes when no other write landed in between
+   (`advanceSyncRevAfterWrite`), so no remote change is skipped. Test: `test-live-sync.ts`.
+
+## Round 3 (2026-12)
+
+1. **Edit shows every field (company page).** The pencil «Edit» button on
+   `/companies/:id` still opened a legacy 5-field dialog (name, city, phone,
+   email, description). It now opens the full `CompanyForm` (the same one used
+   by the map and the registry), hidden built-ins included.
+   Test: `scripts/test-company-detail-edit.tsx`.
+2. **Untranslated text.** New *rendered* audit
+   (`scripts/i18n-render-audit.tsx`, `npm run i18n:render`) mounts every page
+   in Arabic in jsdom, opens tabs and every dialog a page button leads to, and
+   lists any visible English. 165 findings were fixed: dashboard activity and
+   audit-trail phrases, permission names and “where enforced” text,
+   permission-denied screens, role names inside messages, seed form fields and
+   options, section/icon names, built-in layer names, Settings summary/about/
+   sessions (fake demo values replaced with real ones), shortcuts, etc.
+   It runs in `npm test` with `--check` (fails on any finding).
+   Renamed built-in sections/fields now show the user's name (`builtinLabel`).
+3. **Layers on every device + kept after reload.**
+   - `scripts/shared-store.ts`: `/api/shared/{overlays,basemaps}` stores vector
+     overlays (GeoJSON/KML/GPX/Shapefile) and custom basemaps in
+     `data/shared/` on the server; changes broadcast on `/api/events`.
+   - `src/lib/sharedLayers.ts`: reconciles each browser copy with the server
+     (download missing, upload layers added offline, drop layers deleted on
+     another device, queue offline deletions). Test: `test-shared-layers.ts`.
+   - Raster «Import from Device» stores on the server disk whenever it is
+     reachable; browser-only packs get a «Share on network» button.
+   - The map display state (layer stack, enabled packs, Satellite/Terrain
+     side, base pack, custom basemap) is part of the synced profile, so every
+     device opens the same map and a reload restores it.
+4. **Old browser data from a previous session.** `/api/instance` gives each
+   `data/` folder an id. On boot the browser compares it with the id it last
+   used; when unknown or different, the cached working set is dropped and the
+   server's data loads (never pushed back into a new folder). Settings →
+   Storage → «Clear this browser's data» wipes everything on demand (accounts
+   and language kept).
+5. **New builds not showing locally.** `public/sw.js` is now network-first
+   (hashed `/assets/*` cache-first), cache renamed to `geocorp-shell-v2` (old
+   caches deleted), the page reloads once when a new worker takes over, and
+   dev mode unregisters any worker left by `npm run preview`. Settings →
+   About shows **Build** (git commit + time) to compare preview vs local.
+   NOTE: all work lives on branch `arena/5731f55c-apps`; `main` only has the
+   first commit.
+
+## Round 4 (2026-12) — complete, fast, connected
+
+Spec: `docs/ROUND-4-SPEC.md` (approved). All work on branch
+`arena/5731f55c-apps`; no PR / merge (user decision 8).
+
+| Phase | Commit | What it delivered |
+|---|---|---|
+| 1a | `a01c0f7` | Accounts + sessions on the server (PBKDF2, lockout, last-admin guard); password change on every device (other devices signed out), admin reset; field-level sync with conflicts; shared audit/notifications journal; map view per device |
+| 1b | `ecb294b` | Server backups in the app (daily, 14 kept, safety copy before restore); real Sync page with a per-field conflict chooser; save-state pill; error / retry banner |
+| 2 | `478f2f7` | Photos / documents in the server file store (SHA-256, stored once, cached for offline); autosaved drafts; duplicate warnings; Verify data; shared organization settings |
+| 3 | `5cf48cb` | Every B-list button does real work; Delete Sample Data with backup + undo; undo toasts; administrator account + recovery CLI (`npm run admin`) |
+| — | `cadc5c6` | Map: Locate me removed at the user's request (Add company here, which placed the pin at the device position, went with it) |
+| 4 | `58f2d12` + Phase 5 commit | Speed and stability (D1–D5), below |
+| 5 | this commit | Tests for spec §2, these notes, the device checklist |
+
+### Phase 4 — speed (spec §1 D)
+
+**D1 · first screen ≤ 300 KB of script (gzip).** Measured with
+`npm run perf:bundle` (build + `scripts/bundle-report.ts --check`, which fails
+above the budget):
+
+| Scenario | Raw | Gzip |
+|---|---|---|
+| App shell | 555 KB | 175 KB |
+| Signed in → Dashboard (first screen) | 592 KB | **190 KB ✓** |
+| Signed out → Sign-in | 583 KB | 184 KB |
+| Companies | 620 KB | 198 KB |
+| Map (incl. world borders) | 982 KB | 328 KB |
+| + Arabic dictionary (only when Arabic) | +163 KB | +44 KB |
+
+Before Phase 4 the entry chunk alone was 778 KB. How: the Arabic dictionary is
+its own chunk, loaded at boot only when Arabic is chosen (no English flash —
+boot awaits it); every page is lazy; the company form loads when first opened
+(fetched when the browser is idle after the page has painted); React/router are a separate long-cached vendor
+chunk; sql.js / map storage load on demand; the coarse 1:110m world map paints
+at once and the detailed 1:50m borders load in the background (JSON emitted as
+`JSON.parse` for faster parsing). The Map route is over 300 KB — the budget is
+for the first screen, and the map's extra weight is the world borders, which
+load after the page is usable. In production an idle warm-up fetches every
+page chunk once so all screens work offline afterwards.
+
+**D2 · saving ≤ 200 ms with 1,000 companies.** `scripts/test-performance.ts`
+measures field-level change tracking + history and the snapshot write:
+
+| Companies | track + history | snapshot JSON | snapshot size |
+|---|---|---|---|
+| 1,000 | 1.5 ms | 6.4 ms | 1.3 MB |
+| 5,000 | 3.2 ms | 26 ms | 6.6 MB |
+
+(Phones are ~3–4× slower — still far inside the budget.) At 5,000 companies
+the snapshot is larger than a browser's ~5 MB localStorage: the write failure
+is now handled — the stale localStorage copy is dropped, the IndexedDB copy is
+authoritative and an in-memory copy serves reads (`browserStore.readCached`),
+including the profile envelope (form definition) that syncs to the server.
+
+**D3 · smooth with 5,000 rows.** `useWindowedList` renders only the rows near
+the screen (plus overscan) with spacer rows for the rest: Companies table and
+card grid, Archive, Audit log; lists ≤ 150 rows render in full as before.
+Row height and grid columns are measured from the layout. A bug found by the
+new 5,000-company page test: rows that were not laid out (hidden tab) all
+reported top 0 and were taken for one wide line, so the window grew until all
+5,000 rows rendered (9 s to open in the test) — measurement now waits for
+real layout (1.3 s, 30 rows in the DOM).
+
+**D4 · 60 fps with 5,000 markers.** Markers are projected once per data
+change, clustered once per zoom step on a fixed world grid (cluster keys stay
+the same while panning, so DOM nodes are reused), and culled to the viewport
+each frame. 5,000 markers: project 0.7 ms, cluster 1.3–2.3 ms per zoom step,
+pan frame ≤ 0.2 ms (budget 16 ms). The vector world map's clustering copied
+arrays on every merge (quadratic) — fixed. Note: the map's "markers" readout
+now counts markers on screen.
+
+**D5 · stable over a long session.** Opened MBTiles packs (each a full
+in-memory copy) close after 3 idle minutes and at most 2 stay open (never one
+read in the last 30 s); deleting a layer closes its pack. Phones get a tighter
+decoded-tile cache (320 tiles ≈ 80 MB; 500 on phones reporting ≥ 6 GB) —
+iPhones report no memory size and were getting the desktop budget. Every page
+has its own error screen; when a page's code cannot be fetched (offline before
+it was cached, or a newer version was deployed) the screen says so and offers
+Reload instead of a generic error. Error screens are translated.
+
+### Phase 5 — testing (spec §2)
+
+`npm test` runs **30 suites** (≈ 100 s); all pass. New in Round 4:
+
+| Spec §2 item | Covered by |
+|---|---|
+| API endpoints (accounts, auth, sessions, journal, files, backups, verify, sync, events) | `test-round4-server` (29), `test-password-flows` (46), `test-backup-server` (23), `test-file-store` (20), `test-server-sync` |
+| Two devices: sync, offline queue, conflicts, delete-vs-edit, idempotent resend | `test-record-sync` (23), `test-shared-layers` (16), `test-app-boot` |
+| Backup → restore → verify | `test-backup-server` (safety copy, restore, admin-only), `test-backup` |
+| B-list buttons change data | `test-phase3`, `test-company-detail-edit`, `test-company-form` |
+| No button only shows a message | `test-no-fake-buttons` — parses every `on*` handler in `src/` with the TypeScript compiler and fails if its only calls are `toast`/`t`/`close`/`guard`. Self-test on the real pre-Round-4 fakes; on `main` it finds 39 (the B list), now 0. |
+| 5,000 companies | `test-performance` (D2, D4, D5 budgets), `test-large-registry` (real Companies page: 30 of 5,000 rows in the DOM, scrolling moves the window, card grid windowed, hidden-row regression) |
+| Translations | `i18n-audit --check`, rendered Arabic audit of every page |
+
+Also fixed while running the suite with the split dictionary: importing a file
+with Arabic headers / option labels while the interface is in English needs
+the Arabic dictionary — `parseImportFile` and the Import page now load it.
+
+Device checklist for the final manual pass (desktop + phone):
+`docs/DEVICE-CHECKLIST.md`.
+
+### Open items / honest notes
+
+- `GET/POST /api/sync` and `/api/profile` do not yet require a signed-in
+  session (every other data endpoint does). Records still only travel between
+  devices on the same network as the server, but anyone on that network could
+  read or write them. Recommendation: require a session (offline edits stay
+  queued until sign-in). Awaiting the user's decision.
+- Measurements above are from this sandbox (Node 22, jsdom); real-device
+  frame rates are part of the checklist.
+- Unused i18n keys left from removed features (`forms.changelog1-3`,
+  `fb.anonymous*`, `fb.approval*`, …) can be pruned later; they cost ~2 KB.

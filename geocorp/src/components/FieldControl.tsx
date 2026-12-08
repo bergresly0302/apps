@@ -18,7 +18,17 @@ import { optionDisplayLabel, optionPairs, withOption, type CustomFieldDef, type 
  * on the spot (persisted through `onAddOption`), which is the behaviour the
  * Add Company panel asks for.
  */
-export function FieldControl({
+/** Read-only fields (field editor → “Read-only”) render locked: every control inside is disabled. */
+export function FieldControl(props: Parameters<typeof FieldControlInner>[0]) {
+  if (!props.def.readOnly) return <FieldControlInner {...props} />
+  return (
+    <fieldset disabled className="field-readonly" title={(props.t ?? ((_k: string, f: string) => f))('fields.readOnlyTitle', 'Read-only field')}>
+      <FieldControlInner {...props} onAddOption={undefined} onRemoveOption={undefined} onManageOptions={undefined} />
+    </fieldset>
+  )
+}
+
+function FieldControlInner({
   def,
   value,
   onChange,
@@ -450,7 +460,7 @@ function LogoControl({
       )}
       <div className="logo-control__meta">
         <span className="t-sm">{logo?.src ? logo.name : t('photos.noLogo', 'No logo uploaded')}</span>
-        <span className="t-2xs t-subtle">{t('photos.deviceNote', 'Stored on this device and included in exports.')}</span>
+        <span className="t-2xs t-subtle">{t('photos.deviceNote', 'Stored on the GeoCorp server for every device, cached here for offline use, and included in exports.')}</span>
         <div className="row-2">
           <button type="button" className="btn btn--ghost btn--sm" onClick={() => fileRef.current?.click()} disabled={busy}>
             <Icon name="upload" size={13} />

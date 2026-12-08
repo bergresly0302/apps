@@ -1,0 +1,391 @@
+/**
+ * Record synchronization v2 — field-level, conflict-safe, automatic.
+ *
+ * What changed compared to the first sync design:
+ *  - Only the fields you actually edited are sent (not every company on every
+ *    save), so saving stays fast with thousands of records and photos.
+ *  - Device clocks no longer matter: the server assigns revisions, and each
+ *    edited field travels with `base` — the server revision this device had
+ *    seen when the edit started. If another device changed the same field to
+ *    a different value meanwhile, nothing is overwritten: the server keeps
+ *    its value and records a CONFLICT that every device shows on the
+ *    Synchronization page until someone chooses which value to keep.
+ *  - Edits to different fields of one record merge cleanly.
+ *  - A deletion cannot silently destroy an edit made elsewhere (and an edit
+ *    cannot silently resurrect a deleted record) — both become conflicts.
+ *
+ * The queue of unsent edits lives in localStorage, so changes made offline or
+ * just before the tab closed survive and are sent on the next start. Sending
+ * is retried automatically with growing pauses (2 s → 5 min) and immediately
+ * when the network or the tab comes back.
+ */
+import type { Company } from './types'
+import { getSyncRev } from './profileFile'
+import { sessionHeaders } from './auth'
+
+const DIRTY_KEY = 'geocorp.sync.dirty.v2'
+const CONFLICTS_KEY = 'geocorp.sync.conflicts.v1'
+const DEVICE_KEY = 'geocorp.device.v1'
+const HISTORY_KEY = 'geocorp.sync.history.v1'
+
+/** Fields describing the local copy — never sent as edits, never conflict. */
+export const LOCAL_ONLY_FIELDS = new Set(['id', 'syncState', 'updatedAt', 'recordVersion'])
+export const DELETED_FIELD = '__deleted__'
+
+export interface DirtyEntry {
+  /** Server revision this device had seen when the first unsent edit was made. */
+  base: number
+  /** Edited field → edit stamp (bumped on every edit; cleared only if unchanged since sending). */
+  fields: Record<string, number>
+  created?: boolean
+  deleted?: boolean
+}
+
+export interface SyncConflict {
+  id: string
+  companyId: string
+  field: string
+  localValue: unknown
+  serverValue: unknown
+  device: string
+  actor: string
+  createdAt: string
+  resolved: boolean
+  resolution: string | null
+}
+
+export interface SyncHistoryItem { at: string; kind: 'sent' | 'received' | 'conflict' | 'error' | 'resolved'; count: number; message?: string }
+
+/* ------------------------------- storage -------------------------------- */
+const readJson = <T,>(key: string, fallback: T): T => {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return fallback
+    const v = JSON.parse(raw) as T
+    return v ?? fallback
+  } catch {
+    return fallback
+  }
+}
+const writeJson = (key: string, value: unknown) => {
+  try { localStorage.setItem(key, JSON.stringify(value)) } catch { /* quota — kept in memory below */ }
+}
+
+let dirty: Record<string, DirtyEntry> = readJson(DIRTY_KEY, {})
+let conflicts: SyncConflict[] = readJson<SyncConflict[]>(CONFLICTS_KEY, []).filter((c) => c && !c.resolved)
+let history: SyncHistoryItem[] = readJson<SyncHistoryItem[]>(HISTORY_KEY, [])
+let stamp = 1
+const saveDirty = () => writeJson(DIRTY_KEY, dirty)
+
+/** First run of this engine on a browser that has records marked "pending":
+ *  queue them (all fields) so nothing typed before the upgrade is lost. */
+export function adoptLegacyPending(companies: Company[]): void {
+  try {
+    if (localStorage.getItem(DIRTY_KEY) !== null) return
+  } catch { return }
+  const base = getSyncRev()
+  for (const c of companies) {
+    if (c.syncState !== 'pending') continue
+    const fields: Record<string, number> = {}
+    for (const k of Object.keys(c)) if (!LOCAL_ONLY_FIELDS.has(k)) fields[k] = stamp++
+    dirty[c.id] = { base, fields }
+  }
+  saveDirty()
+}
+
+/** Queue whole records the server has never seen (first sync of a device / a new server). */
+export function queueWhole(companies: Company[]): number {
+  const base = getSyncRev()
+  let n = 0
+  for (const c of companies) {
+    if (dirty[c.id]) continue
+    const fields: Record<string, number> = {}
+    for (const k of Object.keys(c)) if (!LOCAL_ONLY_FIELDS.has(k)) fields[k] = stamp++
+    dirty[c.id] = { base, fields, created: true }
+    n++
+  }
+  if (n) { saveDirty(); setStatus({}) }
+  return n
+}
+
+export function deviceId(): string {
+  try {
+    let id = localStorage.getItem(DEVICE_KEY)
+    if (!id) {
+      id = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      localStorage.setItem(DEVICE_KEY, id)
+    }
+    return id
+  } catch {
+    return 'dev-memory'
+  }
+}
+
+/* ------------------------------- status --------------------------------- */
+export type SyncState = 'saved' | 'saving' | 'offline' | 'error' | 'local'
+export interface SyncStatus {
+  state: SyncState
+  pending: number
+  conflicts: number
+  error: string | null
+  lastSentAt: string | null
+  nextRetryAt: number | null
+}
+let status: SyncStatus = { state: 'saved', pending: Object.keys(dirty).length, conflicts: conflicts.length, error: null, lastSentAt: null, nextRetryAt: null }
+const listeners = new Set<() => void>()
+export const onSyncStatus = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
+export const getSyncStatus = (): SyncStatus => status
+const setStatus = (patch: Partial<SyncStatus>) => {
+  status = { ...status, ...patch, pending: Object.keys(dirty).length, conflicts: conflicts.length }
+  listeners.forEach((fn) => fn())
+}
+export const refreshSyncStatus = () => setStatus({})
+
+export const getHistory = (): SyncHistoryItem[] => history
+const note = (item: Omit<SyncHistoryItem, 'at'>) => {
+  history = [{ ...item, at: new Date().toISOString() }, ...history].slice(0, 40)
+  writeJson(HISTORY_KEY, history)
+}
+
+/* ---------------------------- dirty tracking ---------------------------- */
+const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+
+/** Record objects that came from the server (or were produced by a merge) — never re-marked as local edits. */
+export const remoteObjects = new WeakSet<object>()
+/** Ids removed because the SERVER deleted them — not local deletions. */
+export const remoteRemovals = new Set<string>()
+
+/**
+ * Compare two renders of the record list and queue what the user changed.
+ * Called from the store's persistence effect, so EVERY mutation path
+ * (edit, import, photos, archive, duplicate, delete, rollback) is covered.
+ */
+export function trackChanges(prev: Company[], next: Company[]): boolean {
+  if (prev === next) return false
+  const before = new Map(prev.map((c) => [c.id, c]))
+  const base = getSyncRev()
+  let touched = false
+  const seen = new Set<string>()
+  for (const c of next) {
+    seen.add(c.id)
+    const old = before.get(c.id)
+    if (old === c || remoteObjects.has(c)) continue
+    if (!old) {
+      const fields: Record<string, number> = {}
+      for (const k of Object.keys(c)) if (!LOCAL_ONLY_FIELDS.has(k)) fields[k] = stamp++
+      const existing = dirty[c.id]
+      dirty[c.id] = { base: existing?.base ?? base, fields: { ...existing?.fields, ...fields }, created: !existing || existing.created }
+      touched = true
+      continue
+    }
+    const keys = new Set([...Object.keys(old), ...Object.keys(c)])
+    let entry: DirtyEntry | undefined = dirty[c.id]
+    for (const k of keys) {
+      if (LOCAL_ONLY_FIELDS.has(k)) continue
+      const a = (old as unknown as Record<string, unknown>)[k]
+      const b = (c as unknown as Record<string, unknown>)[k]
+      if (same(a, b)) continue
+      if (!entry) entry = dirty[c.id] = { base, fields: {} }
+      entry.fields[k] = stamp++
+      touched = true
+    }
+  }
+  for (const [id] of before) {
+    if (seen.has(id)) continue
+    if (remoteRemovals.has(id)) { remoteRemovals.delete(id); delete dirty[id]; continue }
+    const existing = dirty[id]
+    if (existing?.created) delete dirty[id] /* never reached the server — nothing to delete there */
+    else dirty[id] = { base: existing?.base ?? base, fields: {}, deleted: true }
+    touched = true
+  }
+  if (touched) { saveDirty(); setStatus({}) }
+  return touched
+}
+
+export const dirtyIds = (): string[] => Object.keys(dirty)
+export const dirtyEntry = (id: string): DirtyEntry | undefined => dirty[id]
+export const pendingCount = () => Object.keys(dirty).length
+/** Forget queued edits (used by "clear this browser's data" and after a restore). */
+export function clearQueue(): void {
+  dirty = {}
+  conflicts = []
+  saveDirty()
+  writeJson(CONFLICTS_KEY, conflicts)
+  setStatus({})
+}
+
+/* ------------------------------ conflicts ------------------------------- */
+export const getConflicts = (): SyncConflict[] => conflicts
+export const conflictedIds = (): Set<string> => new Set(conflicts.map((c) => c.companyId))
+
+/** Apply conflict rows from the server (open ones are added/updated, resolved ones dropped). */
+export function applyServerConflicts(rows: SyncConflict[] | undefined): boolean {
+  if (!rows?.length) return false
+  const map = new Map(conflicts.map((c) => [c.id, c]))
+  let changed = false
+  for (const row of rows) {
+    if (row.resolved) { if (map.delete(row.id)) changed = true; continue }
+    const prev = map.get(row.id)
+    if (!prev || JSON.stringify(prev) !== JSON.stringify(row)) { map.set(row.id, row); changed = true }
+  }
+  if (changed) {
+    conflicts = [...map.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    writeJson(CONFLICTS_KEY, conflicts)
+    setStatus({})
+  }
+  return changed
+}
+
+export async function resolveConflictOnServer(id: string, keep: 'local' | 'server', actor: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(`/api/conflicts/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...sessionHeaders() },
+      body: JSON.stringify({ keep, device: deviceId(), actor }),
+    })
+    const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
+    if (!res.ok || !body.ok) return { ok: false, error: body.error ?? `HTTP ${res.status}` }
+    conflicts = conflicts.filter((c) => c.id !== id)
+    writeJson(CONFLICTS_KEY, conflicts)
+    note({ kind: 'resolved', count: 1 })
+    setStatus({})
+    return { ok: true }
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/* --------------------------------- merge -------------------------------- */
+export type PulledRecord = { data: Company | null; deleted: boolean; writeRev?: number }
+
+/**
+ * Merge server records into the local list: the server is authoritative for
+ * every field this device has NOT edited; unsent local edits stay on top
+ * (they are sent next and the server decides). Pure apart from marking the
+ * produced objects as remote.
+ */
+export function mergePulled(local: Company[], incoming: PulledRecord[]): { merged: Company[]; changed: boolean } {
+  if (!incoming.length) return { merged: local, changed: false }
+  const map = new Map(local.map((c) => [c.id, c]))
+  const order = local.map((c) => c.id)
+  const conflicted = conflictedIds()
+  let changed = false
+  for (const inc of incoming) {
+    const id = inc.data?.id
+    if (!id) continue
+    const current = map.get(id)
+    const entry = dirty[id]
+    if (inc.deleted) {
+      if (!current) continue
+      if (entry && !entry.deleted && Object.keys(entry.fields).length) continue /* our edit goes up; the server raises a conflict */
+      map.delete(id)
+      remoteRemovals.add(id)
+      delete dirty[id]
+      changed = true
+      continue
+    }
+    if (entry?.deleted) continue /* our deletion is queued */
+    let next: Company = { ...(inc.data as Company) }
+    if (current && entry) {
+      for (const field of Object.keys(entry.fields)) {
+        ;(next as unknown as Record<string, unknown>)[field] = (current as unknown as Record<string, unknown>)[field]
+      }
+      next.syncState = 'pending'
+    } else {
+      next.syncState = conflicted.has(id) ? 'conflict' : 'synced'
+    }
+    if (current && same({ ...current, syncState: undefined }, { ...next, syncState: undefined }) && current.syncState === next.syncState) continue
+    remoteObjects.add(next)
+    if (!current) order.push(id)
+    map.set(id, next)
+    changed = true
+  }
+  if (!changed) return { merged: local, changed: false }
+  saveDirty()
+  const merged = order.map((id) => map.get(id)).filter((c): c is Company => Boolean(c))
+  return { merged, changed: true }
+}
+
+/** Re-label records' syncState from the queue + conflicts (objects marked remote). */
+export function relabel(list: Company[]): Company[] {
+  const conflicted = conflictedIds()
+  let changed = false
+  const out = list.map((c) => {
+    const want: Company['syncState'] = dirty[c.id] ? 'pending' : conflicted.has(c.id) ? 'conflict' : 'synced'
+    if (c.syncState === want) return c
+    changed = true
+    const next = { ...c, syncState: want }
+    remoteObjects.add(next)
+    return next
+  })
+  return changed ? out : list
+}
+
+/* --------------------------------- push --------------------------------- */
+export type PushResultRow = { id: string; status: string; record: Company | null; deleted: boolean; writeRev: number; conflicts: SyncConflict[] }
+export type PushOutcome =
+  | { ok: true; sent: number; results: PushResultRow[]; rev: number }
+  | { ok: false; error: string; status?: number; offline?: boolean }
+
+const buildChanges = (companies: Company[]) => {
+  const byId = new Map(companies.map((c) => [c.id, c]))
+  const snapshot: Record<string, DirtyEntry> = JSON.parse(JSON.stringify(dirty))
+  const changes: Record<string, unknown>[] = []
+  for (const [id, entry] of Object.entries(snapshot)) {
+    if (entry.deleted) { changes.push({ id, base: entry.base, deleted: true }); continue }
+    const record = byId.get(id)
+    if (!record) { delete snapshot[id]; continue }
+    const data: Record<string, unknown> = { ...record }
+    delete data.syncState
+    changes.push({ id, base: entry.base, data, changed: Object.keys(entry.fields) })
+  }
+  return { changes, snapshot }
+}
+
+/** Send every queued edit. Clears exactly what was sent (later edits stay queued). */
+export async function pushQueued(companies: Company[], actor: string): Promise<PushOutcome> {
+  const { changes, snapshot } = buildChanges(companies)
+  if (!changes.length) return { ok: true, sent: 0, results: [], rev: getSyncRev() }
+  let res: Response
+  try {
+    res = await fetch('/api/sync', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...sessionHeaders() },
+      body: JSON.stringify({ device: deviceId(), actor, changes }),
+    })
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), offline: true }
+  }
+  const body = (await res.json().catch(() => null)) as { ok?: boolean; rev?: number; results?: PushResultRow[]; error?: string } | null
+  if (!res.ok || !body?.ok || !Array.isArray(body.results)) {
+    return { ok: false, status: res.status, error: body?.error ?? (res.status === 507 ? 'The server disk is full' : `HTTP ${res.status}`) }
+  }
+  /* Clear what was sent — but keep fields edited again while the request was in flight. */
+  for (const [id, sent] of Object.entries(snapshot)) {
+    const now = dirty[id]
+    if (!now) continue
+    if (sent.deleted) { if (now.deleted) delete dirty[id]; continue }
+    for (const [field, s] of Object.entries(sent.fields)) if (now.fields[field] === s) delete now.fields[field]
+    if (!Object.keys(now.fields).length && !now.deleted) delete dirty[id]
+    else now.created = false
+  }
+  saveDirty()
+  const newConflicts = body.results.flatMap((r) => r.conflicts ?? [])
+  if (newConflicts.length) { applyServerConflicts(newConflicts); note({ kind: 'conflict', count: newConflicts.length }) }
+  note({ kind: 'sent', count: changes.length })
+  setStatus({ lastSentAt: new Date().toISOString() })
+  return { ok: true, sent: changes.length, results: body.results, rev: body.rev ?? getSyncRev() }
+}
+
+/** Last-chance send while the page is closing (the queue stays; a repeat is harmless). */
+export function beaconQueued(companies: Company[], actor: string): void {
+  try {
+    const { changes } = buildChanges(companies)
+    if (!changes.length) return
+    navigator.sendBeacon?.('/api/sync', new Blob([JSON.stringify({ device: deviceId(), actor, changes })], { type: 'application/json' }))
+  } catch { /* best effort */ }
+}
+
+export const noteReceived = (count: number) => { if (count) note({ kind: 'received', count }) }
+export const noteError = (message: string) => note({ kind: 'error', count: 0, message })
+export const setSyncState = (state: SyncState, extra?: Partial<SyncStatus>) => setStatus({ state, ...extra })

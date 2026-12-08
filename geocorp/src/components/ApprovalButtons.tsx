@@ -16,12 +16,12 @@ export function ApprovalButtons({ accountId, name, size = 'sm' }: { accountId: s
   const toast = useToast()
   const [busy, setBusy] = useState(false)
 
-  const act = (decision: 'approve' | 'reject') => (e: React.MouseEvent) => {
+  const act = (decision: 'approve' | 'reject') => async (e: React.MouseEvent) => {
     e.stopPropagation()
     e.preventDefault()
     if (busy) return
     setBusy(true)
-    const result = reviewAccount(accountId, decision)
+    const result = await reviewAccount(accountId, decision)
     if (result.ok) {
       toast((decision === 'approve' ? t('users.approvedToast', '{name} approved — they can sign in now.') : t('users.rejectedToast', '{name} rejected — access was not granted.'))
         .replace('{name}', result.name ?? name), decision === 'approve' ? 'success' : 'info')
