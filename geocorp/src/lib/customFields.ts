@@ -12,7 +12,7 @@
  * the product are `builtin` — they can be renamed, reordered or hidden, but not
  * deleted, so no existing record silently loses a value.
  */
-import type { AttachedFile, Company } from './types'
+import type { AttachedFile, Company, StatusDef } from './types'
 
 export type CustomFieldType =
   | 'short_text' | 'long_text' | 'integer' | 'decimal' | 'currency' | 'percentage'
@@ -557,7 +557,7 @@ export function statusChoices(
   fallback: { id: string; name: string }[],
   t: (key: string, fallback?: string) => string,
 ): { id: string; label: string }[] {
-  const def = defs.find((d) => d.key === 'statusId' && !d.hidden)
+  const def = defs.find((d) => d.key === 'statusId')
   if (def?.options?.length) {
     const byLabel = def.optionValues ?? {}
     const seen = new Set<string>()
@@ -574,6 +574,18 @@ export function statusChoices(
     if (pairs.length) return pairs
   }
   return fallback.map((s) => ({ id: s.id, label: t(`status.${s.id}`, s.name) }))
+}
+
+/** Live status definitions for badges/charts/maps; field options are canonical. */
+export function liveStatusDefinitions(
+  defs: CustomFieldDef[],
+  fallback: StatusDef[],
+  t: (key: string, fallback?: string) => string,
+): StatusDef[] {
+  return statusChoices(defs, fallback, t).map(({ id, label }) => {
+    const current = fallback.find((status) => status.id === id)
+    return current ? { ...current, name: label } : { id, name: label, tone: 'neutral' }
+  })
 }
 
 /* ------------------------- Translated option labels -----------------------

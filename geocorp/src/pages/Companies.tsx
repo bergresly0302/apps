@@ -17,7 +17,7 @@ import { useT } from '../lib/i18n'
 import { categoryLabel } from '../lib/categoryLabels'
 import { money, relative } from '../lib/format'
 import { statuses } from '../lib/seed'
-import { statusChoices, selectOptionsFor } from '../lib/customFields'
+import { statusChoices, selectOptionsFor, readField, optionPairs, liveStatusDefinitions } from '../lib/customFields'
 import type { Company } from '../lib/types'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 
@@ -138,6 +138,7 @@ export function Companies() {
   const t = useT()
   const guard = useGuardedAction()
   const { companies, categories, fieldDefs, archiveCompany, restoreCompany, duplicateCompany, can } = useStore()
+  const liveStatuses = useMemo(() => liveStatusDefinitions(fieldDefs, statuses, t), [fieldDefs, t])
   const [params, setParams] = useSearchParams()
 
   const [q, setQ] = useState(params.get('q') ?? '')
@@ -146,6 +147,8 @@ export function Companies() {
   const [status, setStatus] = useState('all')
   const [importance, setImportance] = useState('all')
   const [type, setType] = useState('all')
+  const [createdBy, setCreatedBy] = useState('all')
+  const [propertyFilters, setPropertyFilters] = useState<Record<string, string>>({})
   /* ?health=low (Dashboard → Action required): records below 60/100. */
   const [lowHealth, setLowHealth] = useState(params.get('health') === 'low')
   const [sort, setSort] = useState<SortKey>('updatedAt')
@@ -200,10 +203,10 @@ export function Companies() {
       case 'location':
         return <td key={key} className="cell-meta t-muted t-truncate" style={{ maxWidth: 160 }} title={`${c.city}, ${c.country}`}>{c.city}, {c.country}</td>
       case 'statusId': {
-        const st = statuses.find((s) => s.id === c.statusId)
+        const st = liveStatuses.find((s) => s.id === c.statusId)
         return (
           <td key={key} className="cell-meta">
-            <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{t('status.' + st?.id, st?.name ?? '')}</Badge>
+            <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{st?.name ?? ''}</Badge>
           </td>
         )
       }
@@ -243,6 +246,29 @@ export function Companies() {
     }
   }, [params, setParams])
 
+  /* Live option definitions and record creator values power all property filters. */
+  const importanceOptions = useMemo(
+    () => selectOptionsFor(fieldDefs, 'importance') ?? [...new Set(companies.map((c) => c.importance).filter(Boolean))].sort(),
+    [fieldDefs, companies],
+  )
+  const typeOptions = useMemo(
+    () => selectOptionsFor(fieldDefs, 'type') ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
+    [fieldDefs, companies],
+  )
+  const creatorOptions = useMemo(() => [...new Set(companies.map((c) => c.createdBy?.trim()).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b)), [companies])
+  const dynamicChoiceDefs = useMemo(() => fieldDefs
+    .filter((def) => ['select', 'radio', 'multiselect', 'checkbox_group'].includes(def.type)
+      && !def.private && !def.hidden && !['categoryId', 'statusId', 'importance', 'type'].includes(def.key))
+    .map((def) => {
+      const known = optionPairs(def)
+      const observed = [...new Set(companies.flatMap((company) => {
+        const value = readField(company, def)
+        return (Array.isArray(value) ? value : [value]).filter((v) => v !== null && v !== undefined && String(v) !== '').map(String)
+      }))]
+      const options = known.length ? known : observed.map((value) => ({ value, label: value }))
+      return { def, options: [...options.filter((option) => !observed.length || observed.includes(option.value)), ...observed.filter((value) => !options.some((option) => option.value === value)).map((value) => ({ value, label: value }))] }
+    }), [fieldDefs, companies])
+
   const rows = useMemo(() => {
     const needle = debouncedQ.trim().toLowerCase()
     let out = companies.filter((c) => !c.archived)
@@ -258,6 +284,15 @@ export function Companies() {
     if (status !== 'all') out = out.filter((c) => c.statusId === status)
     if (importance !== 'all') out = out.filter((c) => c.importance === importance)
     if (type !== 'all') out = out.filter((c) => c.type === type)
+    if (createdBy !== 'all') out = out.filter((c) => (c.createdBy?.trim() ?? '') === createdBy)
+    for (const { def } of dynamicChoiceDefs) {
+      const selected = propertyFilters[def.id]
+      if (!selected) continue
+      out = out.filter((company) => {
+        const raw = readField(company, def)
+        return (Array.isArray(raw) ? raw : [raw]).some((value) => String(value) === selected)
+      })
+    }
     if (lowHealth) out = out.filter((c) => c.healthScore < 60)
     const factor = dir === 'asc' ? 1 : -1
     out = [...out].sort((a, b) => {
@@ -270,7 +305,7 @@ export function Companies() {
       }
     })
     return out
-  }, [companies, debouncedQ, cat, status, importance, type, lowHealth, sort, dir])
+  }, [companies, debouncedQ, cat, status, importance, type, createdBy, dynamicChoiceDefs, propertyFilters, lowHealth, sort, dir])
 
   const toggleSort = (key: SortKey) => {
     if (sort === key) setDir(dir === 'asc' ? 'desc' : 'asc')
@@ -282,25 +317,13 @@ export function Companies() {
   const tableWin = useWindowedList(rows, { estimate: 64 })
   const gridWin = useWindowedList(rows, { estimate: 170 })
   const allSelected = rows.length > 0 && selected.length === rows.length
-  /* Property filters read the LIVE field definitions — editing an option list
-     in the field editor updates this filter (and every other screen) at once. */
-  const importanceOptions = useMemo(
-    () => selectOptionsFor(fieldDefs, 'importance')
-      ?? [...new Set(companies.map((c) => c.importance).filter(Boolean))].sort(),
-    [fieldDefs, companies],
-  )
-  const typeOptions = useMemo(
-    () => selectOptionsFor(fieldDefs, 'type')
-      ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
-    [fieldDefs, companies],
-  )
-  const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all' || lowHealth
+  const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all' || createdBy !== 'all' || lowHealth || Object.values(propertyFilters).some(Boolean)
 
   const dropHealth = () => {
     setLowHealth(false)
     if (params.has('health')) { params.delete('health'); setParams(params, { replace: true }) }
   }
-  const clearFilters = () => { setQ(''); setCat('all'); setStatus('all'); setImportance('all'); setType('all'); dropHealth() }
+  const clearFilters = () => { setQ(''); setCat('all'); setStatus('all'); setImportance('all'); setType('all'); setCreatedBy('all'); setPropertyFilters({}); dropHealth() }
 
   const [bulkArchiveOpen, setBulkArchiveOpen] = useState(false)
   const bulkArchive = () => {
@@ -370,6 +393,16 @@ export function Companies() {
             <option value="all">{t('filter.allType', 'All types')}</option>
             {typeOptions.map((v) => <option key={v} value={v}>{t(`type.${v}`, v)}</option>)}
           </select>
+          <select className="select select--sm" value={createdBy} onChange={(e) => setCreatedBy(e.target.value)} aria-label={t('list.createdByFilter', 'Created by')} style={{ width: 'auto' }}>
+            <option value="all">{t('list.allCreators', 'All creators')}</option>
+            {creatorOptions.map((name) => <option key={name} value={name}>{name}</option>)}
+          </select>
+          {dynamicChoiceDefs.map(({ def, options }) => (
+            <select key={def.id} className="select select--sm" value={propertyFilters[def.id] ?? 'all'} onChange={(e) => setPropertyFilters((prev) => ({ ...prev, [def.id]: e.target.value === 'all' ? '' : e.target.value }))} aria-label={def.label} style={{ width: 'auto' }}>
+              <option value="all">{def.label}</option>
+              {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          ))}
           {lowHealth && (
             <Button size="sm" variant="secondary" iconRight="x" onClick={dropHealth} aria-label={t('list.lowHealthClear', 'Remove filter: health below 60')}>
               {t('list.lowHealth', 'Health below 60')}
@@ -610,14 +643,14 @@ export function Companies() {
             {gridWin.padTop > 0 && <div aria-hidden="true" className="win-spacer" style={{ height: gridWin.padTop, gridColumn: '1 / -1' }} />}
             {gridWin.visible.map((c) => {
               const category = categories.find((x) => x.id === c.categoryId)
-              const st = statuses.find((s) => s.id === c.statusId)
+              const st = liveStatuses.find((s) => s.id === c.statusId)
               return (
                 <button key={c.id} data-row className="company-card" onClick={() => navigate(`/companies/${c.id}`)}>
                   <div className="row-between" style={{ marginBottom: 10 }}>
                     <span className="company-card__mark" style={{ background: `color-mix(in oklab, ${category?.color} 18%, transparent)`, color: category?.color }}>
                       <Icon name={category?.icon as 'building'} size={15} />
                     </span>
-                    <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{t('status.' + st?.id, st?.name ?? '')}</Badge>
+                    <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{st?.name ?? ''}</Badge>
                   </div>
                   <div className="t-sm" style={{ fontWeight: 600, color: 'var(--fg)' }}>{c.name}</div>
                   <div className="t-xs t-subtle mt-1">{c.city}, {c.country}</div>

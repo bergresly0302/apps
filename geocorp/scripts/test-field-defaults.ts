@@ -7,6 +7,8 @@ import {
   defaultFromDef,
   defaultToStored,
   makeField,
+  liveStatusDefinitions,
+  statusChoices,
   type FieldDraft,
 } from '../src/lib/customFields'
 
@@ -52,4 +54,17 @@ ok('makeField keeps a valid choice default and drops an invalid one', () => {
   assert.equal(dropped.defaultValue, undefined)
 })
 
-console.log(`\nPASS field defaults: ${passed} checks`)
+ok('renamed configured statuses preserve ids and surface live labels across consumers', () => {
+  const defs = [{
+    id: 'status-field', key: 'statusId', label: 'Status', type: 'select' as const, target: 'company' as const,
+    options: ['In progress', 'On hold'], optionValues: { 'In progress': 'active', 'On hold': 'paused' }, required: false,
+  }]
+  const choices = statusChoices(defs, [{ id: 'active', name: 'Active' }, { id: 'paused', name: 'Paused' }], (_key, fallback) => fallback ?? '')
+  assert.deepEqual(choices, [{ id: 'active', label: 'In progress' }, { id: 'paused', label: 'On hold' }])
+  assert.deepEqual(liveStatusDefinitions(defs, [{ id: 'active', name: 'Active', tone: 'success' }], (_key, fallback) => fallback ?? ''), [
+    { id: 'active', name: 'In progress', tone: 'success' },
+    { id: 'paused', name: 'On hold', tone: 'neutral' },
+  ])
+})
+
+console.log(`\nPASS field defaults and live taxonomy: ${passed} checks`)

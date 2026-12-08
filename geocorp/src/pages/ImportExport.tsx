@@ -255,6 +255,7 @@ export function ImportExport() {
   const [attrImportance, setAttrImportance] = useState<string[]>([])
   const [attrTypes, setAttrTypes] = useState<string[]>([])
   const [attrStatuses, setAttrStatuses] = useState<string[]>([])
+  const [attrCreators, setAttrCreators] = useState<string[]>([])
   const [dynamicFilters, setDynamicFilters] = useState<Record<string, string[]>>({})
 
   /* Property filters follow the live field definitions (order included). */
@@ -268,6 +269,7 @@ export function ImportExport() {
       ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
     [fieldDefs, companies],
   )
+  const creatorOptions = useMemo(() => [...new Set(companies.map((company) => company.createdBy?.trim()).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b)), [companies])
   /* Choice fields added later become filters automatically. Core taxonomy fields
      retain their curated filter groups above to avoid duplicate controls. */
   const dynamicChoiceDefs = useMemo(() => fieldDefs
@@ -284,11 +286,11 @@ export function ImportExport() {
     }), [fieldDefs, companies])
   const filtersActive =
     timeFilter !== 'all' || fromDate !== '' || toDate !== ''
-    || attrCategories.length > 0 || attrImportance.length > 0 || attrTypes.length > 0 || attrStatuses.length > 0
+    || attrCategories.length > 0 || attrImportance.length > 0 || attrTypes.length > 0 || attrStatuses.length > 0 || attrCreators.length > 0
     || dynamicChoiceDefs.some(({ def }) => (dynamicFilters[def.id] ?? []).length > 0)
   const clearExportFilters = () => {
     setTimeFilter('all'); setFromDate(''); setToDate('')
-    setAttrCategories([]); setAttrImportance([]); setAttrTypes([]); setAttrStatuses([]); setDynamicFilters({})
+    setAttrCategories([]); setAttrImportance([]); setAttrTypes([]); setAttrStatuses([]); setAttrCreators([]); setDynamicFilters({})
   }
   const filteredRows = useMemo(() => {
     const now = new Date()
@@ -314,6 +316,7 @@ export function ImportExport() {
       if (attrImportance.length && !attrImportance.includes(c.importance)) return false
       if (attrTypes.length && !attrTypes.includes(c.type)) return false
       if (attrStatuses.length && !attrStatuses.includes(c.statusId)) return false
+      if (attrCreators.length && !attrCreators.includes(c.createdBy?.trim() ?? '')) return false
       for (const { def } of dynamicChoiceDefs) {
         const selected = dynamicFilters[def.id] ?? []
         if (!selected.length) continue
@@ -323,7 +326,7 @@ export function ImportExport() {
       }
       return true
     })
-  }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses, dynamicChoiceDefs, dynamicFilters])
+  }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses, attrCreators, dynamicChoiceDefs, dynamicFilters])
 
   /* ------------------------------ Import pipeline --------------------------- */
   const loadFile = async (file: File) => {
@@ -449,7 +452,7 @@ export function ImportExport() {
     let updated = 0
     try {
     const resolveCategory = makeCategoryResolver(categories.length ? categories : seedCategories)
-    const resolveStatus = makeStatusResolver(seedStatuses)
+    const resolveStatus = makeStatusResolver(statusChoices(fieldDefs, seedStatuses, t).map((status) => ({ id: status.id, name: status.label })))
     for (const { record } of validRows) {
       const refId = (record.id ?? '').trim()
       const existing = (refId ? companies.find((c) => c.id === refId) : undefined)
@@ -650,7 +653,7 @@ export function ImportExport() {
     }
     setExporting(true)
     try {
-      const { blob, filename } = await buildExport(scopeRows, options, fieldDefs)
+      const { blob, filename } = await buildExport(scopeRows, options, fieldDefs, categories)
       downloadBlob(blob, filename)
       setRecent((prev) => [
         {
@@ -1067,6 +1070,12 @@ export function ImportExport() {
                         options={statusChoices(fieldDefs, seedStatuses, t).map((st) => ({ value: st.id, label: st.label }))}
                         selected={attrStatuses}
                         onToggle={(v) => setAttrStatuses((prev) => toggleValue(prev, v))}
+                      />
+                      <ChipGroup
+                        label={t('io.attrCreator', 'Created by')}
+                        options={creatorOptions.map((name) => ({ value: name, label: name }))}
+                        selected={attrCreators}
+                        onToggle={(value) => setAttrCreators((prev) => toggleValue(prev, value))}
                       />
                       {dynamicChoiceDefs.map(({ def, options }) => (
                         <ChipGroup

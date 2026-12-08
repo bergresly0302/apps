@@ -17,6 +17,7 @@ const verify = async (blob: Blob, officePart: string, imagePart: string) => {
   assert(xml.includes('Acme &amp; Co'), 'company values are escaped and included')
   assert(xml.includes('Northwind'), 'all selected records are included')
   assert(xml.includes('r:embed'), 'primary image reference is embedded')
+  if (officePart === 'word/document.xml') assert(document.includes('w:type="page"'), 'Word uses a separate company profile page like PowerPoint uses a slide')
   assert(archive.has(imagePart), 'primary image bytes are packaged')
 }
 

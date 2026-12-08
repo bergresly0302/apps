@@ -40,6 +40,8 @@ const CATEGORY_IDS = new Set(TAXONOMY_CATEGORIES.map((c) => c.id))
 export const registerCategoryId = (id: string) => { CATEGORY_IDS.add(id) }
 export const unregisterCategoryId = (id: string) => { CATEGORY_IDS.delete(id) }
 const STATUS_IDS = new Set(TAXONOMY_STATUSES.map((s) => s.id))
+/** User-configured status options register their stable IDs before records normalize. */
+export const registerStatusId = (id: string) => { if (typeof id === 'string' && id) STATUS_IDS.add(id) }
 /** Category/status ids are closed taxonomies — anything else falls back safely. */
 const taxonomyId = (value: unknown, ids: Set<string>, fallback: string): string =>
   typeof value === 'string' && ids.has(value) ? value : fallback

@@ -15,6 +15,7 @@ import { useDevicePrefs, setDevicePrefs } from '../lib/devicePrefs'
 import { downloadTable } from '../lib/recordActions'
 import { ExportMenu } from '../components/ExportMenu'
 import { growthSeries } from '../lib/dashboardStats'
+import { liveStatusDefinitions } from '../lib/customFields'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { useT, currentLang } from '../lib/i18n'
 import { localizeMessage } from '../lib/messages'
@@ -34,7 +35,8 @@ export function Dashboard() {
   const navigate = useNavigate()
   const toast = useToast()
   const guard = useGuardedAction()
-  const { companies, categories, online, pendingCount, conflictCount, conflicts, lastSyncAt, syncNow, syncing, audit, can } = useStore()
+  const { companies, categories, fieldDefs, online, pendingCount, conflictCount, conflicts, lastSyncAt, syncNow, syncing, audit, can } = useStore()
+  const liveStatuses = useMemo(() => liveStatusDefinitions(fieldDefs, statuses, t), [fieldDefs, t])
   const devicePrefs = useDevicePrefs()
   const [range, setRange] = useState<'30d' | '90d' | '12m'>('90d')
   const [selected, setSelected] = useState<string | null>(null)
@@ -42,14 +44,14 @@ export function Dashboard() {
 
   const active = companies.filter((c) => !c.archived)
   const stats = useMemo(() => {
-    const byStatus = statuses.map((s) => ({
+    const byStatus = liveStatuses.map((s) => ({
       ...s, count: active.filter((c) => c.statusId === s.id).length,
     }))
     const revenue = active.reduce((s, c) => s + c.revenue, 0)
     const employees = active.reduce((s, c) => s + c.employees, 0)
     const avgHealth = Math.round(active.reduce((s, c) => s + c.healthScore, 0) / (active.length || 1))
     return { byStatus, revenue, employees, avgHealth }
-  }, [active])
+  }, [active, liveStatuses])
 
   /* Live distribution of the classification fields — explanatory charts for each */
   const importanceRows = useMemo(() => {
@@ -87,7 +89,7 @@ export function Dashboard() {
     () => stats.byStatus.map((s, i) => ({
       key: s.id,
       value: s.count,
-      label: t(`status.${s.id}`, s.name),
+      label: s.name,
       color: ['#34d399', '#fbbf24', '#38bdf8', '#64748b', '#f87171'][i % 5],
     })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -211,7 +213,7 @@ export function Dashboard() {
                 layer={activeLayer}
                 companies={mapMode === 'markers' ? active : active.filter((c) => c.statusId === 'active')}
                 categories={categories}
-                statuses={statuses}
+                statuses={liveStatuses}
                 selectedId={selected}
                 onSelect={setSelected}
                 labels={false}
@@ -222,7 +224,7 @@ export function Dashboard() {
               <WorldMap
                 companies={mapMode === 'markers' ? active : active.filter((c) => c.statusId === 'active')}
                 categories={categories}
-                statuses={statuses}
+                statuses={liveStatuses}
                 selectedId={selected}
                 onSelect={setSelected}
                 labels={false}
@@ -373,7 +375,7 @@ export function Dashboard() {
               <tbody>
                 {recent.map((c) => {
                   const cat = categories.find((x) => x.id === c.categoryId)
-                  const st = statuses.find((s) => s.id === c.statusId)
+                  const st = liveStatuses.find((s) => s.id === c.statusId)
                   return (
                     <tr key={c.id} className="is-clickable" onClick={() => navigate(`/companies/${c.id}`)}>
                       <td>
@@ -384,7 +386,7 @@ export function Dashboard() {
                       </td>
                       <td className="t-muted">{c.city}, {c.country}</td>
                       <td>
-                        <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{t('status.' + (st?.id ?? ''), st?.name ?? '')}</Badge>
+                        <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{st?.name ?? ''}</Badge>
                       </td>
                       <td className="num"><HealthRing score={c.healthScore} size={30} /></td>
                       <td className="t-muted t-xs">{relative(c.updatedAt)}</td>

@@ -110,7 +110,7 @@ export function MapPopup({
           <div className="map-popup__name">{company.name}</div>
           <div className="row" style={{ gap: 5, marginTop: 4, flexWrap: 'wrap' }}>
             <span className="badge badge--accent" style={{ fontSize: 10 }}>{category?.name}</span>
-            {status && <span className="badge badge--neutral" style={{ fontSize: 10 }}>{t('status.' + status.id, status.name)}</span>}
+            {status && <span className="badge badge--neutral" style={{ fontSize: 10 }}>{status.name}</span>}
           </div>
         </div>
       </header>

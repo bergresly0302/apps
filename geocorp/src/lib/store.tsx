@@ -11,7 +11,7 @@ import {
 import type { AttachedFile, Category, Company, FormDef } from './types'
 import { companies as seedCompanies, seedForm, categories as TAXONOMY_CATEGORIES, statuses as TAXONOMY_STATUSES } from './seed'
 import { useToast } from '../components/ui/primitives'
-import { normalizeCompany, registerCategoryId, unregisterCategoryId } from './normalize'
+import { normalizeCompany, registerCategoryId, unregisterCategoryId, registerStatusId } from './normalize'
 import { markCategoryCustomized, unmarkCategoryCustomized } from './categoryLabels'
 import {
   SEED_FIELD_DEFS,
@@ -22,6 +22,7 @@ import {
   makeField,
   withOption,
   withoutOption,
+  optionPairs,
 } from './customFields'
 import {
   DEFAULT_ACTOR,
@@ -283,15 +284,24 @@ function withExtraBuiltins(defs: CustomFieldDef[]): CustomFieldDef[] {
   return out
 }
 
+function registerConfiguredStatusIds(defs: CustomFieldDef[]) {
+  for (const def of defs) {
+    if (def.key !== 'statusId') continue
+    optionPairs(def).forEach((pair) => registerStatusId(pair.value))
+    Object.values(def.optionValues ?? {}).forEach(registerStatusId)
+  }
+  return defs
+}
+
 function readFields(): CustomFieldDef[] {
   try {
     const raw = localStorage.getItem(FIELD_KEY)
-    if (!raw) return SEED_FIELD_DEFS
+    if (!raw) return registerConfiguredStatusIds(SEED_FIELD_DEFS)
     const parsed = JSON.parse(raw) as CustomFieldDef[]
-    if (!Array.isArray(parsed) || !parsed.length) return SEED_FIELD_DEFS
-    return withExtraBuiltins(parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string'))
+    if (!Array.isArray(parsed) || !parsed.length) return registerConfiguredStatusIds(SEED_FIELD_DEFS)
+    return registerConfiguredStatusIds(withExtraBuiltins(parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string')))
   } catch {
-    return SEED_FIELD_DEFS
+    return registerConfiguredStatusIds(SEED_FIELD_DEFS)
   }
 }
 
@@ -427,6 +437,8 @@ interface Store {
   fieldDefs: CustomFieldDef[]
   addField: (draft: FieldDraft) => CustomFieldDef
   updateField: (id: string, patch: Partial<CustomFieldDef>) => void
+  /** Rename configured choice labels, preserving stable status IDs and migrating record values. */
+  updateFieldOptions: (id: string, options: string[], renames: Record<string, string>) => void
   removeField: (id: string) => void
   reorderField: (id: string, delta: number) => void
   addOption: (fieldId: string, option: string) => void
@@ -559,12 +571,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* Categories register themselves with the normalize registry inside readCategories,
      and MUST run before the records are normalised below. */
   const [categoryList, setCategoryList] = useState<Category[]>(readCategories)
+  const [fieldDefs, setFieldDefs] = useState<CustomFieldDef[]>(readFields)
   const persisted = useRef(readData()).current
   const [companies, setCompanies] = useState<Company[]>(
     () => (persisted?.companies ?? seedCompanies).map((c, i) => normalizeCompany(c, c?.id ?? `c-seed-${i}`)),
   )
   const [form, setForm] = useState<FormDef>(persisted?.form ?? seedForm)
-  const [fieldDefs, setFieldDefs] = useState<CustomFieldDef[]>(readFields)
   const companiesRef = useRef<Company[]>(companies)
   useEffect(() => { companiesRef.current = companies }, [companies])
   const schedulePushRef = useRef<(delay?: number) => void>(() => undefined)
@@ -734,6 +746,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [companies, form])
 
   useEffect(() => {
+    registerConfiguredStatusIds(fieldDefs)
     const json = JSON.stringify(fieldDefs)
     try {
       localStorage.setItem(FIELD_KEY, json)
@@ -853,16 +866,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const updateCompany = useCallback((id: string, patch: Partial<Company>) => {
+    const configuredStatus = fieldDefs.find((def) => def.key === 'statusId')
+    const allowedStatuses = new Set(STATUS_IDS)
+    if (configuredStatus) optionPairs(configuredStatus).forEach((pair) => allowedStatuses.add(pair.value))
     setCompanies((prev) =>
       prev.map((c) => {
         if (c.id !== id) return c
         const next = { ...c, ...patch }
         if (patch.categoryId !== undefined && !knownCategoryIds.has(patch.categoryId)) next.categoryId = c.categoryId
-        if (patch.statusId !== undefined && !STATUS_IDS.has(patch.statusId)) next.statusId = c.statusId
+        if (patch.statusId !== undefined && !allowedStatuses.has(patch.statusId)) next.statusId = c.statusId
         return { ...next, updatedAt: new Date().toISOString(), syncState: 'pending' }
       }),
     )
-  }, [knownCategoryIds])
+  }, [knownCategoryIds, fieldDefs])
 
   const pushNotification = useCallback((draft: { title: string; body: string; action?: NotificationAction; audience?: 'admin' }) => {
     const item: NotificationItem = { id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: new Date().toISOString(), read: false, ...draft }
@@ -1103,6 +1119,50 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setFieldDefs((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch, id: d.id, builtin: d.builtin } : d)))
   }, [])
 
+  const updateFieldOptions = useCallback((id: string, options: string[], renames: Record<string, string>) => {
+    const currentDef = fieldDefs.find((def) => def.id === id)
+    if (!currentDef) return
+    const optionValues = { ...(currentDef.optionValues ?? {}) }
+    if (currentDef.key === 'statusId') {
+      for (const [previous, next] of Object.entries(renames)) {
+        const stableId = currentDef.optionValues?.[previous]
+        if (stableId) optionValues[next] = stableId
+      }
+      const used = new Set([...STATUS_IDS, ...Object.values(optionValues)])
+      for (const label of options) {
+        if (optionValues[label]) continue
+        const base = label.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-') || 'status'
+        let candidate = base
+        let suffix = 2
+        while (used.has(candidate)) candidate = `${base}-${suffix++}`
+        optionValues[label] = candidate
+        used.add(candidate)
+      }
+      Object.values(optionValues).forEach(registerStatusId)
+    }
+    setFieldDefs((prev) => prev.map((def) => def.id === id ? {
+      ...def,
+      options,
+      optionValues: Object.keys(optionValues).length ? optionValues : undefined,
+    } : def))
+    if (currentDef.key === 'statusId' || !Object.keys(renames).length) return
+    setCompanies((prev) => prev.map((company) => {
+      let value: unknown
+      if (currentDef.target === 'custom') {
+        value = company.customFields[currentDef.key]
+      } else {
+        value = company[currentDef.target]
+      }
+      const renameValue = (item: unknown) => typeof item === 'string' && renames[item] ? renames[item] : item
+      const nextValue = Array.isArray(value) ? value.map(renameValue) : renameValue(value)
+      if (JSON.stringify(nextValue) === JSON.stringify(value)) return company
+      const patch = currentDef.target === 'custom'
+        ? { customFields: { ...company.customFields, [currentDef.key]: nextValue as Company['customFields'][string] } }
+        : { [currentDef.target]: nextValue }
+      return { ...company, ...patch, updatedAt: new Date().toISOString(), syncState: 'pending' }
+    }))
+  }, [fieldDefs])
+
   /**
    * Removing a field drops its definition, so it stops appearing on company
    * forms — but values already saved on records are kept, so nothing a user
@@ -1136,6 +1196,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const replaceFieldDefs = useCallback((defs: CustomFieldDef[]) => {
     /* Preserve identity of untouched defs implicitly via JSON-serialized draft;
        wholesale replace is what makes "Discard to saved" deterministic. */
+    registerConfiguredStatusIds(defs)
     setFieldDefs(defs.map((d) => ({ ...d })))
   }, [])
 
@@ -1703,6 +1764,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       fieldDefs,
       addField,
       updateField,
+      updateFieldOptions,
       removeField,
       reorderField,
       addOption,
@@ -1736,7 +1798,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }),
     [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
       archiveCompany, restoreCompany, deleteCompany, duplicateCompany, reinstateCompanies, hasSampleData, deleteSampleData, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
-      addField, updateField, removeField, reorderField, addOption, removeOption, setFieldHidden,
+      addField, updateField, updateFieldOptions, removeField, reorderField, addOption, removeOption, setFieldHidden,
       replaceFieldDefs, restoreDefaultFieldDefs,
       setTheme, toggleTheme, setSidebarCollapsed, setDensity, setFormLayout, setAppearance, setUiOverride, resetUiOverride, resetUiOverrides, setFormSections, resetFormSections, prefs.nav, setNav, resetNav, visibleNotifications, markAllRead, pushNotification, pendingUsers, reviewAccount, syncNow,
       actor, applyActor, signOut, switchRole, roles, setRolePermissions, permissions, canManageAccounts, viewAccount,

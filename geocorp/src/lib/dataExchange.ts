@@ -5,11 +5,14 @@
  * appears in CSV, XLSX, JSON, GeoJSON, KML and the import mapper without any
  * other change — the same principle the details panel uses for custom fields.
  */
-import type { AttachedFile, Company } from './types'
+import type { AttachedFile, Category, Company } from './types'
 import { toCsv, parseCsv, toXlsx, parseXlsx } from './spreadsheet'
 import { createZip, readZip, entryToDataUrl } from './zip'
 import { formatFieldValue, optionPairs, readField, type CustomFieldDef } from './customFields'
 import { loadLanguage, currentLang, translate } from './i18n'
+import { categoryLabel } from './categoryLabels'
+import { statuses as seedStatuses } from './seed'
+import { statusChoices } from './customFields'
 import { toDocx, toPptx } from './officeExport'
 
 export type ExportFormat = 'csv' | 'xlsx' | 'json' | 'geojson' | 'kml' | 'kmz' | 'docx' | 'pptx' | 'zip'
@@ -91,8 +94,16 @@ export interface FieldDef {
   read: (c: Company) => string | number | null
 }
 
-const categoryName = (c: Company) => tx(`cat.${c.categoryId}`, c.categoryId)
-const statusName = (c: Company) => tx(`status.${c.statusId}`, c.statusId)
+const categoryName = (c: Company, categories: Category[] = []) => {
+  const category = categories.find((item) => item.id === c.categoryId)
+  return category ? categoryLabel((key, fallback) => tx(key, fallback ?? key), category) : tx(`cat.${c.categoryId}`, c.categoryId)
+}
+const statusName = (c: Company, defs: CustomFieldDef[] = []) =>
+  statusChoices(defs, seedStatuses, (key, fallback) => tx(key, fallback ?? key)).find((option) => option.id === c.statusId)?.label ?? tx(`status.${c.statusId}`, c.statusId)
+const exportValue = (field: FieldDef, company: Company, defs: CustomFieldDef[] = [], categories: Category[] = []) =>
+  field.key === 'categoryId' ? categoryName(company, categories)
+    : field.key === 'statusId' ? statusName(company, defs)
+      : field.read(company)
 /* The one main image of the record: explicit choice, else the first photo. */
 export const resolvePrimaryPhotoId = (c: Pick<Company, 'photos' | 'primaryPhotoId'>): string | null =>
   (c.primaryPhotoId && c.photos.some((p) => p.id === c.primaryPhotoId) ? c.primaryPhotoId : c.photos[0]?.id) ?? null
@@ -186,7 +197,7 @@ const plainValue = (v: unknown): string => {
   return String(v)
 }
 
-function tableRows(companies: Company[], options: ExportOptions, defs: CustomFieldDef[] = [], imagePlan?: ImagePlan) {
+function tableRows(companies: Company[], options: ExportOptions, defs: CustomFieldDef[] = [], imagePlan?: ImagePlan, categories: Category[] = []) {
   const fields = EXPORT_FIELDS.filter((f) => options.fields.includes(f.key))
   /* cf-photos is a rendering pseudo-field: the gallery lives on c.photos, not in
      customFields, so a column for it would be an empty "—" on every row. */
@@ -213,7 +224,7 @@ function tableRows(companies: Company[], options: ExportOptions, defs: CustomFie
   const rows: (string | number | null)[][] = [
     uniqueHeader,
     ...companies.map((c) => [
-      ...fields.map((f) => f.read(c)),
+      ...fields.map((f) => exportValue(f, c, defs, categories)),
       ...(options.includeCustomFields
         ? [Object.entries(c.customFields)
             .filter(([k]) => !defs.find((d) => d.target === 'custom' && d.key === k)?.private)
@@ -229,10 +240,10 @@ function tableRows(companies: Company[], options: ExportOptions, defs: CustomFie
   return { fields, rows }
 }
 
-function recordObject(c: Company, options: ExportOptions, defs: CustomFieldDef[] = []) {
+function recordObject(c: Company, options: ExportOptions, defs: CustomFieldDef[] = [], categories: Category[] = []) {
   const fields = EXPORT_FIELDS.filter((f) => options.fields.includes(f.key))
   const out: Record<string, unknown> = {}
-  for (const f of fields) out[f.key] = f.read(c)
+  for (const f of fields) out[f.key] = exportValue(f, c, defs, categories)
   if (options.includeCustomFields) {
     /* Private values are dropped rather than masked, so nothing leaks. */
     const safe: Record<string, unknown> = {}
@@ -252,7 +263,7 @@ function recordObject(c: Company, options: ExportOptions, defs: CustomFieldDef[]
   return out
 }
 
-export function toGeoJson(companies: Company[], options: ExportOptions, defs: CustomFieldDef[] = []): string {
+export function toGeoJson(companies: Company[], options: ExportOptions, defs: CustomFieldDef[] = [], categories: Category[] = []): string {
   return JSON.stringify(
     {
       type: 'FeatureCollection',
@@ -264,7 +275,7 @@ export function toGeoJson(companies: Company[], options: ExportOptions, defs: Cu
           c.lat !== null && c.lng !== null
             ? { type: 'Point', coordinates: [c.lng, c.lat] }
             : null,
-        properties: recordObject(c, options, defs),
+        properties: recordObject(c, options, defs, categories),
       })),
     },
     null,
@@ -282,6 +293,7 @@ export function toKml(
   defs: CustomFieldDef[] = [],
   /** Relative image paths per record id, written into KMZ archives (and read by Google Earth). */
   imageRefs?: Record<string, { path: string; caption?: string }[]>,
+  categories: Category[] = [],
 ): string {
   const located = companies.filter((c) => c.lat !== null && c.lng !== null)
   const unlocated = companies.filter((c) => c.lat === null || c.lng === null)
@@ -300,7 +312,7 @@ ${options.includePhotos && c.photos.length ? `${tx('export.photosCount', 'Photos
       <description>${description(c)}</description>
       <ExtendedData>
 ${EXPORT_FIELDS.filter((f) => options.fields.includes(f.key))
-  .map((f) => `        <Data name="${xml(colLabel(f.key, f.label))}"><value>${xml(String(f.read(c) ?? ''))}</value></Data>`)
+  .map((f) => `        <Data name="${xml(colLabel(f.key, f.label))}"><value>${xml(String(exportValue(f, c, defs, categories) ?? ''))}</value></Data>`)
   .join('\n')}
       </ExtendedData>
       <Point><coordinates>${c.lng},${c.lat},0</coordinates></Point>
@@ -551,13 +563,15 @@ export async function buildExport(
   options: ExportOptions,
   /** Field definitions, so custom columns carry the user's own labels. */
   defs: CustomFieldDef[] = [],
+  /** Live taxonomy labels; category names in exports track the shared registry. */
+  categories: Category[] = [],
 ): Promise<{ blob: Blob; filename: string }> {
   const stamp = new Date().toISOString().slice(0, 10)
   const base = `geocorp-companies-${stamp}`
   const encoder = new TextEncoder()
   const lang = currentLang()
   const jsonPayload = () => JSON.stringify(
-    { exportedAt: new Date().toISOString(), count: companies.length, companies: companies.map((c) => recordObject(c, options, defs)) },
+    { exportedAt: new Date().toISOString(), count: companies.length, companies: companies.map((c) => recordObject(c, options, defs, categories)) },
     null, 2,
   )
 
@@ -569,7 +583,7 @@ export async function buildExport(
     ? await planImages(companies, 'images', options.imageNaming, defs)
     : { entries: [], refs: {} as Record<string, { path: string; caption?: string; primary?: boolean }[]>, logoPaths: {}, totalImages: 0 }
 
-  const { rows } = tableRows(companies, options, defs, imagePlan)
+  const { rows } = tableRows(companies, options, defs, imagePlan, categories)
   /* Office reports are native editable files, generated from the same filtered rows
      and selected field catalogue as CSV/XLSX/JSON/GIS exports. The primary company
      image is embedded in each report when photo export is enabled. */
@@ -592,8 +606,8 @@ export async function buildExport(
   const jsonText = jsonPayload()
   /* BOM so Excel detects UTF-8 (Arabic headers open correctly). */
   const csvText = '\ufeff' + toCsv(rows)
-  const geojsonText = toGeoJson(companies, options, defs)
-  const kmlText = toKml(companies, options, defs, imagePlan.refs)
+  const geojsonText = toGeoJson(companies, options, defs, categories)
+  const kmlText = toKml(companies, options, defs, imagePlan.refs, categories)
   const xlsxBytes = () => toXlsx(rows, 'Companies', attachmentsLinks).arrayBuffer().then((b) => new Uint8Array(b))
 
   /* Single-file formats, only when no image folder is requested. */

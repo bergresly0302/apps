@@ -61,7 +61,7 @@ export function CompanyForm({
 }) {
   const {
     categories, createCompany, updateCompany, fieldDefs, can, companies,
-    updateField, addOption, removeOption,
+    updateFieldOptions, addOption, removeOption,
     formLayout, formSections,
   } = useStore()
   const { form } = useStore()
@@ -336,16 +336,8 @@ export function CompanyForm({
   }).length
   const pct = requiredDefs.length ? Math.round((filled / requiredDefs.length) * 100) : 100
 
-  const saveOptions = (def: CustomFieldDef, options: string[]) => {
-    /* Keep the stored ids of options that survive under the same name. */
-    const optionValues: Record<string, string> = {}
-    for (const opt of options) {
-      if (def.optionValues?.[opt]) optionValues[opt] = def.optionValues[opt]
-    }
-    updateField(def.id, {
-      options,
-      optionValues: Object.keys(optionValues).length ? optionValues : undefined,
-    })
+  const saveOptions = (def: CustomFieldDef, options: string[], renames: Record<string, string>) => {
+    updateFieldOptions(def.id, options, renames)
   }
 
   const renderField = (def: CustomFieldDef) => {
@@ -631,7 +623,7 @@ export function CompanyForm({
           <ManageOptionsDialog
             def={managingField}
             onClose={() => setManagingField(null)}
-            onSave={(options) => saveOptions(managingField, options)}
+            onSave={(options, renames) => saveOptions(managingField, options, renames)}
           />
         )}
 

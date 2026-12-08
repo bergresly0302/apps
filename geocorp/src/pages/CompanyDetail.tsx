@@ -21,7 +21,7 @@ import { LazyCompanyForm as CompanyForm } from '../components/LazyCompanyForm'
 import { ContactDialog, LinkIcon, LocationEditor, RecordHistory, TagEditor } from '../components/company/RecordPanels'
 import { documentFromFile, downloadAttachment, mailHref, printHtml, recordPrintHtml, telHref, websiteHref } from '../lib/recordActions'
 import { fileToAttachment } from '../lib/photoStore'
-import { formatFieldValue, readField } from '../lib/customFields'
+import { formatFieldValue, readField, liveStatusDefinitions } from '../lib/customFields'
 import { currentLang } from '../lib/i18n'
 import type { AttachedFile, Contact } from '../lib/types'
 
@@ -35,6 +35,7 @@ export function CompanyDetail() {
   const toast = useToast()
   const guard = useGuardedAction()
   const { companies, categories, updateCompany, archiveCompany, restoreCompany, duplicateCompany, addPhoto, fieldDefs, organization, can } = useStore()
+  const liveStatuses = useMemo(() => liveStatusDefinitions(fieldDefs, statuses, t), [fieldDefs, t])
   const company = companies.find((c) => c.id === id)
   const [tab, setTab] = useState<Tab>('overview')
   const [confirmArchive, setConfirmArchive] = useState(false)
@@ -68,7 +69,7 @@ export function CompanyDetail() {
   }
 
   const cat = categories.find((c) => c.id === company.categoryId)
-  const st = statuses.find((s) => s.id === company.statusId)
+  const st = liveStatuses.find((s) => s.id === company.statusId)
 
   const openEdit = () => setEditOpen(true)
   const requireEdit = (fn: () => void) => guard('companies.edit', fn)
@@ -86,7 +87,7 @@ export function CompanyDetail() {
       })
     const html = recordPrintHtml({
       title: company.name,
-      subtitle: [cat ? categoryLabel(t, cat) : '', st ? t('status.' + st.id, st.name) : '', [company.city, company.country].filter(Boolean).join(', ')].filter(Boolean).join(' · '),
+      subtitle: [cat ? categoryLabel(t, cat) : '', st?.name ?? '', [company.city, company.country].filter(Boolean).join(', ')].filter(Boolean).join(' · '),
       lang, dir: lang === 'ar' ? 'rtl' : 'ltr',
       image: company.logo?.src || company.photos[0]?.src || null,
       sections: [
@@ -199,7 +200,7 @@ export function CompanyDetail() {
           <div>
             <div className="row gap-3 flex-wrap">
               <h1 className="t-h1" style={{ margin: 0 }}>{company.name}</h1>
-              <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{t('status.' + (st?.id ?? ''), st?.name ?? '')}</Badge>
+              <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{st?.name ?? ''}</Badge>
               {company.syncState !== 'synced' && (
                 <Badge tone={company.syncState === 'conflict' ? 'danger' : 'warning'}>
                   {t(company.syncState === 'conflict' ? 'detail.conflict' : 'detail.pendingSync', company.syncState === 'conflict' ? 'Conflict' : 'Pending sync')}
@@ -259,7 +260,7 @@ export function CompanyDetail() {
                 <div className="detail-grid">
                   {detailRow(t('detail.legalName'), company.name)}
                   {detailRow(t('detail.category'), cat ? categoryLabel(t, cat) : undefined)}
-                  {detailRow(t('common.status'), st ? t('status.' + st.id, st.name) : undefined)}
+                  {detailRow(t('common.status'), st?.name)}
                   {detailRow(t('detail.registrationNo'), company.registerCode)}
                   {detailRow(t('detail.employees'), num(company.employees))}
                   {detailRow(t('detail.annualRevenue'), money(company.revenue))}
@@ -327,7 +328,7 @@ export function CompanyDetail() {
                         layer={activeLayer}
                         companies={[company]}
                         categories={categories}
-                        statuses={statuses}
+                        statuses={liveStatuses}
                         selectedId={company.id}
                         onSelect={() => {}}
                         labels
@@ -339,7 +340,7 @@ export function CompanyDetail() {
                       <WorldMap
                         companies={[company]}
                         categories={categories}
-                        statuses={statuses}
+                        statuses={liveStatuses}
                         selectedId={company.id}
                         onSelect={() => {}}
                         labels

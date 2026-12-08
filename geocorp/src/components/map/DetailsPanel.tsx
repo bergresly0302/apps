@@ -136,7 +136,7 @@ export function DetailsPanel({
               <p className="dp-text">{company.description || t('details.noDescription')}</p>
               <div className="dp-tags">
                 {company.tags.map((t) => <Badge key={t} tone="neutral">{t}</Badge>)}
-                {status && <Badge tone={(status.tone as 'success')} dot>{t('status.' + status.id, status.name)}</Badge>}
+                {status && <Badge tone={(status.tone as 'success')} dot>{status.name}</Badge>}
               </div>
             </section>
 

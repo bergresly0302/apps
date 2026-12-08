@@ -15,18 +15,20 @@ import { useT } from '../lib/i18n'
  * being offered for new selections. Changes apply to the whole workspace
  * and are saved permanently.
  */
+type OptionRow = { id: string; label: string; original: string | null }
+
 export function ManageOptionsDialog({
   def, onClose, onSave,
 }: {
   def: CustomFieldDef
   onClose: () => void
-  onSave: (options: string[]) => void
+  onSave: (options: string[], renames: Record<string, string>) => void
 }) {
   const t = useT()
   const toast = useToast()
   const { companies } = useStore()
   const original = useMemo(() => def.options ?? [], [def])
-  const [rows, setRows] = useState<string[]>(original)
+  const [rows, setRows] = useState<OptionRow[]>(() => original.map((label, i) => ({ id: `saved-${i}`, label, original: label })))
   const [error, setError] = useState<string | null>(null)
   /* In-use options about to be removed, awaiting confirmation. */
   const [confirming, setConfirming] = useState<string[] | null>(null)
@@ -37,18 +39,18 @@ export function ManageOptionsDialog({
     return map
   }, [companies, def, original])
 
-  const setRow = (i: number, v: string) => {
-    setRows((r) => r.map((x, j) => (j === i ? v : x)))
+  const setRow = (i: number, label: string) => {
+    setRows((r) => r.map((x, j) => (j === i ? { ...x, label } : x)))
     setConfirming(null)
   }
   const removeRow = (i: number) => {
     setRows((r) => r.filter((_, j) => j !== i))
     setConfirming(null)
   }
-  const addRow = () => setRows((r) => [...r, ''])
+  const addRow = () => setRows((r) => [...r, { id: `new-${Date.now()}-${r.length}`, label: '', original: null }])
 
   const save = () => {
-    const cleaned = rows.map((o) => o.trim())
+    const cleaned = rows.map((o) => o.label.trim())
     if (cleaned.some((o) => !o)) {
       setError(t('options.empty'))
       return
@@ -60,13 +62,14 @@ export function ManageOptionsDialog({
     }
     setError(null)
     /* Options that were offered before but are gone now (removed or renamed). */
-    const gone = original.filter((o) => !lower.includes(o.toLowerCase()))
+    const gone = original.filter((o) => !rows.some((row) => row.original === o))
     const inUse = gone.filter((o) => (usage.get(o) ?? 0) > 0)
     if (inUse.length && !confirming) {
       setConfirming(inUse)
       return
     }
-    onSave(cleaned)
+    const renames = Object.fromEntries(rows.flatMap((row) => row.original && row.original !== row.label.trim() ? [[row.original, row.label.trim()]] : []))
+    onSave(cleaned, renames)
     toast(t('options.saved').replace('{field}', t(`field.${def.key}`, def.label)))
     onClose()
   }
@@ -111,11 +114,11 @@ export function ManageOptionsDialog({
 
         <ul className="option-rows">
           {rows.map((row, i) => (
-            <li key={i} className="option-row">
+            <li key={row.id} className="option-row">
               <input
                 className="input"
-                value={row}
-                autoFocus={i === rows.length - 1 && row === ''}
+                value={row.label}
+                autoFocus={i === rows.length - 1 && row.label === ''}
                 placeholder={t('options.optionName')}
                 aria-label={`${t('options.optionName')} ${i + 1}`}
                 onChange={(e) => setRow(i, e.target.value)}
@@ -130,7 +133,7 @@ export function ManageOptionsDialog({
                 type="button"
                 className="btn btn--ghost btn--sm option-add-btn"
                 onClick={() => removeRow(i)}
-                aria-label={`${t('options.remove')} ${row.trim() || `${i + 1}`}`}
+                aria-label={`${t('options.remove')} ${row.label.trim() || `${i + 1}`}`}
               >
                 <Icon name="trash" size={12} />
                 {t('options.remove')}
