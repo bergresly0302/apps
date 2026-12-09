@@ -20,10 +20,12 @@ const store = new Map<string, string>()
 }
 
 const {
-  buildExport, parseImportFile, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue,
+  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, normKey,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
 const { loadLanguage } = await import('../src/lib/i18n')
+const { toXlsx } = await import('../src/lib/spreadsheet')
+const { readZip } = await import('../src/lib/zip')
 /* The app loads the Arabic dictionary before importing (parseImportFile / Import page). */
 await loadLanguage('ar')
 type Company = import('../src/lib/types').Company
@@ -50,6 +52,7 @@ const defs: CustomFieldDef[] = [
   { id: 'cf-badge', key: 'badge', label: 'Site badge', type: 'logo', target: 'custom' },
   { id: 'cf-zones', key: 'zones', label: 'Zones', type: 'multiselect', target: 'custom', options: ['North', 'South', 'East'] },
   { id: 'cf-secret', key: 'vault_code', label: 'Vault code', type: 'short_text', target: 'custom', private: true },
+  { id: 'cf-internal', key: 'internal_description', label: 'Internal description', type: 'long_text', target: 'custom' },
 ] as CustomFieldDef[]
 
 const company = (id: string, name: string, city: string, seed: number): Company => ({
@@ -68,7 +71,7 @@ const company = (id: string, name: string, city: string, seed: number): Company 
   customFields: {
     asset_class: 'Leased', staff: 42, iso_certified: true, zones: ['North', 'East'],
     badge: { id: `${id}-b`, name: 'badge.png', src: png(seed + 30), kind: 'photo' },
-    vault_code: 'TOP-SECRET',
+    vault_code: 'TOP-SECRET', internal_description: 'Never export this private note',
   },
   summary: '', governorate: 'Amman', port: '', ipAddress: '', username: '', password: '', importance: 'high', type: 'partner',
   note: '', number: '', serialNumber: '', registerCode: '',
@@ -162,7 +165,89 @@ console.log('\n4. Attachments column fallback (manifest missing)')
   })
 }
 
-console.log('\n5. Value coercion')
+console.log('\n5. Folder import: XLSX + images/ primary + All_images/ full set')
+{
+  const spreadsheet = await toXlsx([['Company name', 'City'], ['Acme Corp', 'New York']], 'Companies')
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([await spreadsheet.arrayBuffer()], 'companies.xlsx'), 'companies.xlsx'),
+    withPath(new File([Buffer.from(png(101).split(',')[1], 'base64')], 'Acme_Corp.jpg', { type: 'image/jpeg' }), 'images/Acme_Corp.jpg'),
+    withPath(new File([Buffer.from(png(101).split(',')[1], 'base64')], 'Acme_Corp_01.jpg', { type: 'image/jpeg' }), 'All_images/Acme_Corp/Acme_Corp_01.jpg'),
+    withPath(new File([Buffer.from(png(111).split(',')[1], 'base64')], 'Acme_Corp_02.jpg', { type: 'image/jpeg' }), 'All_images/Acme_Corp/Acme_Corp_02.jpg'),
+  ]
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const record: Record<string, string> = {}
+  for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
+  const bundle = bundleForRow(parsed, record)
+  await ok('Excel file is parsed with folder media association', () => {
+    assert.equal(parsed.rows.length, 1)
+    assert.equal(parsed.rows[0]['Company name'], 'Acme Corp')
+    assert.equal(bundle.photos.length, 2, 'main image is not duplicated from All_images/ _01')
+    assert.equal(bundle.photos.filter((photo) => photo.primary).length, 1)
+    assert.ok(bundle.photos.some((photo) => photo.name.endsWith('_02.jpg')))
+    assert.equal(parsed.warnings?.length ?? 0, 0)
+  })
+}
+
+console.log('\n6. Extracted GeoCorp XLSX ZIP folders use the manifest without losing links')
+{
+  const { blob, filename } = await buildExport([companies[0]], {
+    format: 'zip', fields: ALL_FIELDS, includePhotos: true, includeDocuments: false, includeCustomFields: true, zipParts: ['xlsx'],
+  }, defs)
+  const entries = await readZip(await blob.arrayBuffer())
+  const files = [...entries.values()].map((entry) => {
+    const file = new File([entry.data.slice().buffer as ArrayBuffer], entry.name.split('/').pop() ?? entry.name)
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Extracted/${entry.name}` })
+    return file
+  })
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const record: Record<string, string> = {}
+  for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
+  const bundle = bundleForRow(parsed, record)
+  await ok(`folder picker imports extracted ${filename} XLSX + both image folders`, () => {
+    assert.equal(bundle.photos.length, 2)
+    assert.ok(bundle.photos.some((photo) => photo.primary))
+    assert.ok(bundle.logo?.src.startsWith('data:image/png'))
+    assert.equal(parsed.warnings?.length ?? 0, 0)
+  })
+}
+
+console.log('\n7. Export rules and no-picture / incomplete / large file parsing')
+{
+  const { blob, filename } = await buildExport([companies[0]], {
+    format: 'zip', fields: ['id', 'name', 'city'], includePhotos: true, includeDocuments: false, includeCustomFields: true, zipParts: ['csv'],
+  }, defs)
+  const parsed = await parseImportFile(new File([await blob.arrayBuffer()], filename))
+  const attachmentColumn = parsed.columns.find((column) => normKey(column) === 'attachments')
+  const groupedCustom = parsed.columns.find((column) => normKey(column) === 'customfields')
+  const attachmentCell = attachmentColumn ? parsed.rows[0][attachmentColumn] : ''
+  await ok('internal description is excluded from grouped and named export fields', () => {
+    assert.ok(!parsed.columns.some((column) => normKey(column) === 'internaldescription'))
+    assert.ok(!parsed.rows[0][groupedCustom ?? '']?.includes('internal_description'))
+  })
+  await ok('attachment column contains only main image and logo (two linked paths)', () => {
+    assert.ok(attachmentCell)
+    assert.equal(attachmentCell.split(' | ').length, 2)
+    assert.ok(attachmentCell.includes('images/'))
+  })
+  const noPicture = await parseImportFile(new File(['Company name,City\nIncomplete,\n'], 'incomplete.csv'))
+  await ok('picture-free and incomplete rows remain present in input', () => {
+    assert.equal(noPicture.rows.length, 1)
+    assert.equal(noPicture.rows[0]['Company name'], 'Incomplete')
+    assert.equal(noPicture.rows[0].City, '')
+    assert.equal(bundleForRow(noPicture, { name: 'Incomplete', city: '' }).photos.length, 0)
+  })
+  const largeCsv = ['Company name,City', ...Array.from({ length: 10000 }, (_, i) => `Company ${i},City ${i}`)].join('\n')
+  const large = await parseImportFile(new File([largeCsv], 'large.csv'))
+  await ok('large CSV import retains every row', () => assert.equal(large.rows.length, 10000))
+}
+
+console.log('\n8. Value coercion')
 {
   const d = (type: string, extra: Partial<CustomFieldDef> = {}) => ({ id: 'x', key: 'k', label: 'K', target: 'custom', type, ...extra }) as CustomFieldDef
   await ok('numbers with units / separators', () => {

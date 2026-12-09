@@ -22,10 +22,19 @@ let scheduled = false
 let lastError: string | null = null
 const pending = new Map<string, string | null>()
 const listeners = new Set<() => void>()
-const emit = () => listeners.forEach((listener) => listener())
 
 export type DiskStateStatus = { ready: boolean; pending: number; error: string | null }
-export const getDiskStateStatus = (): DiskStateStatus => ({ ready, pending: pending.size, error: lastError })
+/* useSyncExternalStore requires getSnapshot to return the same object until
+   the store actually changes. Creating this in the getter caused React to
+   treat every render as a new disk-state update and loop until the depth limit. */
+let statusSnapshot: DiskStateStatus = { ready, pending: pending.size, error: lastError }
+const emit = () => {
+  const next = { ready, pending: pending.size, error: lastError }
+  if (statusSnapshot.ready === next.ready && statusSnapshot.pending === next.pending && statusSnapshot.error === next.error) return
+  statusSnapshot = next
+  listeners.forEach((listener) => listener())
+}
+export const getDiskStateStatus = (): DiskStateStatus => statusSnapshot
 export const subscribeDiskState = (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener) }
 
 function queueChange(key: string, value: string | null) {

@@ -16,7 +16,7 @@ import {
   downloadBlob,
   imageNameBase,
   normKey,
-  parseImportFile,
+  parseImportFiles,
   toNumberLoose,
   type ExportFormat,
   type ExportOptions,
@@ -165,7 +165,7 @@ const toggleValue = (list: string[], value: string) =>
 export function ImportExport() {
   const toast = useToast()
   const guard = useGuardedAction()
-  const { createCompany, updateCompany, restoreCompanies, companies, fieldDefs, categories, pushNotification, actor } = useStore()
+  const { createCompanies, updateCompanies, restoreCompanies, companies, fieldDefs, categories, pushNotification, actor, syncNow } = useStore()
   const t = useT()
   /* Imports match Arabic headers/labels too: fetch that dictionary up front. */
   useEffect(() => { void loadLanguage('ar').catch(() => undefined) }, [])
@@ -188,16 +188,18 @@ export function ImportExport() {
   const [stage, setStage] = useState<Stage>('idle')
   /** Counts frozen at the moment of commit — the issues memo re-derives against the
       post-import registry (imported rows then match themselves), which would read 0. */
-  const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number } | null>(null)
+  const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number; serverSaved: boolean; warnings: number } | null>(null)
   const [source, setSource] = useState<ParsedImport | null>(null)
   const [fileName, setFileName] = useState('')
   const [mapping, setMapping] = useState<Record<string, string>>({})
   const [dedupe, setDedupe] = useState(true)
-  const [updateExisting, setUpdateExisting] = useState(false)
+  const [updateExisting, setUpdateExisting] = useState(true)
   const [progress, setProgress] = useState(0)
   const [mappingOpen, setMappingOpen] = useState(false)
   const [parseError, setParseError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const folderRef = useRef<HTMLInputElement>(null)
+  useEffect(() => { folderRef.current?.setAttribute('webkitdirectory', '') }, [])
 
   /* ------------------------------- Export state ------------------------------ */
   const [exportFormat, setExportFormat] = useState<ExportFormat>('xlsx')
@@ -331,22 +333,26 @@ export function ImportExport() {
   }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses, attrCreators, dynamicChoiceDefs, dynamicFilters])
 
   /* ------------------------------ Import pipeline --------------------------- */
-  const loadFile = async (file: File) => {
+  const loadFiles = async (files: File[]) => {
+    if (!files.length) return
     setParseError(null)
     try {
-      const parsed = await parseImportFile(file)
+      const parsed = await parseImportFiles(files, fieldDefs, naming)
       if (!parsed.rows.length) throw new Error(t('io.noDataRows', 'The file has a header but no data rows'))
       setSource(parsed)
-      setFileName(file.name)
+      const label = files.find((file) => /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name))?.name ?? files[0].name
+      setFileName(label)
       /* Auto-map by header name across both interface languages. */
       setMapping(autoMapColumns(parsed.columns, fieldDefs))
       setStage('mapping')
-      toast(t('io.rowsParsed', '{file} — {n} rows parsed on this device').replace('{file}', file.name).replace('{n}', String(parsed.rows.length)), 'info')
+      const mediaSummary = parsed.note ? ` · ${parsed.note}` : ''
+      toast(`${t('io.rowsParsed', '{file} — {n} rows parsed on this device').replace('{file}', label).replace('{n}', String(parsed.rows.length))}${mediaSummary}`, parsed.warnings?.length ? 'warning' : 'info')
     } catch (error) {
       setParseError(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'))
       setStage('idle')
     }
   }
+  const loadFile = async (file: File) => loadFiles([file])
 
   const loadSample = async () => {
     const file = new File([SAMPLE_CSV], 'companies_q4_sample.csv', { type: 'text/csv' })
@@ -369,16 +375,22 @@ export function ImportExport() {
 
   const issues = useMemo<ValidationIssue[]>(() => {
     const out: ValidationIssue[] = []
-    const nameEmpty = t('io.issueNameEmpty', 'Company name is empty — row will be skipped')
-    const cityEmpty = t('io.issueCityEmpty', 'City is empty — row will be skipped')
+    const nameEmpty = t('io.issueNameEmpty', 'Company name is missing — imported with a generated label')
+    const cityEmpty = t('io.issueCityEmpty', 'City is missing — imported without a city')
+    for (const column of columns) if (!mapping[column]) {
+      out.push({ row: 1, field: column, message: `Column “${column}” is not mapped and will not be imported.`, tone: 'warning' })
+    }
+    for (const warning of source?.warnings ?? []) out.push({ row: 1, field: 'images', message: warning, tone: 'warning' })
     const noCoords = t('io.issueNoCoords', 'No coordinates — record will be created unlocated')
     const badCoords = t('io.issueCoordsRange', 'Coordinates are out of WGS84 range — treated as unlocated')
     /* Rows that repeat an earlier row's name+city inside the same file would
        both be created — flag them too, even though neither matches the database. */
     const fileSeen = new Map<string, number>()
+    const companyById = new Map(companies.map((company) => [company.id, company]))
+    const companyByNameCity = new Map(companies.map((company) => [`${normKey(company.name)}|${normKey(company.city)}`, company]))
     for (const { index, record } of mapped) {
-      if (!record.name) out.push({ row: index, field: 'name', message: nameEmpty, tone: 'danger' })
-      else if (!record.city) out.push({ row: index, field: 'city', message: cityEmpty, tone: 'danger' })
+      if (!record.name) out.push({ row: index, field: 'name', message: nameEmpty, tone: 'warning' })
+      if (!record.city) out.push({ row: index, field: 'city', message: cityEmpty, tone: 'warning' })
       if (record.name && record.city) {
         const fileKey = `${record.name.trim().toLowerCase()}|${record.city.trim().toLowerCase()}`
         const first = fileSeen.get(fileKey)
@@ -386,10 +398,8 @@ export function ImportExport() {
           out.push({
             row: index,
             field: 'name',
-            message: dedupe
-              ? t('io.issueFileDuplicateSkip', 'Duplicates row {first} in this file — will be skipped').replace('{first}', String(first))
-              : t('io.issueFileDuplicateAllowed', 'Duplicates row {first} in this file — allowed by your settings').replace('{first}', String(first)),
-            tone: dedupe ? 'danger' : 'warning',
+            message: t('io.issueFileDuplicateAllowed', 'Duplicates row {first} in this file — retained as a separate record so no row is dropped').replace('{first}', String(first)),
+            tone: 'warning',
           })
         } else {
           fileSeen.set(fileKey, index)
@@ -404,9 +414,8 @@ export function ImportExport() {
         out.push({ row: index, field: 'lat', message: badCoords, tone: 'warning' })
       }
       const refId = (record.id ?? '').trim()
-      const match = (refId ? companies.find((c) => c.id === refId) : undefined)
-        ?? companies.find((c) => c.name.trim().toLowerCase() === (record.name ?? '').toLowerCase()
-          && c.city.trim().toLowerCase() === (record.city ?? '').toLowerCase())
+      const match = (refId ? companyById.get(refId) : undefined)
+        ?? companyByNameCity.get(`${normKey(record.name ?? '')}|${normKey(record.city ?? '')}`)
       if (match) {
         out.push({
           row: index,
@@ -422,12 +431,16 @@ export function ImportExport() {
       }
     }
     return out
-  }, [mapped, companies, dedupe, updateExisting, t])
+  }, [mapped, companies, dedupe, updateExisting, t, columns, mapping, source])
 
   const blockedRows = new Set(issues.filter((i) => i.tone === 'danger' && i.field !== 'lat').map((i) => i.row))
   const validRows = mapped.filter((m) => !blockedRows.has(m.index))
   const skipped = mapped.length - validRows.length
-  const unlocated = validRows.filter((m) => !m.record.lat || !m.record.lng).length
+  const unlocated = validRows.filter((m) => {
+    const lat = toNumberLoose(m.record.lat)
+    const lng = toNumberLoose(m.record.lng)
+    return lat === null || lng === null || Math.abs(lat) > 90 || Math.abs(lng) > 180
+  }).length
 
   const runValidation = () => {
     setStage('validating')
@@ -445,13 +458,15 @@ export function ImportExport() {
   }
 
   const [safetyBusy, setSafetyBusy] = useState(false)
-  const commit = () => {
+  const commit = async () => {
     /* Snapshot first: a failure mid-loop must leave the registry exactly as it
        was, not half-applied. `restoreCompanies` reverts via a single state set. */
     const snapshot = companies
     const frozen = { valid: validRows.length, skipped, unlocated }
     let created = 0
     let updated = 0
+    const newRecords: Partial<Company>[] = []
+    const updates: { id: string; patch: Partial<Company> }[] = []
     try {
     const resolveCategory = makeCategoryResolver(categories.length ? categories : seedCategories)
     const statusField = fieldDefs.find((def) => def.key === 'statusId')
@@ -460,11 +475,12 @@ export function ImportExport() {
       name: status.label,
       labels: statusField?.optionLabels?.[status.id],
     })))
-    for (const { record } of validRows) {
+    const companyById = new Map(companies.map((company) => [company.id, company]))
+    const companyByNameCity = new Map(companies.map((company) => [`${normKey(company.name)}|${normKey(company.city)}`, company]))
+    for (const { record, index } of validRows) {
       const refId = (record.id ?? '').trim()
-      const existing = (refId ? companies.find((c) => c.id === refId) : undefined)
-        ?? companies.find((c) => c.name.trim().toLowerCase() === (record.name ?? '').toLowerCase()
-          && c.city.trim().toLowerCase() === (record.city ?? '').toLowerCase())
+      const existing = (refId ? companyById.get(refId) : undefined)
+        ?? companyByNameCity.get(`${normKey(record.name ?? '')}|${normKey(record.city ?? '')}`)
       /* Values destined for user-defined fields are collected separately so
          they land in `customFields` rather than on an unknown column. The
          grouped "Custom fields" column (JSON object, or key=value | key=value
@@ -557,7 +573,7 @@ export function ImportExport() {
             ...(logoFromArchive.caption ? { caption: logoFromArchive.caption } : {}),
           },
         } : {}),
-        name: record.name,
+        name: record.name || existing?.name || t('io.unnamedImportRow', 'Imported row {row}').replace('{row}', String(index)),
         summary: record.summary ?? '',
         governorate: record.governorate ?? '',
         ipAddress: record.ipAddress ?? '',
@@ -592,38 +608,56 @@ export function ImportExport() {
         /* Update only what the file actually carries: a column that was not
            mapped must never blank the existing value. Files merge without
            duplicates; custom fields merge key by key. */
-        const present = new Set(Object.values(mapping).filter(Boolean))
+        const sourceRow = rows[index - 2] ?? {}
+        const present = new Set(Object.entries(mapping)
+          .filter(([column, target]) => Boolean(target) && (sourceRow[column] ?? '').trim() !== '')
+          .map(([, target]) => target))
         const ALWAYS = new Set(['name', 'primaryPhotoId', 'logo', 'documents', 'customFields'])
         const partial = Object.fromEntries(Object.entries(payload).filter(([k]) => ALWAYS.has(k) || present.has(k))) as Partial<Company>
         if (partial.customFields) partial.customFields = { ...existing.customFields, ...partial.customFields }
         if (partial.documents) {
-          const have = new Set(existing.documents.map((d) => `${d.name}|${d.size ?? ''}`))
-          partial.documents = [...existing.documents, ...partial.documents.filter((d) => !have.has(`${d.name}|${d.size ?? ''}`))]
+          const have = new Set(existing.documents.map((d) => d.src))
+          partial.documents = [...existing.documents, ...partial.documents.filter((d) => !have.has(d.src))]
         }
         const haveSrc = new Set(existing.photos.map((p) => p.src))
         const newPhotos = photos.filter((p) => !haveSrc.has(p.src))
-        if (!newPhotos.length) delete partial.primaryPhotoId
-        updateCompany(existing.id, newPhotos.length ? { ...partial, photos: [...existing.photos, ...newPhotos] } : partial)
+        const importedPrimary = photos.find((photo) => photo.primary) ?? photos[0]
+        const existingPrimary = importedPrimary && existing.photos.find((photo) => photo.src === importedPrimary.src)
+        if (importedPrimary) {
+          partial.primaryPhotoId = newPhotos.find((photo) => photo.src === importedPrimary.src)?.id
+            ?? existingPrimary?.id
+            ?? existing.primaryPhotoId
+        } else {
+          delete partial.primaryPhotoId
+        }
+        updates.push({ id: existing.id, patch: newPhotos.length ? { ...partial, photos: [...existing.photos, ...newPhotos] } : partial })
         updated += 1
       } else {
-        createCompany({ ...payload, photos }, { silent: true })
+        newRecords.push({ ...payload, photos })
         created += 1
       }
     }
+    updateCompanies(updates)
+    createCompanies(newRecords)
     } catch {
       restoreCompanies(snapshot)
       setStage('review')
       toast(t('io.importRolledBack', 'Import failed — every change was rolled back, nothing was saved'), 'error')
       return
     }
-    setLastCommit(frozen)
+    const serverSaved = await syncNow()
+    const warningCount = issues.filter((issue) => issue.tone === 'warning').length
+    setLastCommit({ ...frozen, serverSaved, warnings: warningCount })
     setStage('done')
     const summary = t('io.importSummary', '{created} companies imported, {updated} updated')
       .replace('{created}', String(created)).replace('{updated}', String(updated))
-    toast(summary)
-    recordAudit({ actor: actor.name, action: `Imported ${created + updated} records`, target: fileName || 'Companies', kind: 'data', tone: 'success' })
+    const resultMessage = serverSaved
+      ? `${summary} · ${t('io.savedToServer', 'saved to the GeoCorp server')}${warningCount ? ` · ${warningCount} warning(s)` : ''}`
+      : `${summary} · ${t('io.notYetSavedToServer', 'retained on this device, but not confirmed on the GeoCorp server')}${warningCount ? ` · ${warningCount} warning(s)` : ''}`
+    toast(resultMessage, serverSaved && warningCount === 0 ? 'success' : 'warning')
+    recordAudit({ actor: actor.name, action: `Imported ${created + updated} records`, target: fileName || 'Companies', kind: 'data', tone: serverSaved ? 'success' : 'warning' })
     if (readDevicePrefs().importNotify) {
-      pushNotification({ title: t('notif.importDone', 'Import finished'), body: `${actor.name}: ${summary}${fileName ? ` (${fileName})` : ''}` })
+      pushNotification({ title: t('notif.importDone', 'Import finished'), body: `${actor.name}: ${resultMessage}${fileName ? ` (${fileName})` : ''}` })
     }
   }
 
@@ -713,8 +747,8 @@ export function ImportExport() {
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
                     e.preventDefault()
-                    const file = e.dataTransfer.files?.[0]
-                    if (file) void loadFile(file)
+                    const files = Array.from(e.dataTransfer.files ?? [])
+                    if (files.length) void loadFiles(files)
                   }}
                 >
                   <Icon name="upload" size={22} />
@@ -732,6 +766,21 @@ export function ImportExport() {
                     onChange={(e) => {
                       const file = e.target.files?.[0]
                       if (file) void loadFile(file)
+                      e.target.value = ''
+                    }}
+                  />
+                  <Button size="sm" variant="ghost" icon="file" onClick={() => folderRef.current?.click()}>
+                    {t('io.browseFolder', 'Import a folder with Excel and images')}
+                  </Button>
+                  <input
+                    ref={folderRef}
+                    type="file"
+                    hidden
+                    multiple
+                    aria-label={t('io.importFolder', 'Import a folder containing a data file, images, and All_images')}
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? [])
+                      if (files.length) void loadFiles(files)
                       e.target.value = ''
                     }}
                   />
@@ -831,9 +880,11 @@ export function ImportExport() {
                   <table className="table">
                     <thead><tr><th>{t('io.row')}</th><th>{t('list.columnCompany')}</th><th>{t('common.city')}</th><th>{t('io.locatable')}</th><th>{t('io.result')}</th></tr></thead>
                     <tbody>
-                      {mapped.map(({ index, record }) => {
+                      {mapped.slice(0, 200).map(({ index, record }) => {
                         const bad = blockedRows.has(index)
-                        const noCoords = !record.lat || !record.lng
+                        const rowLat = toNumberLoose(record.lat)
+                        const rowLng = toNumberLoose(record.lng)
+                        const noCoords = rowLat === null || rowLng === null || Math.abs(rowLat) > 90 || Math.abs(rowLng) > 180
                         return (
                           <tr key={index}>
                             <td className="t-num t-subtle">{index}</td>
@@ -851,6 +902,7 @@ export function ImportExport() {
                     </tbody>
                   </table>
                 </div>
+                {mapped.length > 200 && <p className="t-xs t-subtle">{t('io.previewLimit', 'Showing the first 200 rows for speed; all {n} validated rows are included in the import.').replace('{n}', String(mapped.length))}</p>}
                 <div className="card__foot">
                   <div className="row gap-3 flex-wrap">
                     <Button
@@ -858,13 +910,21 @@ export function ImportExport() {
                       icon="check"
                       loading={safetyBusy}
                       onClick={() => guard('data.import', () => {
-                        /* Safety copy of the current data first, then the import. */
-                        setSafetyBusy(true)
-                        void createSafetyBackup().then((name) => {
-                          setSafetyBusy(false)
-                          if (name) toast(t('io.safetyTaken', 'Safety backup taken first — {name}').replace('{name}', name), 'info')
-                          commit()
-                        })
+                        void (async () => {
+                          /* Safety copy first; a backup failure is reported but never strands the import button. */
+                          setSafetyBusy(true)
+                          try {
+                            try {
+                              const name = await createSafetyBackup()
+                              if (name) toast(t('io.safetyTaken', 'Safety backup taken first — {name}').replace('{name}', name), 'info')
+                            } catch (error) {
+                              toast(`${t('io.backupWarning', 'Safety backup could not be created; import will continue')}: ${error instanceof Error ? error.message : String(error)}`, 'warning')
+                            }
+                            await commit()
+                          } finally {
+                            setSafetyBusy(false)
+                          }
+                        })()
                       })}
                     >
                       {t('io.commit', { n: validRows.length })}
@@ -895,10 +955,12 @@ export function ImportExport() {
                       </div>
                     </div>
                   </div>
+                  {lastCommit && !lastCommit.serverSaved && <p className="banner" data-tone="warning">{t('io.importNotSynced', 'The imported records are retained here, but the server did not confirm the save. Keep this page open and retry synchronization before switching devices.')}</p>}
+                  {lastCommit && lastCommit.warnings > 0 && <p className="banner" data-tone="warning">{t('io.importWarnings', '{n} warnings were found. Review the validation report to see incomplete rows, unmapped columns, or unmatched images.').replace('{n}', String(lastCommit.warnings))}</p>}
                   <div className="row gap-3">
                     {/* Reset the whole flow, including the duplicate rule, so the next
                         file starts from the same state as the first one. */}
-                    <Button variant="primary" onClick={() => { setDedupe(true); setUpdateExisting(false); reset() }}>{t('io.importAnother')}</Button>
+                    <Button variant="primary" onClick={() => { setDedupe(true); setUpdateExisting(true); reset() }}>{t('io.importAnother')}</Button>
                     <Button variant="secondary" icon="download" onClick={() => setTab('export')}>{t('io.goToExport')}</Button>
                   </div>
                 </div>

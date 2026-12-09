@@ -185,8 +185,12 @@ export const ZIP_PARTS: ExportFormat[] = ['csv', 'xlsx', 'json', 'geojson', 'kml
  * Exportable custom fields, in the user's order. Private fields (the password)
  * are filtered out here, which is the single place that decides it.
  */
+const isInternalDescription = (key: string, def?: CustomFieldDef) =>
+  key.replace(/[^a-z0-9]/gi, '').toLowerCase() === 'internaldescription'
+  || def?.label.trim().toLowerCase() === 'internal description'
+
 const exportableDefs = (defs: CustomFieldDef[]) =>
-  defs.filter((d) => !d.private && !d.hidden && d.type !== 'logo')
+  defs.filter((d) => !d.private && !d.hidden && d.type !== 'logo' && !isInternalDescription(d.key, d))
 
 /** A custom-field value as plain text: attached files by caption/name, lists joined. */
 const plainValue = (v: unknown): string => {
@@ -229,13 +233,24 @@ function tableRows(companies: Company[], options: ExportOptions, defs: CustomFie
       ...fields.map((f) => exportValue(f, c, defs, categories)),
       ...(options.includeCustomFields
         ? [Object.entries(c.customFields)
-            .filter(([k]) => !defs.find((d) => d.target === 'custom' && d.key === k)?.private)
+            .filter(([k]) => {
+              const def = defs.find((d) => d.target === 'custom' && d.key === k)
+              return !def?.private && !isInternalDescription(k, def)
+            })
             .map(([k, v]) => `${k}=${plainValue(v)}`)
             .join(' | ')]
         : []),
       ...custom.map((d) => formatFieldValue(d, readField(c, d))),
       ...(attachments
-        ? [(attachments.plan.refs[c.id] ?? []).map((r) => r.path).join(' | ')]
+        ? [(() => {
+            const primary = c.photos.find((photo) => photo.id === resolvePrimaryPhotoId(c)) ?? c.photos[0]
+            const primaryPath = attachments.plan.refs[c.id]?.find((ref) => ref.primary)?.path ?? attachments.plan.refs[c.id]?.[0]?.path
+            const logoPath = c.logo?.src ? attachments.plan.logoPaths[c.id] : undefined
+            const paths = c.logo?.src
+              ? [logoPath, ...(primary && primary.src !== c.logo.src ? [primaryPath] : [])]
+              : [primaryPath]
+            return [...new Set(paths.filter((path): path is string => Boolean(path)))].join(' | ')
+          })()]
         : []),
     ]),
   ]
@@ -251,7 +266,7 @@ function recordObject(c: Company, options: ExportOptions, defs: CustomFieldDef[]
     const safe: Record<string, unknown> = {}
     for (const [key, value] of Object.entries(c.customFields)) {
       const def = defs.find((d) => d.target === 'custom' && d.key === key)
-      if (def?.private) continue
+      if (def?.private || isInternalDescription(key, def)) continue
       safe[key] = value
     }
     out.customFields = safe
@@ -361,21 +376,17 @@ export interface ImagePlan {
   entries: { name: string; data: Uint8Array }[]
   /** Relative paths per record id — embedded in KML, the manifest and the Attachments column. */
   refs: Record<string, { path: string; caption?: string; primary?: boolean }[]>
-  /** naming layout: the flat `images/<base>.<ext>` copy of each record's primary image (the “logo” file). */
+  /** Flat `images/<base>.<ext>` path containing the company logo, or the main photo when no logo exists. */
   logoPaths: Record<string, string>
   totalImages: number
 }
 
 /**
- * Plans the `images/` folder for an export: one `images/manifest.json` maps each
- * record id to its files. Two layouts:
- *  - default: content-addressed `images/library/NNN.<ext>`, each distinct image
- *    written once, plus a flat `images/home.<ext>` logo slot;
- *  - field-based naming (when requested): `All_images/<record-folder>/<field_values>[_n].<ext>`,
- *    plus a flat `images/<base>.<ext>` slot — the logo named like the record
- *    (e.g. `images/Acme_Holding_Sofia_U100_192.168.0.1_s3cr3t.pass.jpg`).
- * The flat slot carries the company logo (primary photo when no logo is set).
- * The manifest and the KML image references always carry the same relative paths.
+ * Plans archive media: `All_images/manifest.json` maps every gallery image and
+ * custom image field to its company; `images/` contains only the main image and
+ * company logo. In naming mode, gallery files are grouped under
+ * `All_images/<record-folder>/`; otherwise unique files are content-addressed
+ * under `All_images/library/`. The manifest and KML references use the same paths.
  */
 async function planImages(companies: Company[], folder: string, naming?: ImageNaming, defs: CustomFieldDef[] = []): Promise<ImagePlan> {
   const encoder = new TextEncoder()
@@ -392,7 +403,6 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
     The manifest lives under All_images/ in naming mode, images/ otherwise. */
   const written = new Map<string, string>()
   const usedFolders = new Map<string, number>()
-  const homeBySrc = new Map<string, string>()
   const usedFlat = new Set<string>()
   const logoPaths: Record<string, string> = {}
   const namingOn = Boolean(naming?.enabled && naming.fields.length)
@@ -498,34 +508,21 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
       totalImages += 1
     }
 
-    /* Flat logo slot in images/: naming mode names it like the record —
-       images/<base>.<ext> (collision-safe with a -2, -3 … suffix) — while the
-       default layout keeps the shared images/home.<ext> slot, deduplicated by
-       source. The slot always holds the company logo when present, otherwise
-       the primary photo. */
+    /* A company-specific flat image path makes folder imports deterministic.
+       The slot holds the logo when present, otherwise the primary photo. */
     if (homeSource) {
       const bytes = await readImageBytes(homeSource.src)
       if (bytes) {
         const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(homeSource.name)?.[1]?.toLowerCase() ?? (logo ? 'png' : 'jpg')
-        let path = ''
-        if (namingOn) {
-          let candidate = `images/${base}.${extension}`
-          let n = 2
-          while (usedFlat.has(candidate)) {
-            candidate = `images/${base}-${n}.${extension}`
-            n += 1
-          }
-          usedFlat.add(candidate)
-          path = candidate
-          entries.push({ name: path, data: bytes })
-        } else {
-          path = homeBySrc.get(homeSource.src) ?? ''
-          if (!path) {
-            path = homeBySrc.size === 0 ? `images/home.${extension}` : `images/home-${homeBySrc.size + 1}.${extension}`
-            entries.push({ name: path, data: bytes })
-            homeBySrc.set(homeSource.src, path)
-          }
+        const flatBase = base || slugNamePart(c.name) || slugNamePart(c.id)
+        let path = `images/${flatBase}.${extension}`
+        let n = 2
+        while (usedFlat.has(path)) {
+          path = `images/${flatBase}-${n}.${extension}`
+          n += 1
         }
+        usedFlat.add(path)
+        entries.push({ name: path, data: bytes })
         logoPaths[c.id] = path
       }
     }
@@ -582,7 +579,7 @@ export async function buildExport(
     (Array.isArray(v) ? v : [v]).some((x) => Boolean(x && typeof x === 'object' && typeof (x as AttachedFile).src === 'string' && (x as AttachedFile).src)))
   const withImages = options.includePhotos && companies.some((c) => c.photos.length > 0 || Boolean(c.logo?.src) || hasFieldImages(c))
   const imagePlan: ImagePlan = withImages || options.format === 'zip' || options.format === 'kmz'
-    ? await planImages(companies, 'images', options.imageNaming, defs)
+    ? await planImages(companies, 'All_images', options.imageNaming, defs)
     : { entries: [], refs: {} as Record<string, { path: string; caption?: string; primary?: boolean }[]>, logoPaths: {}, totalImages: 0 }
 
   const { rows } = tableRows(companies, options, defs, imagePlan, categories)
@@ -697,7 +694,7 @@ export async function buildExport(
     `${tx('export.imagesLine', 'Images')}: ${withImages
       ? (options.imageNaming?.enabled
         ? tx('export.imagesIncludedNamed', 'included — All_images/<name>/ holds the full set (manifest: All_images/manifest.json); images/ holds each primary image as <name>.jpg (the company logo)')
-        : tx('export.imagesIncluded', 'included under images/ (manifest.json lists one entry per record)'))
+        : tx('export.imagesIncluded', 'included — All_images/ holds the full set (manifest: All_images/manifest.json); images/ holds the main image or company logo'))
       : tx('export.excluded', 'excluded')}`,
     `${tx('export.documentsLine', 'Documents')}: ${options.includeDocuments ? 'documents/manifest.json' : tx('export.excluded', 'excluded')}`,
     '',
@@ -732,6 +729,8 @@ export interface ParsedImport {
   bundles?: Record<string, RecordBundle>
   /** Every file in the archive by its relative path (Attachments / logo cells). */
   files?: Record<string, AttachedFile>
+  /** Non-fatal parse/import problems that must be shown rather than discarded. */
+  warnings?: string[]
   note?: string
 }
 
@@ -784,13 +783,23 @@ export function bundleForRow(source: Pick<ParsedImport, 'bundles' | 'files' | 'p
   /* Attachments column (relative paths, " | " separated) — e.g. a re-saved
      spreadsheet inside the original archive. */
   const byPath = (cell: string | undefined) => (cell ?? '').split(/\s*\|\s*/).map((p) => p.trim().replace(/^\.\//, '')).filter(Boolean)
-    .map((p) => source.files?.[p] ?? source.files?.[decodeURIComponent(p)] ?? null)
-    .filter((f): f is AttachedFile => f !== null)
-  if (!out.photos.length) {
-    out.photos = byPath(record.attachments).filter((f) => f.kind === 'photo')
-    if (out.photos.length && !out.photos.some((p) => p.primary)) out.photos[0] = { ...out.photos[0], primary: true }
-  }
+    .flatMap((p) => {
+      let decoded = p
+      try { decoded = decodeURIComponent(p) } catch { /* keep the literal path */ }
+      const exact = source.files?.[p] ?? source.files?.[decoded]
+      if (exact) return [exact]
+      const basename = p.split('/').pop()?.toLowerCase()
+      const matches = Object.values(source.files ?? {}).filter((file) => file.name.toLowerCase() === basename)
+      return matches.length === 1 ? matches : []
+    })
   if (!out.logo) out.logo = byPath(record.logo)[0] ?? null
+  const attachmentPhotos = byPath(record.attachments).filter((f) => f.kind === 'photo' && f.src !== out.logo?.src)
+  const knownSources = new Set(out.photos.map((photo) => photo.src))
+  for (const photo of attachmentPhotos) if (!knownSources.has(photo.src)) {
+    if (!out.photos.length) out.photos.push({ ...photo, primary: true })
+    else out.photos.push(photo)
+    knownSources.add(photo.src)
+  }
   return out
 }
 
@@ -1066,6 +1075,219 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
     return { format: 'CSV', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries((rows[0] ?? []).map((c, i) => [c, r[i] ?? '']))) }
   }
   throw new Error(`${file.name}: unsupported format. Use CSV, XLSX, JSON, GeoJSON, KML, KMZ or ZIP.`)
+}
+
+/**
+ * Parse a directory selected through the browser's folder picker. Expected
+ * layout is a data file plus `images/` (primary image/logo) and/or
+ * `All_images/` (full company gallery). Association is based on company name,
+ * name+city, record id, or the optional field-based image naming control.
+ */
+export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [], naming?: ImageNaming): Promise<ParsedImport> {
+  const candidates = files.filter((file) => {
+    const path = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
+    return !file.name.startsWith('~$') && !/(^|\/)(images|all_images|photos|documents)\//i.test(path)
+      && !/(^|\/)manifest\.json$/i.test(path)
+      && /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name)
+  })
+  const dataFile = candidates.find((file) => /\.xlsx$/i.test(file.name))
+    ?? candidates.find((file) => /\.(csv|txt|json|geojson|kml)$/i.test(file.name))
+    ?? candidates.find((file) => /\.(zip|kmz)$/i.test(file.name))
+  if (!dataFile) throw new Error('Select a CSV/XLSX/JSON file together with its images/ and All_images/ folders, or choose a GeoCorp ZIP export.')
+  const parsed = await parseImportFile(dataFile)
+  const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name))
+
+  const mapping = autoMapColumns(parsed.columns, defs)
+  type ImportRowIdentity = { id: string; name: string; city: string; row: Record<string, string> }
+  const index = new Map<string, ImportRowIdentity[]>()
+  const rowsById = new Map<string, ImportRowIdentity>()
+  const rowsByNameCity = new Map<string, ImportRowIdentity>()
+  const aliasesFor = (row: Record<string, string>) => {
+    const values = new Set<string>()
+    const name = row.name?.trim() ?? ''
+    const city = row.city?.trim() ?? ''
+    if (name) {
+      values.add(normKey(name))
+      values.add(normKey(slugNamePart(name)))
+      if (city) {
+        values.add(normKey(`${name}_${city}`))
+        values.add(normKey(`${name} ${city}`))
+      }
+    }
+    if (naming?.enabled && naming.fields.length) {
+      const partial = { ...row, name, city } as unknown as Partial<Company>
+      const base = imageNameBase(partial, naming.fields)
+      values.add(normKey(base))
+      values.add(normKey(slugNamePart(base)))
+    }
+    return [...values].filter(Boolean)
+  }
+  for (const row of parsed.rows) {
+    const mapped: Record<string, string> = {}
+    for (const [column, target] of Object.entries(mapping)) if (target) mapped[target] = row[column] ?? ''
+    const id = mapped.id?.trim() ?? ''
+    const name = mapped.name?.trim() ?? ''
+    const city = mapped.city?.trim() ?? ''
+    const identity = { id, name, city, row: mapped }
+    if (id) rowsById.set(id, identity)
+    rowsByNameCity.set(recordMatchKey(name, city), identity)
+    for (const alias of aliasesFor(mapped)) {
+      const matches = index.get(alias) ?? []
+      matches.push(identity)
+      index.set(alias, matches)
+    }
+  }
+
+  const filesByPath: Record<string, AttachedFile> = { ...(parsed.files ?? {}) }
+  const assets = new Map<string, { main: AttachedFile[]; full: AttachedFile[] }>()
+  const pathsByAlias = new Map<string, string>()
+  const warnings: string[] = [...(parsed.warnings ?? [])]
+  const primaryStem = (name: string) => normKey(name.replace(/\.[^.]+$/, '').replace(/[_-](?:0*[1-9]\d*|\d+)$/, ''))
+  const unmatchedPaths = new Set<string>()
+  for (const file of imageFiles) {
+    const relative = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
+    const parts = relative.split('/').filter(Boolean)
+    const rootIndex = parts.findIndex((part) => /^(all_images|images|photos)$/i.test(part))
+    const rootName = rootIndex >= 0 ? parts[rootIndex] : 'images'
+    const root = rootName.toLowerCase()
+    const tail = rootIndex >= 0 ? parts.slice(rootIndex + 1) : (parts.length > 1 ? parts.slice(-2) : parts)
+    if (!tail.length || tail.some((part) => /^manifest\.json$/i.test(part))) continue
+    const isFull = root === 'all_images' || root === 'photos'
+    const inCompanyFolder = tail.length > 1 ? tail[0] : ''
+    const stem = tail[tail.length - 1].replace(/\.[^.]+$/, '')
+    const folderAlias = inCompanyFolder ? normKey(inCompanyFolder) : ''
+    let matches = folderAlias ? index.get(folderAlias) ?? [] : []
+    if (!matches.length && inCompanyFolder) matches = index.get(normKey(inCompanyFolder.replace(/[-_]\d+$/, ''))) ?? []
+    if (!matches.length) matches = index.get(normKey(stem)) ?? []
+    if (!matches.length) matches = index.get(primaryStem(stem)) ?? []
+    const uniqueRows = [...new Map(matches.map((match) => [`${match.id}|${normKey(match.name)}|${normKey(match.city)}`, match])).values()]
+    const path = tail.join('/')
+    const fullPath = relative
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const entry = { name: file.name, data: bytes }
+    const attached: AttachedFile = {
+      id: `folder-${path}`,
+      name: file.name,
+      src: fileDataUrl(entry),
+      kind: 'photo',
+      size: humanSize(file.size),
+      ...(isFull ? {} : { primary: true }),
+    }
+    filesByPath[fullPath] = attached
+    pathsByAlias.set(fullPath, fullPath)
+    /* Support both paths relative to the selected root and folder-prefixed export paths. */
+    filesByPath[path] ??= attached
+    filesByPath[`${rootName}/${path}`] ??= attached
+    pathsByAlias.set(path, fullPath)
+    pathsByAlias.set(`${rootName}/${path}`, fullPath)
+    if (uniqueRows.length !== 1) {
+      unmatchedPaths.add(fullPath)
+      continue
+    }
+    const match = uniqueRows[0]
+    const companyKey = match.id || recordMatchKey(match.name, match.city)
+    const bucket = assets.get(companyKey) ?? { main: [], full: [] }
+    ;(isFull ? bucket.full : bucket.main).push(attached)
+    assets.set(companyKey, bucket)
+  }
+
+  /* The manifest keeps associations intact for content-addressed All_images/library files. */
+  const manifestFiles = files.filter((file) => {
+    const path = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
+    return /(^|\/)(all_images|images|photos)\/manifest\.json$/i.test(path)
+  })
+  const bundles: Record<string, RecordBundle> = { ...(parsed.bundles ?? {}) }
+  const photos: Record<string, AttachedFile[]> = { ...(parsed.photos ?? {}) }
+  for (const manifestFile of manifestFiles) {
+    const manifestPath = ((manifestFile as File & { webkitRelativePath?: string }).webkitRelativePath || manifestFile.name).replace(/\\/g, '/')
+    const root = /(^|\/)(all_images|images|photos)\/manifest\.json$/i.exec(manifestPath)?.[2]?.toLowerCase() ?? 'all_images'
+    let manifest: Record<string, { src?: string; file?: string; name?: string; caption?: string; takenAt?: string; primary?: boolean; logo?: boolean; field?: string; company?: string; city?: string }[]> = {}
+    try { manifest = JSON.parse(await manifestFile.text()) }
+    catch { warnings.push(`Could not read ${manifestPath}; image links from that folder may be incomplete.`); continue }
+    for (const [companyId, items] of Object.entries(manifest)) {
+      if (!Array.isArray(items)) continue
+      for (const item of items) {
+        const path = (item.src ?? item.file ?? '').replace(/^\.\//, '')
+        const sourceFile = filesByPath[path] ?? filesByPath[`${root}/${path}`]
+        if (!sourceFile) {
+          if (path) warnings.push(`Image listed in ${manifestPath} is missing: ${path}`)
+          continue
+        }
+        const identity = rowsById.get(companyId)
+          ?? (item.company ? rowsByNameCity.get(recordMatchKey(item.company, item.city)) : undefined)
+          ?? (!item.company ? undefined : (index.get(normKey(item.company)) ?? []).find((row) => !item.city || normKey(row.city) === normKey(item.city)))
+        if (!identity) {
+          warnings.push(`Images for “${item.company || companyId}” in ${manifestPath} do not match an imported company row.`)
+          continue
+        }
+        const attached: AttachedFile = {
+          ...sourceFile,
+          id: `manifest-${companyId}-${path}`,
+          name: item.name ?? sourceFile.name,
+          ...(item.caption ? { caption: item.caption } : {}),
+          ...(item.takenAt ? { takenAt: item.takenAt } : {}),
+          ...(item.primary ? { primary: true } : {}),
+          ...(item.logo ? { logo: true } : {}),
+        }
+        const idKey = identity.id ? `id:${identity.id}` : ''
+        const nameKey = recordMatchKey(identity.name, identity.city)
+        const targets = [idKey, nameKey].filter(Boolean)
+        for (const key of targets) {
+          const bundle = bundles[key] ?? emptyBundle()
+          if (item.field) bundle.fields[item.field] = [...(bundle.fields[item.field] ?? []), attached]
+          else if (item.logo) bundle.logo = attached
+          else if (!bundle.photos.some((photo) => photo.src === attached.src)) bundle.photos.push(attached)
+          bundles[key] = bundle
+        }
+        if (!item.field && !item.logo) {
+          const companyKey = identity.id || recordMatchKey(identity.name, identity.city)
+          photos[companyKey] = [...(photos[companyKey] ?? []).filter((photo) => photo.src !== attached.src), attached]
+        }
+        const originalPath = pathsByAlias.get(path) ?? pathsByAlias.get(`${root}/${path}`)
+        if (originalPath) unmatchedPaths.delete(originalPath)
+      }
+    }
+  }
+  if (unmatchedPaths.size) warnings.push(`${unmatchedPaths.size} image file(s) were not matched to a company; check folder names and the name/city column mapping.`)
+
+
+  for (const [companyKey, bucket] of assets) {
+    const main = bucket.main[0]
+    const mainStem = main ? primaryStem(main.name) : ''
+    const seen = new Set<string>()
+    const gallery = [
+      ...(main ? [{ ...main, primary: true }] : []),
+      ...bucket.main.slice(1).map(({ primary: _primary, ...photo }) => photo),
+      ...bucket.full.filter((photo) => {
+        if (!main) return true
+        const stem = normKey(photo.name.replace(/\.[^.]+$/, ''))
+        return stem !== mainStem && stem !== `${mainStem}1` && stem !== `${mainStem}01`
+      }),
+    ].filter((photo) => {
+      if (seen.has(photo.src)) return false
+      seen.add(photo.src)
+      return true
+    })
+    const matched = rowsById.get(companyKey)
+      ?? (companyKey.startsWith('nk:') ? rowsByNameCity.get(companyKey) : undefined)
+    if (!matched) continue
+    const mergeGallery = (key: string) => {
+      const bundle = bundles[key] ?? emptyBundle()
+      const galleryWithoutLogo = gallery.filter((photo) => photo.src !== bundle.logo?.src)
+      const unique = new Map([...galleryWithoutLogo, ...bundle.photos].map((photo) => [photo.src, photo]))
+      bundle.photos = [...unique.values()]
+      bundles[key] = bundle
+    }
+    if (matched.id) mergeGallery(`id:${matched.id}`)
+    mergeGallery(recordMatchKey(matched.name, matched.city))
+    photos[companyKey] = [...new Map([...gallery, ...(photos[companyKey] ?? [])].map((photo) => [photo.src, photo])).values()]
+  }
+  parsed.files = filesByPath
+  parsed.bundles = bundles
+  parsed.photos = photos
+  parsed.warnings = warnings
+  if (assets.size) parsed.note = [parsed.note, `${assets.size} company image set(s) linked from images/ and All_images/`].filter(Boolean).join(' · ')
+  return parsed
 }
 
 export { extensionFor }

@@ -26,6 +26,7 @@ import { fileStoreMiddleware } from './file-store'
 import { profileMiddleware } from './profile-store'
 import { instanceMiddleware } from './shared-store'
 import { liveEventsMiddleware } from './live-events'
+import { getDiskStateStatus } from '../src/lib/diskState'
 
 const g = globalThis as unknown as Record<string, unknown>
 const w = g.window as unknown as Record<string, unknown>
@@ -72,6 +73,7 @@ const check = (label: string, ok: boolean, detail = '') => {
   else { failures++; console.log(`FAIL ${label}${detail ? ` — ${detail}` : ''}`) }
 }
 const settle = async (ms = 50, rounds = 6) => { for (let i = 0; i < rounds; i++) await act(async () => { await new Promise((r) => setTimeout(r, ms)) }) }
+check('disk status snapshot is stable for useSyncExternalStore', Object.is(getDiskStateStatus(), getDiskStateStatus()))
 const waitFor = async (cond: () => boolean | Promise<boolean>, timeoutMs = 8000) => {
   const end = Date.now() + timeoutMs
   while (Date.now() < end) { if (await cond()) return true; await settle(100, 1) }

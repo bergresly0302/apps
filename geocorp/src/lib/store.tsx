@@ -395,9 +395,13 @@ interface Store {
   /* data */
   companies: Company[]
   updateCompany: (id: string, patch: Partial<Company>) => void
+  /** Apply a batch of import updates in one registry write. */
+  updateCompanies: (updates: { id: string; patch: Partial<Company> }[]) => void
   addPhoto: (id: string, photo: AttachedFile) => void
   removePhoto: (id: string, photoId: string) => void
   createCompany: (input: Partial<Company>, opts?: { silent?: boolean }) => Company
+  /** Add a validated batch in a single state update, used for large imports. */
+  createCompanies: (inputs: Partial<Company>[]) => Company[]
   /** Revert the registry to a captured snapshot (used to roll back a failed import). */
   restoreCompanies: (snapshot: Company[]) => void
   archiveCompany: (id: string) => void
@@ -484,7 +488,7 @@ interface Store {
   /* audit */
   audit: AuditEntry[]
 
-  syncNow: () => void
+  syncNow: () => Promise<boolean>
 
   /* notifications */
   notifications: NotificationItem[]
@@ -519,6 +523,55 @@ const syncEnabled = (): boolean => getProfileStatus().mode === 'file' || serverK
 
 /** New ids never collide across devices (two devices offline could pick the same 4-digit id before). */
 export const newCompanyId = (): string => `c-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+
+function buildCompanyRecord(input: Partial<Company>, actorName: string): Company {
+  const id = newCompanyId()
+  const now = new Date().toISOString()
+  return normalizeCompany({
+    id,
+    name: input.name || 'Untitled company',
+    categoryId: input.categoryId || 'technology',
+    statusId: input.statusId || 'active',
+    country: input.country || '',
+    region: input.region || '',
+    city: input.city || '',
+    address: input.address || '',
+    lat: input.lat ?? null,
+    lng: input.lng ?? null,
+    phone: input.phone || '',
+    email: input.email || '',
+    website: input.website || '',
+    employees: input.employees ?? 0,
+    revenue: input.revenue ?? 0,
+    description: input.description || '',
+    tags: input.tags || [],
+    contacts: input.contacts || [],
+    formVersion: 3,
+    syncState: 'pending',
+    updatedAt: input.updatedAt || now,
+    createdAt: input.createdAt || now,
+    createdBy: input.createdBy || actorName,
+    healthScore: input.healthScore ?? 60,
+    photos: input.photos ?? [],
+    documents: input.documents ?? [],
+    primaryPhotoId: input.primaryPhotoId ?? null,
+    recordVersion: input.recordVersion ?? 1,
+    customFields: input.customFields ?? {},
+    summary: input.summary || '',
+    governorate: input.governorate || '',
+    port: input.port || '',
+    ipAddress: input.ipAddress || '',
+    username: input.username || '',
+    password: input.password || '',
+    importance: input.importance || '',
+    type: input.type || '',
+    note: input.note || '',
+    number: input.number || '',
+    serialNumber: input.serialNumber || '',
+    registerCode: input.registerCode || '',
+    logo: input.logo ?? null,
+  }, id)
+}
 
 export interface Organization { name: string; country: string; currency: string; timezone: string; units?: 'metric' | 'imperial'; dateFormat?: string }
 export const DEFAULT_ORGANIZATION: Organization = { name: '', country: '', currency: 'USD', timezone: '' }
@@ -881,6 +934,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     )
   }, [knownCategoryIds, fieldDefs])
 
+  const updateCompanies = useCallback((updates: { id: string; patch: Partial<Company> }[]) => {
+    if (!updates.length) return
+    const byId = new Map(updates.map(({ id, patch }) => [id, patch]))
+    const configuredStatus = fieldDefs.find((def) => def.key === 'statusId')
+    const allowedStatuses = new Set(STATUS_IDS)
+    if (configuredStatus) optionPairs(configuredStatus).forEach((pair) => allowedStatuses.add(pair.value))
+    setCompanies((prev) => prev.map((company) => {
+      const patch = byId.get(company.id)
+      if (!patch) return company
+      const next = { ...company, ...patch }
+      if (patch.categoryId !== undefined && !knownCategoryIds.has(patch.categoryId)) next.categoryId = company.categoryId
+      if (patch.statusId !== undefined && !allowedStatuses.has(patch.statusId)) next.statusId = company.statusId
+      return { ...next, updatedAt: new Date().toISOString(), syncState: 'pending' }
+    }))
+  }, [knownCategoryIds, fieldDefs])
+
   const pushNotification = useCallback((draft: { title: string; body: string; action?: NotificationAction; audience?: 'admin' }) => {
     const item: NotificationItem = { id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: new Date().toISOString(), read: false, ...draft }
     setNotifications((prev) => [item, ...prev])
@@ -933,53 +1002,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const createCompany = useCallback((input: Partial<Company>, opts?: { silent?: boolean }) => {
     const actorSnapshot = actorRef.current
-    const id = newCompanyId()
-    const company: Company = normalizeCompany({
-      id,
-      name: input.name || 'Untitled company',
-      categoryId: input.categoryId || 'technology',
-      statusId: input.statusId || 'active',
-      country: input.country || '',
-      region: input.region || '',
-      city: input.city || '',
-      address: input.address || '',
-      lat: input.lat ?? null,
-      lng: input.lng ?? null,
-      phone: input.phone || '',
-      email: input.email || '',
-      website: input.website || '',
-      employees: input.employees ?? 0,
-      revenue: input.revenue ?? 0,
-      description: input.description || '',
-      tags: input.tags || [],
-      contacts: input.contacts || [],
-      formVersion: 3,
-      syncState: 'pending',
-      updatedAt: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-      createdBy: actorSnapshot.name,
-      healthScore: 60,
-      photos: input.photos ?? [],
-      documents: input.documents ?? [],
-      recordVersion: 1,
-      customFields: input.customFields ?? {},
-      summary: input.summary || '',
-      governorate: input.governorate || '',
-      port: input.port || '',
-      ipAddress: input.ipAddress || '',
-      username: input.username || '',
-      password: input.password || '',
-      importance: input.importance || '',
-      type: input.type || '',
-      note: input.note || '',
-      number: input.number || '',
-      serialNumber: input.serialNumber || '',
-      registerCode: input.registerCode || '',
-      logo: input.logo ?? null,
-    }, id)
+    const company = buildCompanyRecord(input, actorSnapshot.name)
     setCompanies((prev) => [company, ...prev])
-    /* Alert administrators that a record was added — includes who and when.
-       Bulk imports pass { silent: true } so a 30-row import doesn't post 30 alerts. */
+    /* Bulk imports use createCompanies so large files only schedule one React update. */
     if (!opts?.silent) try {
       const lang = currentLang()
       const locale = lang === 'ar' ? 'ar' : 'en-GB'
@@ -988,7 +1013,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       pushNotification({
         title: translate(lang, 'notif.companyAddedTitle', { name: shortName }, `Company added — ${shortName}`),
         body: translate(lang, 'notif.companyAddedBody', { actor: actorSnapshot.name, name: shortName, date: stamp }, `${actorSnapshot.name} added ${shortName} on ${stamp}.`),
-        action: { kind: 'company-added', companyId: id, name: shortName },
+        action: { kind: 'company-added', companyId: company.id, name: shortName },
         audience: 'admin',
       })
     } catch {
@@ -996,6 +1021,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     return company
   }, [pushNotification])
+
+  const createCompanies = useCallback((inputs: Partial<Company>[]) => {
+    if (!inputs.length) return []
+    const actorName = actorRef.current.name
+    const records = inputs.map((input) => buildCompanyRecord(input, actorName))
+    setCompanies((prev) => [...records, ...prev])
+    return records
+  }, [])
 
   const restoreCompanies = useCallback((snapshot: Company[]) => {
     setCompanies(() => snapshot)
@@ -1319,6 +1352,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    */
   const syncInFlight = useRef(false)
   const syncAgain = useRef(false)
+  const syncWaiters = useRef<(() => void)[]>([])
   const runSync = useCallback(async (opts?: { push?: boolean }): Promise<{ ok: boolean }> => {
     if (syncInFlight.current) {
       syncAgain.current = true
@@ -1376,6 +1410,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return { ok: true }
     } finally {
       syncInFlight.current = false
+      for (const resolve of syncWaiters.current.splice(0)) resolve()
       if (syncAgain.current) {
         syncAgain.current = false
         window.setTimeout(() => { void runSyncRef.current?.({ push: false }) }, 0)
@@ -1420,27 +1455,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const syncNow = useCallback(() => {
+  const syncNow = useCallback(async (): Promise<boolean> => {
     if (!navigator.onLine) {
-      toast(tx('sync.toastOffline', 'You are offline — changes are kept on this device and sent automatically when the connection returns.'), 'warning')
-      return
+      toast(tx('sync.toastOffline', 'You are offline — changes remain on this device and are not yet on the server.'), 'warning')
+      return false
     }
     setSyncing(true)
-    void runSync()
-      .then((result) => {
-        if (!result.ok) {
-          toast(syncEnabled()
-            ? tx('sync.toastUnreachable', 'The GeoCorp server is not reachable — your changes are safe on this device and will be sent automatically.')
-            : tx('sync.toastLocalOnly', 'This copy runs without a server — everything is saved in this browser.'), 'warning')
-          return
-        }
-        const left = queuedCount()
-        toast(left
-          ? tx('sync.toastPartial', '{n} changes are still waiting — they are retried automatically.', { n: left })
-          : tx('sync.toastDone', 'All changes are synchronized'), left ? 'warning' : 'success')
-      })
-      .catch(() => toast(tx('sync.toastFailed', 'Synchronization failed — changes stay on this device and are retried automatically.'), 'warning'))
-      .finally(() => setSyncing(false))
+    try {
+      if (syncInFlight.current) await new Promise<void>((resolve) => syncWaiters.current.push(resolve))
+      const result = await runSync()
+      if (!result.ok) {
+        toast(syncEnabled()
+          ? tx('sync.toastUnreachable', 'The GeoCorp server is not reachable — changes remain on this device and are not yet synchronized.')
+          : tx('sync.toastLocalOnly', 'This copy runs without a server — changes remain only in this browser.'), 'warning')
+        return false
+      }
+      const left = queuedCount()
+      toast(left
+        ? tx('sync.toastPartial', '{n} changes are still waiting — they remain on this device.', { n: left })
+        : tx('sync.toastDone', 'All changes are synchronized'), left ? 'warning' : 'success')
+      return left === 0
+    } catch {
+      toast(tx('sync.toastFailed', 'Synchronization failed — changes remain on this device and are not yet saved on the server.'), 'warning')
+      return false
+    } finally {
+      setSyncing(false)
+    }
   }, [toast, runSync])
 
   const discardPending = useCallback(async (): Promise<boolean> => {
@@ -1745,9 +1785,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       lastSyncAt,
       companies,
       updateCompany,
+      updateCompanies,
       addPhoto,
       removePhoto,
       createCompany,
+      createCompanies,
       restoreCompanies,
       archiveCompany,
       restoreCompany,
@@ -1809,7 +1851,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       can: (code: PermissionCode) => permissions.has(code),
       canAny: (codes: PermissionCode[]) => canAny(actor, codes, roles),
     }),
-    [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
+    [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, updateCompanies, addPhoto, removePhoto, createCompany, createCompanies, restoreCompanies,
       archiveCompany, restoreCompany, deleteCompany, duplicateCompany, reinstateCompanies, hasSampleData, deleteSampleData, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
       addField, updateField, updateFieldOptions, removeField, reorderField, addOption, removeOption, setFieldHidden,
       replaceFieldDefs, restoreDefaultFieldDefs,
