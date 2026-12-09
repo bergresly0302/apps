@@ -10,6 +10,7 @@ import { apiSecurityMiddleware } from './api-security'
 import { journalMiddleware } from './journal-store'
 import { fileStoreMiddleware } from './file-store'
 import { backupMiddleware } from './backup-store'
+import { clientStateMiddleware } from './client-state-store'
 
 const appRoot = path.resolve(process.cwd())
 const distRoot = path.join(appRoot, 'dist')
@@ -22,6 +23,7 @@ const middleware = [
   liveEventsMiddleware(),
   accountMiddleware(dataRoot),
   apiSecurityMiddleware(dataRoot),
+  clientStateMiddleware(dataRoot),
   mapStoreMiddleware(dataRoot),
   sharedStoreMiddleware(dataRoot),
   instanceMiddleware(dataRoot),

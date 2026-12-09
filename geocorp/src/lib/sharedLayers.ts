@@ -91,26 +91,21 @@ export const uploadRecord = async <T extends SharedRecord>(collection: SharedCol
   }
 }
 
-export const patchRecord = async (collection: SharedCollection, id: string, patch: Record<string, unknown>): Promise<boolean> => {
-  try {
-    const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(patch),
-    })
-    return res.ok
-  } catch {
-    return false
-  }
+export const patchRecord = async (collection: SharedCollection, id: string, patch: Record<string, unknown>): Promise<void> => {
+  const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  }).catch(() => null)
+  if (res?.ok) return
+  throw new Error(`Could not save ${collection} changes: the GeoCorp server did not confirm the change.`)
 }
 
-/** Delete on the server; when it is unreachable the deletion is queued. */
+/** Delete on the server and fail visibly if the SQLite-backed service did not commit it. */
 export const deleteRecord = async (collection: SharedCollection, id: string): Promise<void> => {
-  try {
-    const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}`, { method: 'DELETE' })
-    if (res.ok) return
-  } catch { /* queued below */ }
-  writePending([...readPending().filter((p) => !(p.collection === collection && p.id === id)), { collection, id }])
+  const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null)
+  if (res?.ok) return
+  throw new Error(`Could not delete ${collection} item: the GeoCorp server did not confirm the change.`)
 }
 
 const fetchRecord = async <T extends SharedRecord>(collection: SharedCollection, id: string): Promise<T | null> => {

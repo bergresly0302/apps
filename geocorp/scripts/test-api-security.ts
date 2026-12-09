@@ -6,11 +6,12 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import { accountMiddleware } from './account-store'
 import { apiSecurityMiddleware } from './api-security'
+import { clientStateMiddleware } from './client-state-store'
 import { profileMiddleware, readProfile } from './profile-store'
 import { appendJournal, journalMiddleware } from './journal-store'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'geocorp-api-security-'))
-const chain = [accountMiddleware(root), apiSecurityMiddleware(root), profileMiddleware(root), journalMiddleware(root)]
+const chain = [accountMiddleware(root), apiSecurityMiddleware(root), clientStateMiddleware(root), profileMiddleware(root), journalMiddleware(root)]
 type Result = { status: number; body: Record<string, unknown>; headers: Record<string, string> }
 const call = (method: string, url: string, body = '', cookie = '', origin = 'https://geocorp.test') => new Promise<Result>((resolve) => {
   const req = Readable.from(body ? [Buffer.from(body)] : []) as any
@@ -32,6 +33,8 @@ async function main() {
   try {
     const anonymous = await call('GET', '/api/sync?since=0', '', '', '')
     assert.equal(anonymous.status, 401, 'shared sync data must not be readable anonymously')
+    const anonymousState = await call('GET', '/api/device-state', '', '', '')
+    assert.equal(anonymousState.status, 401, 'device state must not be readable anonymously')
 
     const setup = await call('POST', '/api/accounts/setup', JSON.stringify({ name: 'Admin', email: 'admin@example.test', password: 'GeoCorp!2026' }))
     assert.equal(setup.status, 200)
@@ -40,6 +43,13 @@ async function main() {
     assert.match(cookieHeader, /HttpOnly/)
     assert.match(cookieHeader, /SameSite=Strict/)
     const cookie = cookieHeader.split(';')[0]
+
+    const stateWrite = await call('PUT', '/api/device-state', JSON.stringify({ changes: { 'geocorp.devicePrefs.v1': '{\"autoSync\":true}', 'geocorp.draft.company.1': '{\"name\":\"Acme\"}' } }), cookie)
+    assert.equal(stateWrite.status, 200, 'authenticated device state is saved')
+    const stateRead = await call('GET', '/api/device-state', '', cookie, '')
+    assert.deepEqual(stateRead.body.state, { 'geocorp.devicePrefs.v1': '{\"autoSync\":true}', 'geocorp.draft.company.1': '{\"name\":\"Acme\"}' })
+    const secretState = await call('PUT', '/api/device-state', JSON.stringify({ changes: { 'geocorp.session.v1': '{\"token\":\"secret\"}' } }), cookie)
+    assert.equal(secretState.status, 400, 'browser auth tokens are not copied into the database state table')
 
     const pull = await call('GET', '/api/sync?since=0', '', cookie, '')
     assert.equal(pull.status, 200, 'session cookie authorizes a shared-data read')

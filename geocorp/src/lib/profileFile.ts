@@ -220,7 +220,7 @@ export const scheduleProfileSave = () => {
   timer = setTimeout(() => {
     timer = null
     void flushProfile()
-  }, 400)
+  }, 0)
 }
 
 /**

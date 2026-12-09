@@ -27,6 +27,8 @@ const DB_VERSION = 1
 const STORE = 'kv'
 
 let dbPromise: Promise<IDBDatabase | null> | null = null
+let persistentWritesDisabled = false
+const volatileValues = new Map<string, string>()
 
 const openDb = (): Promise<IDBDatabase | null> => {
   if (dbPromise) return dbPromise
@@ -54,6 +56,8 @@ const openDb = (): Promise<IDBDatabase | null> => {
 
 /** Write one key into the expanded store. Returns false when unavailable. */
 export const browserStoreSet = async (key: string, value: string): Promise<boolean> => {
+  volatileValues.set(key, value)
+  if (persistentWritesDisabled) return false
   const db = await openDb()
   if (!db) return false
   return new Promise((resolve) => {
@@ -83,6 +87,9 @@ const idbGet = async (db: IDBDatabase, key: string): Promise<unknown> =>
 
 /** Read one key from the expanded store. Undefined when absent/unavailable. */
 export const browserStoreGet = async (key: string): Promise<string | undefined> => {
+  const inMemory = volatileValues.get(key)
+  if (inMemory !== undefined) return inMemory
+  if (persistentWritesDisabled) return undefined
   const db = await openDb()
   if (!db) return undefined
   const value = await idbGet(db, key)
@@ -115,6 +122,25 @@ export const keepOversized = (key: string, value: string): void => {
   try { localStorage.removeItem(key) } catch { /* blocked */ }
 }
 
+export const disableBrowserStorePersistence = (): void => { persistentWritesDisabled = true }
+
+/** Remove the old browser cache only after the SQLite-backed sync succeeds. */
+export const purgeBrowserStore = async (): Promise<void> => {
+  persistentWritesDisabled = true
+  const db = await openDb()
+  db?.close()
+  dbPromise = null
+  volatileValues.clear()
+  await new Promise<void>((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(DB_NAME)
+      req.onsuccess = () => resolve()
+      req.onerror = () => resolve()
+      req.onblocked = () => resolve()
+    } catch { resolve() }
+  })
+}
+
 export const browserStoreHydrate = async (keys: readonly string[]): Promise<boolean> => {
   const db = await openDb()
   if (!db) return false
@@ -123,6 +149,7 @@ export const browserStoreHydrate = async (keys: readonly string[]): Promise<bool
     const value = await idbGet(db, key)
     if (typeof value !== 'string') continue
     found = true
+    volatileValues.set(key, value)
     try {
       localStorage.setItem(key, value)
       oversized.delete(key)

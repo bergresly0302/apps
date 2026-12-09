@@ -104,9 +104,9 @@ export const listVectorLayers = async (): Promise<VectorOverlayLayer[]> => {
 }
 
 export const removeVectorLayer = async (id: string): Promise<void> => {
-  await idbDelete(id)
-  /* Removed for every device (queued if the server is unreachable right now). */
+  /* Commit deletion to SQLite first so a failed request never hides the layer. */
   await deleteRecord('overlays', id)
+  await idbDelete(id)
   window.dispatchEvent(new Event(VECTOR_LAYERS_EVENT))
 }
 

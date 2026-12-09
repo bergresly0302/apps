@@ -13,6 +13,7 @@ const policyFor = (path: string, method: string): PermissionCode[] => {
   const read = method === 'GET' || method === 'HEAD'
   if (path === '/api/profile' || path === '/api/sync') return read ? ['companies.view'] : ['companies.create', 'companies.edit', 'companies.archive', 'companies.delete', 'forms.edit', 'fields.edit', 'settings.categories.manage', 'settings.roles.manage', 'settings.organization.manage', 'settings.appearance.manage', 'settings.map.manage']
   if (/^\/api\/conflicts\//.test(path)) return [read ? 'companies.view' : 'companies.edit']
+  if (path === '/api/device-state') return ['companies.view']
   if (path === '/api/instance') return ['companies.view']
   if (path === '/api/health' || path === '/api/verify') return ['settings.backup.manage']
   if (path === '/api/backups/settings') return ['settings.backup.manage']

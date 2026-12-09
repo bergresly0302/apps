@@ -704,7 +704,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!syncEnabled()) return
     if (trackChanges(prev, companies)) {
       setCompanies((list) => relabel(list))
-      schedulePushRef.current(400)
+      schedulePushRef.current(0)
     }
   }, [companies])
 

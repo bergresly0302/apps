@@ -21,6 +21,7 @@
  * approves it. There are no built-in/demo accounts: the first person to open
  * a new installation creates the administrator account (first-run setup).
  */
+import { flushDiskState } from './diskState'
 
 export type AccountStatus = 'pending' | 'active' | 'rejected' | 'suspended'
 
@@ -318,6 +319,14 @@ export async function initAccounts(): Promise<{ server: boolean; setupRequired: 
     if (imported?.status === 200) needsSetup = Boolean(imported.body.setupRequired)
   }
   setSetupFlag(needsSetup)
+  /* The HttpOnly server cookie survives a reload even when browser storage is
+     volatile. Rebuild the non-secret in-memory session view from the account
+     server before rendering the authenticated routes. */
+  if (probe.body.signedIn === true && typeof probe.body.me === 'string') {
+    const listed = Array.isArray(probe.body.accounts) ? probe.body.accounts as Account[] : []
+    const account = listed.find((item) => item.id === probe.body.me)
+    if (account) startSession(account)
+  }
   /* Sessions without a server token (older builds, demo logins, an offline
      sign-in before this reload) sign in once more against the server. */
   const session = getSession()
@@ -611,18 +620,19 @@ export function startSession(account: Pick<Account, 'email' | 'name' | 'roleId' 
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify(session))
   } catch { /* in-memory only */ }
+  try { window.dispatchEvent(new Event('geocorp:session-ready')) } catch { /* non-DOM */ }
   return session
 }
 
 export function endSession() {
   offlineCredential = null
   const token = getSession()?.token
-  if (token) {
-    void fetch('/api/auth/logout', { method: 'POST', headers: { 'x-geocorp-session': token } }).catch(() => undefined)
-  }
-  try {
-    localStorage.removeItem(SESSION_KEY)
-  } catch { /* nothing to clear */ }
+  /* Flush in-flight device settings/drafts before revoking the server session. */
+  void flushDiskState().finally(() => {
+    void fetch('/api/auth/logout', { method: 'POST', headers: token ? { 'x-geocorp-session': token } : {} }).catch(() => undefined)
+  })
+  try { localStorage.removeItem(SESSION_KEY) } catch { /* nothing to clear */ }
+  try { window.dispatchEvent(new Event('geocorp:session-ended')) } catch { /* non-DOM */ }
 }
 
 /**

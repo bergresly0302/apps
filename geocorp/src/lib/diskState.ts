@@ -1,0 +1,130 @@
+import { replaceVolatileStorage, snapshotVolatileStorage, subscribeVolatileStorage } from './volatileStorage'
+
+const PROFILE_KEYS = new Set([
+  'geocorp.records.v1', 'geocorp.fields.v1', 'geocorp.categories.v1', 'geocorp.prefs.v1',
+  'geocorp.raster.hidden.v1', 'geocorp.raster.hiddenStreaming.v1', 'geocorp.raster.kindOverrides.v1',
+  'geocorp.roles.v1', 'geocorp.organization.v1',
+])
+const forbiddenKey = (key: string) => !key.startsWith('geocorp.') || PROFILE_KEYS.has(key) ||
+  /^geocorp\.(?:accounts|session|resets|auth)(?:\.|$)/i.test(key) ||
+  /(?:^|\.)(?:pass(?:word|hash)?|credential|secret|token)(?:\.|$)/i.test(key)
+const containsSecret = (value: unknown): boolean => {
+  if (!value || typeof value !== 'object') return false
+  if (Array.isArray(value)) return value.some(containsSecret)
+  return Object.entries(value as Record<string, unknown>).some(([key, child]) =>
+    /password|passhash|credential|secret|token/i.test(key) || containsSecret(child))
+}
+
+let ready = false
+let flushing: Promise<void> | null = null
+let hydrating: Promise<boolean> | null = null
+let scheduled = false
+let lastError: string | null = null
+const pending = new Map<string, string | null>()
+const listeners = new Set<() => void>()
+const emit = () => listeners.forEach((listener) => listener())
+
+export type DiskStateStatus = { ready: boolean; pending: number; error: string | null }
+export const getDiskStateStatus = (): DiskStateStatus => ({ ready, pending: pending.size, error: lastError })
+export const subscribeDiskState = (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener) }
+
+function queueChange(key: string, value: string | null) {
+  if (!ready || forbiddenKey(key)) return
+  if (value !== null) {
+    try { if (containsSecret(JSON.parse(value))) return } catch { /* plain preference string */ }
+  }
+  pending.set(key, value)
+  emit()
+  if (ready) scheduleFlush()
+}
+
+function scheduleFlush() {
+  if (scheduled || !ready || pending.size === 0) return
+  scheduled = true
+  queueMicrotask(() => { scheduled = false; void flushDiskState() })
+}
+
+/** Commit every pending browser-compatibility write to the account's SQLite state table. */
+export async function flushDiskState(): Promise<void> {
+  if (!ready || pending.size === 0) return
+  if (flushing) { await flushing; if (pending.size && !lastError) return flushDiskState(); return }
+  const batch = new Map(pending)
+  for (const key of batch.keys()) pending.delete(key)
+  emit()
+  flushing = (async () => {
+    try {
+      const response = await fetch('/api/device-state', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ changes: Object.fromEntries(batch) }),
+        cache: 'no-store',
+      })
+      if (!response.ok) throw new Error(`SQLite save failed (HTTP ${response.status})`)
+      lastError = null
+    } catch (error) {
+      for (const [key, value] of batch) if (!pending.has(key)) pending.set(key, value)
+      lastError = error instanceof Error ? error.message : String(error)
+    } finally {
+      flushing = null
+      emit()
+    }
+  })()
+  return flushing
+}
+
+/**
+ * Load account-owned state from SQLite and migrate eligible legacy localStorage
+ * values. Server values win on duplicate keys; missing server values are copied
+ * from the old browser cache before that cache is deleted by the boot flow.
+ */
+export function hydrateDiskState(): Promise<boolean> {
+  if (hydrating) return hydrating
+  hydrating = (async () => {
+  ready = false
+  try {
+    const response = await fetch('/api/device-state', { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' } })
+    if (!response.ok) return false
+    const body = await response.json() as { ok?: boolean; state?: Record<string, string> }
+    if (!body.ok || !body.state || typeof body.state !== 'object') return false
+    const current = snapshotVolatileStorage()
+    const merged = { ...current }
+    const migration: Record<string, string | null> = {}
+    for (const [key, value] of Object.entries(current)) {
+      if (forbiddenKey(key)) continue
+      try { if (containsSecret(JSON.parse(value))) continue } catch { /* text preference */ }
+      if (Object.hasOwn(body.state, key)) merged[key] = body.state[key]
+      else migration[key] = value
+    }
+    for (const [key, value] of Object.entries(body.state)) if (!forbiddenKey(key)) merged[key] = value
+    replaceVolatileStorage(merged)
+    for (const [key, value] of Object.entries(migration)) pending.set(key, value)
+    ready = true
+    subscribeVolatileStorage(queueChange)
+    emit()
+    if (pending.size) await flushDiskState()
+    return lastError === null
+  } catch (error) {
+    lastError = error instanceof Error ? error.message : String(error)
+    emit()
+    return false
+  }
+  })()
+  const active = hydrating
+  void active.finally(() => { if (hydrating === active) hydrating = null })
+  return active
+}
+
+export function clearAccountDiskState(): void {
+  ready = false
+  lastError = null
+  pending.clear()
+  for (const key of Object.keys(snapshotVolatileStorage())) if (!forbiddenKey(key)) localStorage.removeItem(key)
+  emit()
+}
+
+/** Retry as soon as connectivity returns; persistent writes never fall back to browser disk. */
+if (typeof window !== 'undefined') {
+  window.addEventListener('geocorp:session-ready', () => { void hydrateDiskState() })
+  window.addEventListener('geocorp:session-ended', () => clearAccountDiskState())
+}
