@@ -5,20 +5,61 @@ Implementation of the consolidated master specification
 cross-platform company mapping and management product for multi-organization groups.
 
 Bilingual (English / Arabic, full RTL). React 18 · TypeScript · Vite 5 · react-router-dom 6 · d3-geo + topojson-client.
-No CSS framework, no CDN assets, no network calls at runtime — the design system,
-icon set, basemap and service worker are all bundled.
+No CSS framework or CDN assets. The UI assets and bundled basemap are local; a running
+GeoCorp server provides shared accounts, records, maps, files, backups and synchronization.
 
 ---
 
-## Run it
+## Install and run (Windows, macOS, Linux)
+
+The installers download the source from this repository branch, build the UI and the **same-program local API/sync server**, install it in your user profile, preserve persistent app data separately from replaceable program files, and launch GeoCorp in your browser. No separately operated server is needed on a single computer. Install Node.js 20+ first on macOS/Linux (Windows installer offers Node.js LTS through `winget` when available). The first install needs internet access and may take several minutes while npm dependencies are fetched.
+
+- **Windows:** download [`install.ps1`](install.ps1), then run in PowerShell: `powershell -ExecutionPolicy Bypass -File .\\install.ps1`. A Start Menu shortcut is created for later launches.
+- **macOS/Linux:** download [`install.sh`](install.sh), then run `chmod +x install.sh && ./install.sh`. On Linux a launcher is installed at `~/.local/bin/geocorp` (and a desktop shortcut is added when a Desktop directory exists); on macOS run `~/.local/share/geocorp/GeoCorp` to launch again.
+
+By default the installer follows branch `arena/61fd2934-apps`; set `GEOCORP_REF` before running it to use a different branch, or `GEOCORP_HOME`, `GEOCORP_DATA_ROOT`, and `PORT` to change the installation/data locations and port. Persistent databases and files are in the separate `data/` directory under the data root. Keep that directory when upgrading or uninstalling. To make installer downloads available from a stable public URL, merge this branch and publish a release; these branch-targeted scripts are not a signed release package.
+
+**Local-server security:** installer launchers bind to `127.0.0.1` by default so the app is private to that computer. Set `HOST=0.0.0.0` in the launcher only when intentionally sharing it on a trusted LAN, and restrict access with the OS firewall. Do not expose the service to the internet without TLS and an appropriately secured deployment. No tenant/organization isolation is implemented.
+
+## Run from source
 
 ```bash
 npm install
 npm run dev        # http://localhost:5173  (binds 0.0.0.0)
-npm run build      # tsc --noEmit && vite build  → dist/
-npm run preview    # serves the production build
+npm run build      # typecheck + frontend bundle + production API server bundle
+npm run preview    # Vite preview with API middleware (evaluation only)
+npm run serve      # production static/API server (run after npm run build)
 npm run typecheck  # tsc --noEmit
 ```
+
+### Multi-user deployment (Docker)
+
+For a persistent shared instance, run the production container rather than deploying `dist/`
+as a static site. Docker Compose publishes port 3000 and persists the SQLite database, accounts,
+backups, maps and shared files under `./data/`:
+
+```bash
+mkdir -p data
+# On Linux, make the bind-mounted data directory writable by the container's `node` user (UID 1000):
+sudo chown -R 1000:1000 data
+docker compose up --build -d
+```
+
+Open `http://SERVER:3000` and use the first-run administrator setup screen. Put a TLS reverse
+proxy in front of the service for internet-facing use; forward the original `Host` and
+`X-Forwarded-Proto` headers, and restrict network access to the app server. The session cookie
+is `HttpOnly`, `SameSite=Strict`, and marked `Secure` when HTTPS is detected. Same-origin
+mutations are enforced; cross-origin `Origin` values are rejected. Do not mount `data/` as a
+public web directory or share it with untrusted processes.
+
+**Persistence and recovery:** stop writes before taking a filesystem-level copy of `data/` so
+SQLite and its associated files are consistent; alternatively use the in-app verified backup
+and restore workflow. Keep encrypted, off-host backup copies and test restores periodically.
+Set directory ownership/permissions so only the service account and backup operator can read
+`data/`. The compose file uses a local bind mount; production operators must provide monitored
+storage, TLS, firewalling, backup retention, and patching. `npm run preview` is for evaluation,
+not a hardened public deployment. A static-only host has no shared server and cannot support
+shared multi-user records.
 
 ## Screens (spec Part E)
 
@@ -256,11 +297,15 @@ nothing is trusted:
 | Role editor renders all 34 codes, grouped by domain | Users & roles → **Roles & permissions** → per-role modal, with the enforcement point printed under every code |
 | An unenforced code is a defect | Every code is checked on a route, a nav item, or an action; an automated audit confirms 34/34 consumers |
 | Viewer cannot create by any path | `companies.create` is checked on the toolbar button, the map toolbar, the empty state and the create form |
-| Field-restricted values hidden | Not implemented — tracked in `BUILD-NOTES.md` §5 as the remaining gap |
+| Server-side API authentication | Active account session required for shared data APIs; API writes also validate `Origin`; session cookies are HttpOnly and SameSite=Strict |
+| Server-side API authorization | Role permissions are checked for record read/write, map and shared-layer operations, file access, backups, and audit reads; metadata writes are filtered by their matching permission. UI checks are not the only boundary. |
+| Private values across sync / backup | Built-in passwords and fields marked private are stripped before shared storage and redacted from profile/sync/backup reads. This is local-only privacy, not per-user visibility for ordinary fields. |
 
-Route, navigation and action checks all read the same table, so a role change re-evaluates the
-whole app at once: the sidebar shrinks, guarded routes render the denied panel, and controls that
-need a code explain themselves instead of sitting there dead.
+The UI role table is backed by server checks for protected API operations, and individual
+metadata bundles are filtered by their corresponding permission. All active accounts still share
+one organization-wide dataset; there are no organization/tenant boundaries or per-user visibility
+rules for ordinary fields. Do not treat the current single-workspace model as tenant isolation or
+as sufficient for regulated workloads without a separate security review.
 
 ## Accessibility & responsiveness
 
@@ -284,6 +329,15 @@ need a code explain themselves instead of sitting there dead.
 
 ## Known scope boundaries
 
-Seeded data stands in for the server API; there is no backend in this build.
-Everything that would hit the network is simulated in `store.tsx` (sync,
-connectivity, storage quota) and is clearly labelled as such in the UI.
+A real server/API is included: SQLite-backed accounts and sessions, record and metadata sync,
+conflict tracking, map packages, shared layers, files, journals and backups. `npm run dev` and
+`npm run preview` attach those APIs as Vite middleware; `npm run serve` / Docker provide the
+production static+API server. Browser-local storage remains the immediate/offline working copy.
+
+Remaining product boundaries: this is one shared workspace, not a multi-tenant service; there
+are no per-organization data boundaries or row-level ownership rules. Private fields are omitted
+from shared storage and remain local to the browser that entered them; ordinary fields are shared
+with every member who has `companies.view`. Role checks cover the documented server API groups,
+but role-specific field visibility and external security review are still needed before handling
+regulated data. The Docker deployment recipe is documented, while a real host, TLS proxy, durable
+volume, monitoring and restore drill still need deployment-owner validation.

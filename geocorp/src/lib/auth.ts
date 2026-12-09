@@ -277,9 +277,16 @@ export async function refreshAccounts(): Promise<boolean> {
   if (!r || r.status !== 200) return false
   setSetupFlag(Boolean(r.body.setupRequired))
   if (!r.body.signedIn) { pendingListeners.forEach((l) => l()); return true }
-  const local = new Map(readAccounts().map((a) => [a.id, a]))
+  const cached = readAccounts()
+  const local = new Map(cached.map((a) => [a.id, a]))
   const list = (Array.isArray(r.body.accounts) ? r.body.accounts : []) as Account[]
-  writeAccounts(list.map((a) => ({ ...a, passHash: local.get(a.id)?.passHash ?? '' })))
+  const serverAccounts = list.map((a) => ({ ...a, passHash: local.get(a.id)?.passHash ?? '' }))
+  const serverIds = new Set(serverAccounts.map((a) => a.id))
+  /* The server only reveals the current member's account to non-admins. Keep
+     credentials this device already verified for offline sign-in, without
+     restoring any other server account details to the local cache. */
+  const offlineOnly = cached.filter((a) => a.passHash && !serverIds.has(a.id))
+  writeAccounts([...serverAccounts, ...offlineOnly])
   return true
 }
 

@@ -1,0 +1,15 @@
+services:
+  geocorp:
+    build: .
+    image: geocorp:local
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      GEOCORP_DATA_ROOT: /app
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/app/data
+    init: true

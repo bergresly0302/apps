@@ -12842,14 +12842,32 @@ the Arabic dictionary — `parseImportFile` and the Import page now load it.
 Device checklist for the final manual pass (desktop + phone):
 `docs/DEVICE-CHECKLIST.md`.
 
-### Open items / honest notes
+### Open items / honest notes (updated 2026-12-08)
 
-- `GET/POST /api/sync` and `/api/profile` do not yet require a signed-in
-  session (every other data endpoint does). Records still only travel between
-  devices on the same network as the server, but anyone on that network could
-  read or write them. Recommendation: require a session (offline edits stay
-  queued until sign-in). Awaiting the user's decision.
+The earlier note that profile/sync were unauthenticated is superseded: current
+API middleware requires an active session, applies role permission checks to
+shared-data endpoints, filters profile/sync metadata by permission, and limits
+account enumeration. Session cookies are HttpOnly + SameSite=Strict; mutation
+requests validate Origin. Built-in passwords and fields marked private are
+redacted before shared persistence and from profile/sync/backup reads. Tests
+for these boundaries live in `scripts/test-api-security.ts` and
+`scripts/test-private-field-redaction.ts`.
+
+Still open before calling a hosted deployment fully production-ready:
+
+- This is a single shared workspace, not a tenant-isolated multi-organization
+  service. Ordinary company data is visible to members with `companies.view`;
+  per-user field visibility/ownership is not implemented.
+- Docker Compose and the production server are built and the local production
+  server is smoke-tested. A customer-hosted TLS proxy, persistent volume,
+  monitoring, backup retention and restore drill need deployment-owner testing.
 - Measurements above are from this sandbox (Node 22, jsdom); real-device
-  frame rates are part of the checklist.
+  frame rates are part of `docs/DEVICE-CHECKLIST.md`.
 - Unused i18n keys left from removed features (`forms.changelog1-3`,
   `fb.anonymous*`, `fb.approval*`, …) can be pruned later; they cost ~2 KB.
+
+### Packaging & dependency hardening (2026-12-09)
+
+- Added cross-platform user-level installers: `install.ps1` for Windows (offers Node.js LTS via winget, creates a Start Menu shortcut) and executable `install.sh` for macOS/Linux (user-local launcher and optional Linux desktop shortcut). Both download the selected GitHub branch, install dependencies, build the frontend and bundled production API server, preserve data outside replaceable app files, and launch the local app. Installer launchers default to loopback-only (`127.0.0.1`). They require Node.js 20+ and internet access for the initial install; installer scripts are not signed native binaries.
+- Added `npm start`, the bundled server build, and Node.js >=20 engine declaration. Upgraded React Router to 7.18.7 and Vite to 6.4.6 to clear `npm audit` findings; the complete current audit reports zero vulnerabilities.
+- Verification after these changes: full `npm test`, `npm run build`, `npx tsc --noEmit`, `git diff --check`, and `npm audit` pass. The production build still reports existing mixed-import/chunk-size advisories. Windows installer execution and customer-hosted deployment/recovery procedures have not been validated on real target hosts.
