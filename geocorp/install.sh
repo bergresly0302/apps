@@ -7,7 +7,7 @@ REF="${GEOCORP_REF:-arena/61fd2934-apps}"
 APP_HOME="${GEOCORP_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/geocorp}"
 APP_DIR="$APP_HOME/app"
 DATA_ROOT="${GEOCORP_DATA_ROOT:-$APP_HOME}"
-PORT="${PORT:-3000}"
+PORT="${PORT:-5173}"
 TMP_DIR="$(mktemp -d)"
 
 cleanup() { rm -rf "$TMP_DIR"; }

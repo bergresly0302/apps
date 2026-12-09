@@ -25,17 +25,18 @@ By default the installer follows branch `arena/61fd2934-apps`; set `GEOCORP_REF`
 
 ```bash
 npm install
-npm run dev        # http://localhost:5173  (binds 0.0.0.0)
+npm run dev        # complete app + API server at http://localhost:5173; no separate server command
 npm run build      # typecheck + frontend bundle + production API server bundle
 npm run preview    # Vite preview with API middleware (evaluation only)
-npm run serve      # production static/API server (run after npm run build)
+npm run serve      # production static/API server on http://localhost:5173
+npm start          # bundled production static/API server on http://localhost:5173
 npm run typecheck  # tsc --noEmit
 ```
 
 ### Multi-user deployment (Docker)
 
 For a persistent shared instance, run the production container rather than deploying `dist/`
-as a static site. Docker Compose publishes port 3000 and persists the SQLite database, accounts,
+as a static site. Docker Compose publishes port 5173 and persists the SQLite database, accounts,
 backups, maps and shared files under `./data/`:
 
 ```bash
@@ -45,7 +46,7 @@ sudo chown -R 1000:1000 data
 docker compose up --build -d
 ```
 
-Open `http://SERVER:3000` and use the first-run administrator setup screen. Put a TLS reverse
+Open `http://SERVER:5173` and use the first-run administrator setup screen. Put a TLS reverse
 proxy in front of the service for internet-facing use; forward the original `Host` and
 `X-Forwarded-Proto` headers, and restrict network access to the app server. The session cookie
 is `HttpOnly`, `SameSite=Strict`, and marked `Secure` when HTTPS is detected. Same-origin

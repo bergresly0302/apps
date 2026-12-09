@@ -5,7 +5,7 @@ $Ref = if ($env:GEOCORP_REF) { $env:GEOCORP_REF } else { 'arena/61fd2934-apps' }
 $AppHome = if ($env:GEOCORP_HOME) { $env:GEOCORP_HOME } else { Join-Path $env:LOCALAPPDATA 'GeoCorp' }
 $AppDir = Join-Path $AppHome 'app'
 $DataRoot = if ($env:GEOCORP_DATA_ROOT) { $env:GEOCORP_DATA_ROOT } else { $AppHome }
-$Port = if ($env:PORT) { $env:PORT } else { '3000' }
+$Port = if ($env:PORT) { $env:PORT } else { '5173' }
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("GeoCorp-install-" + [guid]::NewGuid().ToString('N'))
 
 function Stop-Install([string]$Message) {

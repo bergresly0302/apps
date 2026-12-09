@@ -14,7 +14,7 @@ import { backupMiddleware } from './backup-store'
 const appRoot = path.resolve(process.cwd())
 const distRoot = path.join(appRoot, 'dist')
 const dataRoot = path.resolve(process.env.GEOCORP_DATA_ROOT || appRoot)
-const port = Number(process.env.PORT || 3000)
+const port = Number(process.env.PORT || 5173)
 const host = process.env.HOST || '0.0.0.0'
 const version = (() => { try { return (JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')) as { version: string }).version } catch { return '0' } })()
 
