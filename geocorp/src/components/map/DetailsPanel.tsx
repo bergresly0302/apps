@@ -287,8 +287,8 @@ export function DetailsPanel({
                 [t('field.syncState'), company.syncState === 'synced' ? t('header.syncedAgo', { when: '' }).trim() || t('header.online') : company.syncState === 'conflict' ? t('dash.conflicts') : t('dash.pendingSync')],
                 [t('details.lastModified'), relative(company.updatedAt)],
                 [t('field.healthScore'), `${company.healthScore}/100`],
-                [t('field.employees'), num(company.employees)],
-                [t('field.revenue'), money(company.revenue)],
+                [t('field.employees'), company.employees === null ? '—' : num(company.employees)],
+                [t('field.revenue'), company.revenue === null ? '—' : money(company.revenue)],
               ].map(([k, v]) => (
                 <div key={k} className="dp-meta__row">
                   <span className="t-xs t-subtle">{k}</span>

@@ -92,47 +92,26 @@ await settle()
 const openMs = performance.now() - t0
 
 const rows = () => container.querySelectorAll('tbody > tr[data-row]').length
-/* Spacers are rendered only when non-zero: report [above, below] by position. */
-const spacers = (): [number, number] => {
-  const body = container.querySelector('tbody')
-  if (!body) return [0, 0]
-  const kids = [...body.children] as HTMLElement[]
-  const h = (el: HTMLElement | undefined) => (el?.classList.contains('win-spacer') ? parseFloat(el.style.height || '0') : 0)
-  return [h(kids[0]), h(kids[kids.length - 1])]
-}
-
-
 /* 1 ---------------------------------------------------------------------- */
 const pageText = container.textContent ?? ''
-check('Companies page opens with 5,000 companies', rows() > 0, `${Math.round(openMs)} ms in jsdom`)
+check('Companies page opens with 5,000 companies', rows() === 60, `${Math.round(openMs)} ms; 60 records on page 1`)
 check('the result count shows all 5,000', /5[,.\u202f\u00a0]?000/.test(pageText))
+check('pagination limits the first page to 60 companies', pageText.includes('Page 1 of 84'))
 
-/* 2 ---------------------------------------------------------------------- */
-const firstWindow = rows()
-check('only a window of rows is rendered', firstWindow > 0 && firstWindow < 200, `${firstWindow} of ${N} rows in the DOM`)
-const [top0, bottom0] = spacers()
-check('a spacer stands in for the rest', top0 === 0 && bottom0 > 100_000, `${Math.round(bottom0)} px below`)
-
-/* 3 ---------------------------------------------------------------------- */
-const tbody = container.querySelector('tbody') as HTMLElement
-const ROW = 64
-/* Pretend the page is scrolled 1,000 rows down and every row is 64 px tall. */
-tbody.getBoundingClientRect = () => ({ top: -ROW * 1000, bottom: -ROW * 1000 + ROW * N, left: 0, right: 1000, width: 1000, height: ROW * N, x: 0, y: -ROW * 1000, toJSON() {} }) as DOMRect
-await act(async () => { window.dispatchEvent(new Event('scroll')) })
-await settle(30, 4)
-const [top1, bottom1] = spacers()
-/* Rows above the window = top spacer / row height; with 12 rows of overscan the
-   window must start just before row 1,000. */
-const startRow = Math.round(top1 / ROW)
-check('scrolling moves the window to the rows on screen', startRow >= 980 && startRow <= 1000, `window starts at row ${startRow}`)
-check('the window stays small after scrolling', rows() < 200, `${rows()} rows`)
-check('spacers keep the list height (top grows, bottom shrinks)', top1 > 50_000 && bottom1 < bottom0, `top ${Math.round(top1)} px · bottom ${Math.round(bottom1)} px`)
-
-/* 5 ---------------------------------------------------------------------- */
-/* Rows report height 0 / top 0 (not laid out): the old code counted them as
-   columns of one line and grew the window until all 5,000 were rendered. */
-await settle(30, 6)
-check('unmeasured rows do not grow the window', rows() < 200, `${rows()} rows after several frames`)
+const next = [...container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.getAttribute('aria-label') === 'Next')
+if (next) {
+  const firstPageNames = [...container.querySelectorAll('tbody > tr[data-row]')].map((row) => row.textContent).join('|')
+  await act(async () => { next.click() })
+  await settle()
+  const secondPageNames = [...container.querySelectorAll('tbody > tr[data-row]')].map((row) => row.textContent).join('|')
+  check('Next page navigates to a different bounded batch', container.textContent?.includes('Page 2 of 84') === true && rows() === 60 && secondPageNames !== firstPageNames)
+  const previous = [...container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.getAttribute('aria-label') === 'Previous')
+  if (previous) {
+    await act(async () => { previous.click() })
+    await settle()
+    check('Previous returns to the first page', container.textContent?.includes('Page 1 of 84') === true && rows() === 60)
+  } else check('Previous page control found', false)
+} else check('Next page control found', false)
 
 /* 4 ---------------------------------------------------------------------- */
 const cardsBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.getAttribute('aria-label') === 'Cards' || b.textContent?.trim() === 'Cards')
@@ -140,7 +119,7 @@ if (cardsBtn) {
   await act(async () => { cardsBtn.click() })
   await settle()
   const cards = container.querySelectorAll('.card-grid > [data-row]').length
-  check('card layout is windowed too', cards > 0 && cards < 400, `${cards} cards in the DOM`)
+  check('card layout remains bounded to the current page', cards > 0 && cards <= 60, `${cards} cards in the DOM`)
 } else {
   check('card layout switch found', false)
 }

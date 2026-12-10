@@ -524,14 +524,15 @@ const syncEnabled = (): boolean => getProfileStatus().mode === 'file' || serverK
 /** New ids never collide across devices (two devices offline could pick the same 4-digit id before). */
 export const newCompanyId = (): string => `c-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 
-function buildCompanyRecord(input: Partial<Company>, actorName: string): Company {
+function buildCompanyRecord(input: Partial<Company>, actorName: string, options: { preserveImportedBlanks?: boolean } = {}): Company {
   const id = newCompanyId()
+  const preserveImportedBlanks = options.preserveImportedBlanks === true
   const now = new Date().toISOString()
   return normalizeCompany({
     id,
-    name: input.name || 'Untitled company',
-    categoryId: input.categoryId || 'technology',
-    statusId: input.statusId || 'active',
+    name: preserveImportedBlanks ? input.name ?? '' : input.name || 'Untitled company',
+    categoryId: preserveImportedBlanks ? input.categoryId ?? '' : input.categoryId || 'technology',
+    statusId: preserveImportedBlanks ? input.statusId ?? '' : input.statusId || 'active',
     country: input.country || '',
     region: input.region || '',
     city: input.city || '',
@@ -541,8 +542,8 @@ function buildCompanyRecord(input: Partial<Company>, actorName: string): Company
     phone: input.phone || '',
     email: input.email || '',
     website: input.website || '',
-    employees: input.employees ?? 0,
-    revenue: input.revenue ?? 0,
+    employees: preserveImportedBlanks ? input.employees ?? null : input.employees ?? 0,
+    revenue: preserveImportedBlanks ? input.revenue ?? null : input.revenue ?? 0,
     description: input.description || '',
     tags: input.tags || [],
     contacts: input.contacts || [],
@@ -570,7 +571,7 @@ function buildCompanyRecord(input: Partial<Company>, actorName: string): Company
     serialNumber: input.serialNumber || '',
     registerCode: input.registerCode || '',
     logo: input.logo ?? null,
-  }, id)
+  }, id, { preserveImportedBlanks })
 }
 
 export interface Organization { name: string; country: string; currency: string; timezone: string; units?: 'metric' | 'imperial'; dateFormat?: string }
@@ -1025,7 +1026,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const createCompanies = useCallback((inputs: Partial<Company>[]) => {
     if (!inputs.length) return []
     const actorName = actorRef.current.name
-    const records = inputs.map((input) => buildCompanyRecord(input, actorName))
+    const records = inputs.map((input) => buildCompanyRecord(input, actorName, { preserveImportedBlanks: true }))
     setCompanies((prev) => [...records, ...prev])
     return records
   }, [])

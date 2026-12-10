@@ -35,6 +35,8 @@ export interface AttachedFile {
   name: string
   /** Bundled asset path; real deployments use the API download URL. */
   src: string
+  /** Original relative path inside the imported folder/archive, retained for search and audit. */
+  path?: string
   kind: 'photo' | 'document'
   /** Optional caption shown in the gallery and lightbox. */
   caption?: string
@@ -61,8 +63,8 @@ export interface Company {
   phone: string;
   email: string;
   website: string;
-  employees: number;
-  revenue: number;
+  employees: number | null;
+  revenue: number | null;
   description: string;
   tags: string[];
   contacts: Contact[];

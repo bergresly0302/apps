@@ -115,7 +115,7 @@ const makeCategoryResolver = (categories: { id: string; name: string; labels?: P
     || LANGS.some((lang) => normKey(c.labels?.[lang.id] ?? '') === n)
     || (!isCategoryCustomized(c.id) && LANGS.some((l) => normKey(translate(l.id as Lang, `cat.${c.id}`, undefined, c.name)) === n)),
   )
-  return byName?.id ?? 'technology'
+  return byName?.id ?? ''
 }
 
 const makeStatusResolver = (statuses: { id: string; name: string; labels?: Partial<Record<Lang, string>> }[]) => (raw: string) => {
@@ -133,7 +133,7 @@ const makeStatusResolver = (statuses: { id: string; name: string; labels?: Parti
     || LANGS.some((lang) => normKey(s.labels?.[lang.id] ?? '') === n)
     || LANGS.some((l) => normKey(translate(l.id as Lang, `status.${s.id}`, undefined, s.name)) === n),
   )
-  return byName?.id ?? 'active'
+  return byName?.id ?? ''
 }
 
 interface ValidationIssue { row: number; field: string; message: string; tone: 'warning' | 'danger' }
@@ -381,7 +381,7 @@ export function ImportExport() {
 
   const issues = useMemo<ValidationIssue[]>(() => {
     const out: ValidationIssue[] = []
-    const nameEmpty = t('io.issueNameEmpty', 'Company name is missing — imported with a generated label')
+    const nameEmpty = t('io.issueNameEmpty', 'Company name is missing — the imported company name will stay empty')
     const cityEmpty = t('io.issueCityEmpty', 'City is missing — imported without a city')
     for (const column of columns) if (!mapping[column]) {
       out.push({ row: 1, field: column, message: `Column “${column}” is not mapped and will not be imported.`, tone: 'warning' })
@@ -394,9 +394,20 @@ export function ImportExport() {
     const fileSeen = new Map<string, number>()
     const companyById = new Map(companies.map((company) => [company.id, company]))
     const companyByNameCity = new Map(companies.map((company) => [`${normKey(company.name)}|${normKey(company.city)}`, company]))
+    const categoryResolver = makeCategoryResolver(categories.length ? categories : seedCategories)
+    const statusField = fieldDefs.find((def) => def.key === 'statusId')
+    const statusResolver = makeStatusResolver(statusChoices(fieldDefs, seedStatuses, t).map((item) => ({
+      id: item.id, name: item.label, labels: statusField?.optionLabels?.[item.id],
+    })))
+    const importanceField = fieldDefs.find((def) => def.key === 'importance')
+    const typeField = fieldDefs.find((def) => def.key === 'type')
     for (const { index, record } of mapped) {
       if (!record.name) out.push({ row: index, field: 'name', message: nameEmpty, tone: 'warning' })
       if (!record.city) out.push({ row: index, field: 'city', message: cityEmpty, tone: 'warning' })
+      if (record.categoryId?.trim() && !categoryResolver(record.categoryId)) out.push({ row: index, field: 'categoryId', message: t('io.issueUnknownCategory', 'Unrecognized category “{value}” — left empty').replace('{value}', record.categoryId), tone: 'warning' })
+      if (record.statusId?.trim() && !statusResolver(record.statusId)) out.push({ row: index, field: 'statusId', message: t('io.issueUnknownStatus', 'Unrecognized status “{value}” — left empty').replace('{value}', record.statusId), tone: 'warning' })
+      if (record.importance?.trim() && (!importanceField || !resolveOptionValue(importanceField, record.importance, true))) out.push({ row: index, field: 'importance', message: t('io.issueUnknownImportance', 'Unrecognized importance “{value}” — left empty').replace('{value}', record.importance), tone: 'warning' })
+      if (record.type?.trim() && (!typeField || !resolveOptionValue(typeField, record.type, true))) out.push({ row: index, field: 'type', message: t('io.issueUnknownType', 'Type “{value}” is not in your configured options — left empty').replace('{value}', record.type), tone: 'warning' })
       if (record.name && record.city) {
         const fileKey = `${record.name.trim().toLowerCase()}|${record.city.trim().toLowerCase()}`
         const first = fileSeen.get(fileKey)
@@ -517,6 +528,10 @@ export function ImportExport() {
       }
       const importanceDef = fieldDefs.find((d) => d.key === 'importance')
       const typeDef = fieldDefs.find((d) => d.key === 'type')
+      const importedCategory = record.categoryId?.trim() ? resolveCategory(record.categoryId) : ''
+      const importedStatus = record.statusId?.trim() ? resolveStatus(record.statusId) : ''
+      const importedImportance = record.importance?.trim() && importanceDef ? resolveOptionValue(importanceDef, record.importance, true) : ''
+      const importedType = record.type?.trim() && typeDef ? resolveOptionValue(typeDef, record.type, true) : ''
       const latNum = toNumberLoose(record.lat)
       const lngNum = toNumberLoose(record.lng)
       const tags = (record.tags ?? '')
@@ -550,8 +565,8 @@ export function ImportExport() {
           number: record.number ?? '',
           serialNumber: record.serialNumber ?? '',
           registerCode: record.registerCode ?? '',
-          employees: toNumberLoose(record.employees) ?? 0,
-          revenue: toNumberLoose(record.revenue) ?? 0,
+          employees: toNumberLoose(record.employees),
+          revenue: toNumberLoose(record.revenue),
           healthScore: 50,
           lat: toNumberLoose(record.lat),
           lng: toNumberLoose(record.lng),
@@ -576,18 +591,19 @@ export function ImportExport() {
             name: logoFromArchive.name,
             src: logoFromArchive.src,
             kind: 'photo' as const,
+            ...(logoFromArchive.path ? { path: logoFromArchive.path } : {}),
             ...(logoFromArchive.caption ? { caption: logoFromArchive.caption } : {}),
           },
         } : {}),
-        name: record.name || existing?.name || t('io.unnamedImportRow', 'Imported row {row}').replace('{row}', String(index)),
+        name: record.name?.trim() || existing?.name || '',
         summary: record.summary ?? '',
         governorate: record.governorate ?? '',
         ipAddress: record.ipAddress ?? '',
         username: record.username ?? '',
         port: record.port ?? '',
         password: record.password ?? '',
-        ...(record.importance?.trim() ? { importance: importanceDef ? resolveOptionValue(importanceDef, record.importance) : record.importance } : {}),
-        ...(record.type?.trim() ? { type: typeDef ? resolveOptionValue(typeDef, record.type) : record.type } : {}),
+        ...(importedImportance ? { importance: importedImportance } : {}),
+        ...(importedType ? { type: importedType } : {}),
         note: record.note ?? '',
         number: record.number ?? '',
         serialNumber: record.serialNumber ?? '',
@@ -598,10 +614,10 @@ export function ImportExport() {
         country: record.country ?? '',
         region: record.region ?? '',
         address: record.address ?? '',
-        ...(record.categoryId?.trim() ? { categoryId: resolveCategory(record.categoryId) } : {}),
-        ...(record.statusId?.trim() ? { statusId: resolveStatus(record.statusId) } : {}),
-        employees: toNumberLoose(record.employees) ?? 0,
-        revenue: toNumberLoose(record.revenue) ?? 0,
+        ...(importedCategory ? { categoryId: importedCategory } : {}),
+        ...(importedStatus ? { statusId: importedStatus } : {}),
+        employees: toNumberLoose(record.employees),
+        revenue: toNumberLoose(record.revenue),
         ...(record.tags ? { tags } : {}),
         email: record.email ?? '',
         phone: record.phone ?? '',
@@ -615,8 +631,14 @@ export function ImportExport() {
            mapped must never blank the existing value. Files merge without
            duplicates; custom fields merge key by key. */
         const sourceRow = rows[index - 2] ?? {}
+        const unresolved = new Set<string>([
+          ...(record.categoryId?.trim() && !importedCategory ? ['categoryId'] : []),
+          ...(record.statusId?.trim() && !importedStatus ? ['statusId'] : []),
+          ...(record.importance?.trim() && !importedImportance ? ['importance'] : []),
+          ...(record.type?.trim() && !importedType ? ['type'] : []),
+        ])
         const present = new Set(Object.entries(mapping)
-          .filter(([column, target]) => Boolean(target) && (sourceRow[column] ?? '').trim() !== '')
+          .filter(([column, target]) => Boolean(target) && !unresolved.has(target) && (sourceRow[column] ?? '').trim() !== '')
           .map(([, target]) => target))
         const ALWAYS = new Set(['name', 'primaryPhotoId', 'logo', 'documents', 'customFields'])
         const partial = Object.fromEntries(Object.entries(payload).filter(([k]) => ALWAYS.has(k) || present.has(k))) as Partial<Company>

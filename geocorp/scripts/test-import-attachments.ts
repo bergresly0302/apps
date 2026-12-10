@@ -23,6 +23,7 @@ const {
   buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, normKey, importStatusAlias,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
+const { normalizeCompany } = await import('../src/lib/normalize')
 const { loadLanguage } = await import('../src/lib/i18n')
 const { toXlsx } = await import('../src/lib/spreadsheet')
 const { readZip } = await import('../src/lib/zip')
@@ -262,7 +263,29 @@ console.log('\n7. Export rules and no-picture / incomplete / large file parsing'
   await ok('large CSV import retains every row', () => assert.equal(large.rows.length, 10000))
 }
 
-console.log('\n8. Value coercion')
+console.log('\n8. Imported blank and attachment-path preservation')
+{
+  const blank = normalizeCompany({
+    name: '', categoryId: '', statusId: '', employees: null, revenue: null,
+    photos: [{ id: 'photo-1', name: 'main.png', src: png(5), path: 'All_images/Company/main.png' }],
+    documents: [{ id: 'doc-1', name: 'contract.pdf', src: 'data:application/pdf;base64,AA==', path: 'Company/documents/contract.pdf' }],
+    logo: { id: 'logo-1', name: 'brand.png', src: png(6), path: 'Company/logo/brand.png' },
+  }, 'imported-blank', { preserveImportedBlanks: true })
+  await ok('missing imported names, classifications, and numeric values stay blank', () => {
+    assert.equal(blank.name, '')
+    assert.equal(blank.categoryId, '')
+    assert.equal(blank.statusId, '')
+    assert.equal(blank.employees, null)
+    assert.equal(blank.revenue, null)
+  })
+  await ok('original relative paths survive normalization for photos, documents, and logo', () => {
+    assert.equal(blank.photos[0].path, 'All_images/Company/main.png')
+    assert.equal(blank.documents[0].path, 'Company/documents/contract.pdf')
+    assert.equal(blank.logo?.path, 'Company/logo/brand.png')
+  })
+}
+
+console.log('\n9. Value coercion')
 {
   const d = (type: string, extra: Partial<CustomFieldDef> = {}) => ({ id: 'x', key: 'k', label: 'K', target: 'custom', type, ...extra }) as CustomFieldDef
   await ok('numbers with units / separators', () => {
@@ -278,6 +301,7 @@ console.log('\n8. Value coercion')
     assert.equal(importStatusAlias('Open'), 'active')
     assert.equal(importStatusAlias('Closed'), 'inactive')
     assert.equal(importStatusAlias('Needs review'), 'flagged')
+    assert.equal(importStatusAlias('Requires Review'), 'flagged')
     assert.equal(importStatusAlias(''), null)
   })
   await ok('importance spellings match the four configured values; types stay user-defined', () => {

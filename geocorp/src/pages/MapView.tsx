@@ -492,7 +492,7 @@ export function MapView() {
               </span>
               <div>
                 <div className="t-sm fw-550">{selected.name}</div>
-                <div className="t-xs t-subtle">{selected.city} · {money(selected.revenue)} · updated {relative(selected.updatedAt)}</div>
+                <div className="t-xs t-subtle">{selected.city} · {selected.revenue === null ? '—' : money(selected.revenue)} · updated {relative(selected.updatedAt)}</div>
               </div>
             </div>
             <div className="row gap-2">

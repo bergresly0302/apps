@@ -32,7 +32,7 @@ export const importStatusAlias = (raw: string): string | null => {
   const value = normKey(raw)
   if (value === 'open') return 'active'
   if (value === 'closed') return 'inactive'
-  if (value === 'needsreview') return 'flagged'
+  if (value === 'needsreview' || value === 'requiresreview') return 'flagged'
   return null
 }
 
@@ -823,7 +823,7 @@ const TRUE_WORDS = new Set(['yes', 'y', 'true', '1', 'on', 'x', '✓', 'نعم',
 const FALSE_WORDS = new Set(['no', 'n', 'false', '0', 'off', 'لا', 'خطأ'])
 
 /** A stored option value from any spelling: value, label, or its translation (en/ar). */
-export function resolveOptionValue(def: CustomFieldDef, raw: string): string {
+export function resolveOptionValue(def: CustomFieldDef, raw: string, strict = false): string {
   const n = normKey(raw)
   if (!n) return ''
   const ns = def.key === 'importance' ? 'importance' : def.key === 'type' ? 'type' : def.key === 'statusId' ? 'status' : `opt.${def.key}`
@@ -837,7 +837,7 @@ export function resolveOptionValue(def: CustomFieldDef, raw: string): string {
     if (def.key === 'statusId') spellings.push(translate('ar', `status.${value}`, undefined, label))
     if (spellings.some((x) => normKey(x) === n)) return value
   }
-  return raw.trim()
+  return strict ? '' : raw.trim()
 }
 
 /** Raw imported value → what the field stores (numbers, booleans, lists, option ids). */
@@ -1008,6 +1008,7 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
         id: `imp-${e.name}`,
         name: e.name.split('/').pop() ?? e.name,
         src: fileDataUrl(e),
+        path: e.name,
         kind: isImage && !e.name.startsWith('documents/') ? 'photo' : 'document',
         size: humanSize(e.data.length),
       }
@@ -1035,6 +1036,7 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
             id: `imp-${companyId}-${path}`,
             name: item.name ?? path.split('/').pop() ?? 'photo.jpg',
             src: files[path]?.src ?? entryToDataUrl(entry),
+            path,
             kind: 'photo',
             ...(item.caption ? { caption: item.caption } : {}),
             ...(item.takenAt ? { takenAt: item.takenAt } : {}),
@@ -1206,6 +1208,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       name: file.name,
       src: fileDataUrl(entry),
       kind: 'photo',
+      path: relative,
       size: humanSize(file.size),
       ...(isFull ? {} : { primary: true }),
     }
@@ -1252,6 +1255,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       name: file.name,
       src: fileDataUrl({ name: file.name, data: bytes }),
       kind: 'document',
+      path: relative,
       size: humanSize(file.size),
     }
     filesByPath[relative] = attached

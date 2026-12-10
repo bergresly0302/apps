@@ -24,6 +24,7 @@ import { useGuardedAction } from '../components/ui/PermissionGate'
 
 const COLUMNS_KEY = 'geocorp.companies.columns.v1'
 const VIEW_KEY = 'geocorp.companies.view.v1'
+const PAGE_SIZE = 60
 
 /** Every export format the Import / Export screen supports — all of them are
     one click away from the registry's bulk bar. */
@@ -40,9 +41,9 @@ const EXPORT_FORMAT_CHOICES: { id: ExportFormat; label: string; icon: 'file' | '
 ]
 
 type SortKey = 'name' | 'revenue' | 'employees' | 'healthScore' | 'updatedAt'
-const SORT_LABEL_KEY: Record<SortKey, string> = { name: 'list.columnCompany', revenue: 'list.columnRevenue', employees: 'list.columnStaff', healthScore: 'list.columnHealth', updatedAt: 'list.columnUpdated' }
 type View = 'table' | 'cards'
 type ColumnKey = string
+const compareNullable = (a: number | null, b: number | null) => a === null ? (b === null ? 0 : 1) : b === null ? -1 : a - b
 
 /**
  * Every exportable data point is an available column. 'Location' is the one
@@ -159,8 +160,8 @@ function detailValue(key: string, c: Company, defs: CustomFieldDef[] = [], categ
   if (!def) return '—'
   if (key === 'password') return c.password ? '••••••••' : '—'
   switch (key) {
-    case 'revenue': return c.revenue ? fmtMoney(c.revenue) : '—'
-    case 'employees': return num(c.employees)
+    case 'revenue': return c.revenue === null ? '—' : fmtMoney(c.revenue)
+    case 'employees': return c.employees === null ? '—' : num(c.employees)
     case 'healthScore': return `${c.healthScore}/100`
     case 'lat': return c.lat === null ? '—' : c.lat.toFixed(6)
     case 'lng': return c.lng === null ? '—' : c.lng.toFixed(6)
@@ -201,6 +202,7 @@ export function Companies() {
   const [sort, setSort] = useState<SortKey>('updatedAt')
   const [dir, setDir] = useState<'asc' | 'desc'>('desc')
   const [view, setView] = useState<View>(readView)
+  const [page, setPage] = useState(1)
   const [visibleColumns, setVisibleColumns] = useState<ColumnKey[]>(readColumns)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   /* Route the registry's selection into the Import / Export screen, preselecting
@@ -260,8 +262,8 @@ export function Companies() {
           </td>
         )
       }
-      case 'revenue': return <td key={key} className="num t-num cell-hide">{money(c.revenue)}</td>
-      case 'employees': return <td key={key} className="num t-num t-muted cell-hide">{c.employees}</td>
+      case 'revenue': return <td key={key} className="num t-num cell-hide">{c.revenue === null ? '—' : money(c.revenue)}</td>
+      case 'employees': return <td key={key} className="num t-num t-muted cell-hide">{c.employees === null ? '—' : c.employees}</td>
       case 'healthScore': return <td key={key} className="num cell-meta"><HealthRing score={c.healthScore} size={28} /></td>
       case 'updatedAt': return <td key={key} className="t-xs t-muted cell-hide nowrap">{relative(c.updatedAt)}</td>
       case 'logo': {
@@ -347,14 +349,19 @@ export function Companies() {
     out = [...out].sort((a, b) => {
       switch (sort) {
         case 'name': return a.name.localeCompare(b.name) * factor
-        case 'revenue': return (a.revenue - b.revenue) * factor
-        case 'employees': return (a.employees - b.employees) * factor
+        case 'revenue': return compareNullable(a.revenue, b.revenue) * factor
+        case 'employees': return compareNullable(a.employees, b.employees) * factor
         case 'healthScore': return (a.healthScore - b.healthScore) * factor
         default: return a.updatedAt.localeCompare(b.updatedAt) * factor
       }
     })
     return out
   }, [companies, debouncedQ, cat, status, importance, type, createdBy, dynamicChoiceDefs, propertyFilters, lowHealth, sort, dir, fieldDefs, categories, t])
+
+  useEffect(() => { setPage(1) }, [debouncedQ, cat, status, importance, type, createdBy, propertyFilters, lowHealth])
+  const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE))
+  const currentPage = Math.min(page, pageCount)
+  const pageRows = rows.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
 
   const toggleSort = (key: SortKey) => {
     if (sort === key) setDir(dir === 'asc' ? 'desc' : 'asc')
@@ -363,8 +370,8 @@ export function Companies() {
 
   const colSpan = 3 + orderedColumns.length
   /* D3: with thousands of records only the rows near the screen are rendered. */
-  const tableWin = useWindowedList(rows, { estimate: 64 })
-  const gridWin = useWindowedList(rows, { estimate: 170 })
+  const tableWin = useWindowedList(pageRows, { estimate: 64 })
+  const gridWin = useWindowedList(pageRows, { estimate: 170 })
   const allSelected = rows.length > 0 && selected.length === rows.length
   const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all' || createdBy !== 'all' || lowHealth || Object.values(propertyFilters).some(Boolean)
 
@@ -706,11 +713,11 @@ export function Companies() {
                   <div className="row-between" style={{ marginTop: 14 }}>
                     <div>
                       <div className="t-2xs t-subtle">{t('field.revenue')}</div>
-                      <div className="t-sm t-num fw-600">{money(c.revenue)}</div>
+                      <div className="t-sm t-num fw-600">{c.revenue === null ? '—' : money(c.revenue)}</div>
                     </div>
                     <div>
                       <div className="t-2xs t-subtle">{t('field.employees')}</div>
-                      <div className="t-sm t-num fw-600">{c.employees}</div>
+                      <div className="t-sm t-num fw-600">{c.employees === null ? '—' : c.employees}</div>
                     </div>
                     <HealthRing score={c.healthScore} size={34} />
                   </div>
@@ -722,10 +729,12 @@ export function Companies() {
         )}
 
         {!loading && rows.length > 0 && (
-          <div className="table-foot">
-            <span className="t-xs t-subtle">{rows.length === 1 ? t('list.showingOne', { n: rows.length }) : t('list.showingMany', { n: rows.length })}</span>
+          <div className="table-foot" aria-label={t('list.pagination', 'Company pages')}>
+            <span className="t-xs t-subtle">{t('list.pageSummary', { from: (currentPage - 1) * PAGE_SIZE + 1, to: Math.min(currentPage * PAGE_SIZE, rows.length), total: rows.length })}</span>
             <span className="spacer" />
-            <span className="t-xs t-subtle">{t('list.sortedBy', { sort: SORT_LABEL_KEY[sort] ? t(SORT_LABEL_KEY[sort]) : sort, dir: t(dir === 'asc' ? 'list.sortAsc' : 'list.sortDesc') })}</span>
+            <span className="t-xs t-subtle">{t('list.pageOf', { page: currentPage, pages: pageCount })}</span>
+            <Button size="sm" variant="ghost" icon="chevronLeft" disabled={currentPage <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))} aria-label={t('action.previous', 'Previous')}>{t('action.previous', 'Previous')}</Button>
+            <Button size="sm" variant="ghost" iconRight="chevronRight" disabled={currentPage >= pageCount} onClick={() => setPage((p) => Math.min(pageCount, p + 1))} aria-label={t('action.next', 'Next')}>{t('action.next', 'Next')}</Button>
           </div>
         )}
       </Card>

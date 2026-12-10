@@ -47,8 +47,8 @@ export function Dashboard() {
     const byStatus = liveStatuses.map((s) => ({
       ...s, count: active.filter((c) => c.statusId === s.id).length,
     }))
-    const revenue = active.reduce((s, c) => s + c.revenue, 0)
-    const employees = active.reduce((s, c) => s + c.employees, 0)
+    const revenue = active.reduce((s, c) => s + (c.revenue ?? 0), 0)
+    const employees = active.reduce((s, c) => s + (c.employees ?? 0), 0)
     const avgHealth = Math.round(active.reduce((s, c) => s + c.healthScore, 0) / (active.length || 1))
     return { byStatus, revenue, employees, avgHealth }
   }, [active, liveStatuses])

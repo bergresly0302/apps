@@ -262,9 +262,9 @@ export function CompanyDetail() {
                   {detailRow(t('detail.category'), cat ? categoryLabel(t, cat) : undefined)}
                   {detailRow(t('common.status'), st?.name)}
                   {detailRow(t('detail.registrationNo'), company.registerCode)}
-                  {detailRow(t('detail.employees'), num(company.employees))}
-                  {detailRow(t('detail.annualRevenue'), money(company.revenue))}
-                  {detailRow(t('detail.revenuePerEmployee'), company.employees > 0 ? money(company.revenue / company.employees) : '')}
+                  {detailRow(t('detail.employees'), company.employees === null ? '—' : num(company.employees))}
+                  {detailRow(t('detail.annualRevenue'), company.revenue === null ? '—' : money(company.revenue))}
+                  {detailRow(t('detail.revenuePerEmployee'), company.employees !== null && company.revenue !== null && company.employees > 0 ? money(company.revenue / company.employees) : '')}
                   {detailRow(t('detail.formVersion'), `v${company.formVersion}`)}
                 </div>
                 <div className="divider" style={{ margin: 'var(--sp-4) 0' }} />
