@@ -20,7 +20,7 @@ const store = new Map<string, string>()
 }
 
 const {
-  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, normKey,
+  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, normKey, importStatusAlias,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
 const { loadLanguage } = await import('../src/lib/i18n')
@@ -167,7 +167,11 @@ console.log('\n4. Attachments column fallback (manifest missing)')
 
 console.log('\n5. Folder import: XLSX + images/ primary + All_images/ full set')
 {
-  const spreadsheet = await toXlsx([['Company name', 'City'], ['Acme Corp', 'New York']], 'Companies')
+  const spreadsheet = await toXlsx([
+    ['Company name', 'City', 'Email'],
+    ['Acme Corp', 'New York', 'acme@example.org'],
+    ['Beta Corp', 'Boston', 'beta@example.org'],
+  ], 'Companies')
   const withPath = (file: File, path: string) => {
     Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
     return file
@@ -177,18 +181,29 @@ console.log('\n5. Folder import: XLSX + images/ primary + All_images/ full set')
     withPath(new File([Buffer.from(png(101).split(',')[1], 'base64')], 'Acme_Corp.jpg', { type: 'image/jpeg' }), 'images/Acme_Corp.jpg'),
     withPath(new File([Buffer.from(png(101).split(',')[1], 'base64')], 'Acme_Corp_01.jpg', { type: 'image/jpeg' }), 'All_images/Acme_Corp/Acme_Corp_01.jpg'),
     withPath(new File([Buffer.from(png(111).split(',')[1], 'base64')], 'Acme_Corp_02.jpg', { type: 'image/jpeg' }), 'All_images/Acme_Corp/Acme_Corp_02.jpg'),
+    withPath(new File([Buffer.from('%PDF-acme')], 'licence.pdf', { type: 'application/pdf' }), 'documents/acme@example.org/licence.pdf'),
+    withPath(new File([Buffer.from('%PDF-beta')], 'contract.pdf', { type: 'application/pdf' }), 'documents/beta@example.org/contract.pdf'),
+    withPath(new File([Buffer.from(png(121).split(',')[1], 'base64')], 'beta-logo.png', { type: 'image/png' }), 'images/beta@example.org/beta-logo.png'),
   ]
   const parsed = await parseImportFiles(files, defs)
   const mapping = autoMapColumns(parsed.columns, defs)
-  const record: Record<string, string> = {}
-  for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
-  const bundle = bundleForRow(parsed, record)
-  await ok('Excel file is parsed with folder media association', () => {
-    assert.equal(parsed.rows.length, 1)
+  const records = parsed.rows.map((row) => {
+    const record: Record<string, string> = {}
+    for (const [column, target] of Object.entries(mapping)) if (target) record[target] = row[column] ?? ''
+    return record
+  })
+  const bundle = bundleForRow(parsed, records[0])
+  const betaBundle = bundleForRow(parsed, records[1])
+  await ok('Excel rows link images and documents by company name/email without cross-linking', () => {
+    assert.equal(parsed.rows.length, 2)
     assert.equal(parsed.rows[0]['Company name'], 'Acme Corp')
     assert.equal(bundle.photos.length, 2, 'main image is not duplicated from All_images/ _01')
     assert.equal(bundle.photos.filter((photo) => photo.primary).length, 1)
     assert.ok(bundle.photos.some((photo) => photo.name.endsWith('_02.jpg')))
+    assert.deepEqual(bundle.documents.map((document) => document.name), ['licence.pdf'])
+    assert.deepEqual(betaBundle.documents.map((document) => document.name), ['contract.pdf'])
+    assert.deepEqual(betaBundle.photos.map((photo) => photo.name), ['beta-logo.png'])
+    assert.equal(betaBundle.photos[0].primary, true)
     assert.equal(parsed.warnings?.length ?? 0, 0)
   })
 }
@@ -259,14 +274,26 @@ console.log('\n8. Value coercion')
     assert.equal(coerceImportValue(d('boolean'), 'Yes'), true)
     assert.equal(coerceImportValue(d('boolean'), 'لا'), false)
   })
+  await ok('Open and Closed resolve to Active and Inactive status ids', () => {
+    assert.equal(importStatusAlias('Open'), 'active')
+    assert.equal(importStatusAlias('Closed'), 'inactive')
+    assert.equal(importStatusAlias('Needs review'), 'flagged')
+    assert.equal(importStatusAlias(''), null)
+  })
+  await ok('importance spellings match the four configured values; types stay user-defined', () => {
+    const importance = SEED_FIELD_DEFS.find((f) => f.key === 'importance')!
+    for (const value of ['critical', 'high', 'low', 'medium']) {
+      const found = importance.options?.find((option) => normKey(option) === normKey(value))
+      assert.ok(found, `configured importance option ${value}`)
+      assert.equal(resolveOptionValue(importance, value), importance.optionValues?.[found!] ?? found)
+    }
+    const type = SEED_FIELD_DEFS.find((f) => f.key === 'type')!
+    assert.equal(resolveOptionValue(type, 'Supplier'), type.optionValues?.Supplier ?? 'Supplier')
+    assert.equal(resolveOptionValue(type, 'Custom type'), 'Custom type')
+  })
   await ok('Arabic option labels resolve to the stored option', () => {
     const asset = SEED_FIELD_DEFS.find((f) => f.key === 'asset_class')!
     assert.equal(resolveOptionValue(asset, 'مستأجر'), 'Leased')
-    const importance = SEED_FIELD_DEFS.find((f) => f.key === 'importance')
-    if (importance?.options?.length) {
-      const label = importance.options[0]
-      assert.equal(resolveOptionValue(importance, label.toUpperCase()), importance.optionValues?.[label] ?? label)
-    }
   })
   await ok('"—" and empty cells do not overwrite anything', () => {
     assert.equal(coerceImportValue(d('short_text'), '—'), undefined)

@@ -27,6 +27,15 @@ const colLabel = (key: string, fallback: string) => tx(`export.col.${key}`, fall
 export const normKey = (value: string) =>
   value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 
+/** Common text-file state aliases map to the stable built-in status IDs. */
+export const importStatusAlias = (raw: string): string | null => {
+  const value = normKey(raw)
+  if (value === 'open') return 'active'
+  if (value === 'closed') return 'inactive'
+  if (value === 'needsreview') return 'flagged'
+  return null
+}
+
 /** Numbers in the wild: "1,234", "1 234", "١٢٣٤" — strip grouping, tolerate decimals. */
 export function toNumberLoose(value: unknown): number | null {
   if (value === null || value === undefined) return null
@@ -793,7 +802,13 @@ export function bundleForRow(source: Pick<ParsedImport, 'bundles' | 'files' | 'p
       return matches.length === 1 ? matches : []
     })
   if (!out.logo) out.logo = byPath(record.logo)[0] ?? null
-  const attachmentPhotos = byPath(record.attachments).filter((f) => f.kind === 'photo' && f.src !== out.logo?.src)
+  const attachmentFiles = byPath(record.attachments)
+  const knownDocuments = new Set(out.documents.map((document) => document.src))
+  for (const document of attachmentFiles.filter((file) => file.kind === 'document')) {
+    if (!knownDocuments.has(document.src)) out.documents.push(document)
+    knownDocuments.add(document.src)
+  }
+  const attachmentPhotos = attachmentFiles.filter((f) => f.kind === 'photo' && f.src !== out.logo?.src)
   const knownSources = new Set(out.photos.map((photo) => photo.src))
   for (const photo of attachmentPhotos) if (!knownSources.has(photo.src)) {
     if (!out.photos.length) out.photos.push({ ...photo, primary: true })
@@ -1086,7 +1101,7 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
 export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [], naming?: ImageNaming): Promise<ParsedImport> {
   const candidates = files.filter((file) => {
     const path = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
-    return !file.name.startsWith('~$') && !/(^|\/)(images|all_images|photos|documents)\//i.test(path)
+    return !file.name.startsWith('~$') && !/(^|\/)(images|all_images|photos|documents|all_documents|attachments|all_attachments|files)\//i.test(path)
       && !/(^|\/)manifest\.json$/i.test(path)
       && /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name)
   })
@@ -1096,6 +1111,16 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
   if (!dataFile) throw new Error('Select a CSV/XLSX/JSON file together with its images/ and All_images/ folders, or choose a GeoCorp ZIP export.')
   const parsed = await parseImportFile(dataFile)
   const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name))
+  const documentExtensions = /\.(pdf|txt|csv|json|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i
+  const documentFiles = files.filter((file) => {
+    if (file === dataFile || !documentExtensions.test(file.name)) return false
+    const path = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
+    const parts = path.split('/').filter(Boolean)
+    if (parts.some((part) => /^(images|all_images|photos)$/i.test(part))) return false
+    if (parts.some((part) => /^(documents|all_documents|attachments|all_attachments|files)$/i.test(part))) return true
+    if (parts.length > 2) return true /* Dataset/company-name/attachment.ext */
+    return /\.(pdf|txt|doc|docx|xls|ppt|pptx|odt|ods|odp|dwg)$/i.test(file.name)
+  })
 
   const mapping = autoMapColumns(parsed.columns, defs)
   type ImportRowIdentity = { id: string; name: string; city: string; row: Record<string, string> }
@@ -1104,21 +1129,30 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
   const rowsByNameCity = new Map<string, ImportRowIdentity>()
   const aliasesFor = (row: Record<string, string>) => {
     const values = new Set<string>()
+    const add = (raw: string) => {
+      const value = raw.trim()
+      if (!value || value.length > 256) return
+      values.add(normKey(value))
+      values.add(normKey(slugNamePart(value)))
+    }
     const name = row.name?.trim() ?? ''
     const city = row.city?.trim() ?? ''
-    if (name) {
-      values.add(normKey(name))
-      values.add(normKey(slugNamePart(name)))
-      if (city) {
-        values.add(normKey(`${name}_${city}`))
-        values.add(normKey(`${name} ${city}`))
-      }
+    add(row.id ?? '')
+    add(name)
+    if (name && city) {
+      add(`${name}_${city}`)
+      add(`${name} ${city}`)
     }
-    if (naming?.enabled && naming.fields.length) {
+    /* Files can be named or nested by an email, phone, username, or another
+       field the user selected in the image-naming control. Only unique row
+       matches are accepted below, so common values never cross-link records. */
+    const identityFields = ['email', 'phone', 'website', 'username', 'ipAddress', 'number', 'serialNumber', 'registerCode']
+    const selectedFields = naming?.fields ?? []
+    const mappedCustomFields = Object.keys(row).filter((key) => key.startsWith('custom:'))
+    for (const key of new Set([...identityFields, ...selectedFields, ...mappedCustomFields])) add(row[key] ?? '')
+    if (naming?.fields.length) {
       const partial = { ...row, name, city } as unknown as Partial<Company>
-      const base = imageNameBase(partial, naming.fields)
-      values.add(normKey(base))
-      values.add(normKey(slugNamePart(base)))
+      add(imageNameBase(partial, naming.fields))
     }
     return [...values].filter(Boolean)
   }
@@ -1140,6 +1174,8 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
 
   const filesByPath: Record<string, AttachedFile> = { ...(parsed.files ?? {}) }
   const assets = new Map<string, { main: AttachedFile[]; full: AttachedFile[] }>()
+  const documentAssets: { identity: ImportRowIdentity; file: AttachedFile }[] = []
+  const unmatchedDocumentPaths = new Set<string>()
   const pathsByAlias = new Map<string, string>()
   const warnings: string[] = [...(parsed.warnings ?? [])]
   const primaryStem = (name: string) => normKey(name.replace(/\.[^.]+$/, '').replace(/[_-](?:0*[1-9]\d*|\d+)$/, ''))
@@ -1189,6 +1225,45 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     const bucket = assets.get(companyKey) ?? { main: [], full: [] }
     ;(isFull ? bucket.full : bucket.main).push(attached)
     assets.set(companyKey, bucket)
+  }
+
+  /* Non-image files from documents/ or per-company directories are attached
+     to the matching record too. Folder names and file stems use the same
+     unambiguous identity index as the image folders (including email/custom
+     values selected in the naming control). */
+  for (const file of documentFiles) {
+    const relative = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
+    const parts = relative.split('/').filter(Boolean)
+    const rootIndex = parts.findIndex((part) => /^(documents|all_documents|attachments|all_attachments|files)$/i.test(part))
+    const rootName = rootIndex >= 0 ? parts[rootIndex] : ''
+    const tail = rootIndex >= 0 ? parts.slice(rootIndex + 1) : parts
+    const parentFolders = rootIndex >= 0 ? tail.slice(0, -1) : (parts.length > 2 ? parts.slice(1, -1) : [])
+    let matches: ImportRowIdentity[] = []
+    for (const folder of parentFolders) {
+      const found = index.get(normKey(folder)) ?? index.get(normKey(folder.replace(/[-_]\\d+$/, ''))) ?? []
+      if (found.length) matches.push(...found)
+    }
+    const stem = file.name.replace(/\.[^.]+$/, '')
+    if (!matches.length) matches = index.get(normKey(stem)) ?? index.get(primaryStem(stem)) ?? []
+    const uniqueRows = [...new Map(matches.map((match) => [`${match.id}|${normKey(match.name)}|${normKey(match.city)}`, match])).values()]
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const attached: AttachedFile = {
+      id: `folder-document-${relative}`,
+      name: file.name,
+      src: fileDataUrl({ name: file.name, data: bytes }),
+      kind: 'document',
+      size: humanSize(file.size),
+    }
+    filesByPath[relative] = attached
+    const path = tail.join('/')
+    if (path) filesByPath[path] ??= attached
+    if (rootName && path) filesByPath[`${rootName}/${path}`] ??= attached
+    if (uniqueRows.length !== 1) {
+      if (rootIndex < 0 && parts.length <= 2 && /^(readme|license|licence|manifest|notes?)$/i.test(stem)) continue
+      unmatchedDocumentPaths.add(relative)
+      continue
+    }
+    documentAssets.push({ identity: uniqueRows[0], file: attached })
   }
 
   /* The manifest keeps associations intact for content-addressed All_images/library files. */
@@ -1248,8 +1323,19 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       }
     }
   }
-  if (unmatchedPaths.size) warnings.push(`${unmatchedPaths.size} image file(s) were not matched to a company; check folder names and the name/city column mapping.`)
-
+  if (unmatchedPaths.size) warnings.push(`${unmatchedPaths.size} image file(s) were not matched to a company; check folder names and the name/city/email column mapping.`)
+  if (unmatchedDocumentPaths.size) {
+    const examples = [...unmatchedDocumentPaths].slice(0, 3).join(', ')
+    warnings.push(`${unmatchedDocumentPaths.size} document file(s) were not matched to a company${examples ? ` (${examples}${unmatchedDocumentPaths.size > 3 ? ', …' : ''})` : ''}; check folder names and the name/city/email column mapping.`)
+  }
+  for (const { identity, file } of documentAssets) {
+    const keys = [identity.id ? `id:${identity.id}` : '', recordMatchKey(identity.name, identity.city)].filter(Boolean)
+    for (const key of keys) {
+      const bundle = bundles[key] ?? emptyBundle()
+      if (!bundle.documents.some((existing) => existing.src === file.src)) bundle.documents.push(file)
+      bundles[key] = bundle
+    }
+  }
 
   for (const [companyKey, bucket] of assets) {
     const main = bucket.main[0]

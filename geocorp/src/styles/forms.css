@@ -185,13 +185,14 @@
 }
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: var(--sp-4);
-  padding: var(--sp-5);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+  gap: var(--sp-3);
+  padding: var(--sp-4);
 }
 .company-card {
+  min-width: 0;
   text-align: left;
-  padding: var(--sp-4);
+  padding: var(--sp-3);
   border-radius: var(--r-md);
   border: 1px solid var(--line-subtle);
   background: var(--bg-raised);

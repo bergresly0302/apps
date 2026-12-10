@@ -23,6 +23,7 @@ import type { CustomFieldDef } from '../lib/customFields'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 
 const COLUMNS_KEY = 'geocorp.companies.columns.v1'
+const VIEW_KEY = 'geocorp.companies.view.v1'
 
 /** Every export format the Import / Export screen supports — all of them are
     one click away from the registry's bulk bar. */
@@ -70,6 +71,47 @@ const LEGACY_KEY_MAP: Record<string, ColumnKey> = {
   status: 'statusId',
   health: 'healthScore',
   updated: 'updatedAt',
+}
+
+function readView(): View {
+  try {
+    const saved = localStorage.getItem(VIEW_KEY)
+    if (saved === 'table' || saved === 'cards') return saved
+  } catch { /* private mode */ }
+  return 'cards'
+}
+
+function collectSearchValues(value: unknown, out: string[], key = ''): void {
+  if (/password|secret|credential|token/i.test(key) || key === 'src') return
+  if (typeof value === 'string') {
+    if (value && !/^data:/i.test(value)) out.push(value)
+    return
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') { out.push(String(value)); return }
+  if (Array.isArray(value)) { value.forEach((item) => collectSearchValues(item, out)); return }
+  if (value && typeof value === 'object') {
+    for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) collectSearchValues(child, out, childKey)
+  }
+}
+
+function companySearchText(company: Company, defs: CustomFieldDef[], categories: Category[], t: (key: string, fallback?: string) => string): string {
+  const values: string[] = []
+  const { password: _password, customFields, ...publicRecord } = company
+  collectSearchValues(publicRecord, values)
+  for (const [key, value] of Object.entries(customFields ?? {})) {
+    const def = defs.find((field) => field.key === key)
+    if (!def?.private) collectSearchValues(value, values, key)
+  }
+  for (const def of defs) {
+    if (def.private || def.hidden) continue
+    collectSearchValues(readField(company, def), values, def.key)
+  }
+  const category = categories.find((item) => item.id === company.categoryId)
+  if (category) values.push(categoryLabel(t, category), category.name, ...Object.values(category.labels ?? {}))
+  const status = statusChoices(defs, statuses, t).find((item) => item.id === company.statusId)
+  if (status) values.push(status.label)
+  values.push(fieldOptionLabel(defs, 'importance', company.importance, t), fieldOptionLabel(defs, 'type', company.type, t))
+  return values.join(' ').normalize('NFKC').toLocaleLowerCase()
 }
 
 function readColumns(): ColumnKey[] {
@@ -158,7 +200,7 @@ export function Companies() {
   const [lowHealth, setLowHealth] = useState(params.get('health') === 'low')
   const [sort, setSort] = useState<SortKey>('updatedAt')
   const [dir, setDir] = useState<'asc' | 'desc'>('desc')
-  const [view, setView] = useState<View>('table')
+  const [view, setView] = useState<View>(readView)
   const [visibleColumns, setVisibleColumns] = useState<ColumnKey[]>(readColumns)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   /* Route the registry's selection into the Import / Export screen, preselecting
@@ -171,6 +213,9 @@ export function Companies() {
   useEffect(() => {
     try { localStorage.setItem(COLUMNS_KEY, JSON.stringify(visibleColumns)) } catch { /* private mode */ }
   }, [visibleColumns])
+  useEffect(() => {
+    try { localStorage.setItem(VIEW_KEY, view) } catch { /* private mode */ }
+  }, [view])
   const visibleSet = useMemo(() => new Set(visibleColumns), [visibleColumns])
   /* Render in catalogue order regardless of the order the user toggled them in. */
   const orderedColumns = useMemo(() => ALL_COLUMNS.filter((k) => visibleSet.has(k)), [visibleSet])
@@ -278,12 +323,11 @@ export function Companies() {
     const needle = debouncedQ.trim().toLowerCase()
     let out = companies.filter((c) => !c.archived)
     if (needle) {
-      out = out.filter((c) =>
-        [c.name, c.city, c.country, c.email, c.description, ...c.tags]
-          .join(' ')
-          .toLowerCase()
-          .includes(needle),
-      )
+      const terms = needle.normalize('NFKC').toLocaleLowerCase().split(/\s+/).filter(Boolean)
+      out = out.filter((company) => {
+        const searchable = companySearchText(company, fieldDefs, categories, t)
+        return terms.every((term) => searchable.includes(term))
+      })
     }
     if (cat !== 'all') out = out.filter((c) => c.categoryId === cat)
     if (status !== 'all') out = out.filter((c) => c.statusId === status)
@@ -310,7 +354,7 @@ export function Companies() {
       }
     })
     return out
-  }, [companies, debouncedQ, cat, status, importance, type, createdBy, dynamicChoiceDefs, propertyFilters, lowHealth, sort, dir])
+  }, [companies, debouncedQ, cat, status, importance, type, createdBy, dynamicChoiceDefs, propertyFilters, lowHealth, sort, dir, fieldDefs, categories, t])
 
   const toggleSort = (key: SortKey) => {
     if (sort === key) setDir(dir === 'asc' ? 'desc' : 'asc')

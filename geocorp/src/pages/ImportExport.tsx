@@ -16,6 +16,7 @@ import {
   downloadBlob,
   imageNameBase,
   normKey,
+  importStatusAlias,
   parseImportFiles,
   toNumberLoose,
   type ExportFormat,
@@ -106,7 +107,7 @@ const FORMATS: { id: ExportFormat; label: string; icon: FormatIcon }[] = [
 /** Resolve a category reference (id, English name or localized name) to a known category id. */
 const makeCategoryResolver = (categories: { id: string; name: string; labels?: Partial<Record<Lang, string>> }[]) => (raw: string) => {
   const n = normKey(raw || '')
-  if (!n) return 'technology'
+  if (!n) return ''
   const direct = categories.find((c) => normKey(c.id) === n)
   if (direct) return direct.id
   const byName = categories.find((c) =>
@@ -119,7 +120,12 @@ const makeCategoryResolver = (categories: { id: string; name: string; labels?: P
 
 const makeStatusResolver = (statuses: { id: string; name: string; labels?: Partial<Record<Lang, string>> }[]) => (raw: string) => {
   const n = normKey(raw || '')
-  if (!n) return 'active'
+  if (!n) return ''
+  const alias = importStatusAlias(raw)
+  if (alias) {
+    const matchedAlias = statuses.find((s) => normKey(s.id) === normKey(alias))
+    if (matchedAlias) return matchedAlias.id
+  }
   const direct = statuses.find((s) => normKey(s.id) === n)
   if (direct) return direct.id
   const byName = statuses.find((s) =>
@@ -580,8 +586,8 @@ export function ImportExport() {
         username: record.username ?? '',
         port: record.port ?? '',
         password: record.password ?? '',
-        importance: importanceDef ? resolveOptionValue(importanceDef, record.importance ?? '') : record.importance ?? '',
-        type: typeDef ? resolveOptionValue(typeDef, record.type ?? '') : record.type ?? '',
+        ...(record.importance?.trim() ? { importance: importanceDef ? resolveOptionValue(importanceDef, record.importance) : record.importance } : {}),
+        ...(record.type?.trim() ? { type: typeDef ? resolveOptionValue(typeDef, record.type) : record.type } : {}),
         note: record.note ?? '',
         number: record.number ?? '',
         serialNumber: record.serialNumber ?? '',
@@ -592,8 +598,8 @@ export function ImportExport() {
         country: record.country ?? '',
         region: record.region ?? '',
         address: record.address ?? '',
-        categoryId: resolveCategory(record.categoryId ?? ''),
-        statusId: resolveStatus(record.statusId ?? ''),
+        ...(record.categoryId?.trim() ? { categoryId: resolveCategory(record.categoryId) } : {}),
+        ...(record.statusId?.trim() ? { statusId: resolveStatus(record.statusId) } : {}),
         employees: toNumberLoose(record.employees) ?? 0,
         revenue: toNumberLoose(record.revenue) ?? 0,
         ...(record.tags ? { tags } : {}),

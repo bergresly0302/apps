@@ -39,6 +39,8 @@ w.scrollTo = () => {}
 ;(w.HTMLCanvasElement as { prototype: Record<string, unknown> }).prototype.getContext = () => null
 
 localStorage.setItem('geocorp.lang.v1', 'en')
+/* Exercise the table virtualization first, then verify the default card grid below. */
+localStorage.setItem('geocorp.companies.view.v1', 'table')
 
 const { startSession } = await import('../src/lib/auth')
 const admin = { id: 'acc-test-admin', name: 'Test Admin', email: 'admin@example.org', roleId: 'admin', passHash: '', createdAt: '2026-01-01T00:00:00.000Z', status: 'active' as const }
@@ -51,7 +53,10 @@ const N = 5000
 const big = Array.from({ length: N }, (_, i) => {
   const base = seedCompanies[i % seedCompanies.length]
   /* No embedded images: 5,000 copies of the seed photos would not fit in one string. */
-  return { ...base, id: `c-big-${i}`, name: `${base.name} ${i}`, archived: false, deleted: false, photos: [], documents: [], logo: undefined }
+  return {
+    ...base, id: `c-big-${i}`, name: `${base.name} ${i}`, archived: false, deleted: false, photos: [], documents: [], logo: undefined,
+    customFields: i === 1776 ? { ...base.customFields, searchable_marker: 'needle-custom-field-42' } : base.customFields,
+  }
 })
 const json = JSON.stringify({ companies: big, form: seedForm })
 /* 5,000 records exceed a real browser's localStorage; jsdom's is roomier — the
@@ -140,7 +145,35 @@ if (cardsBtn) {
   check('card layout switch found', false)
 }
 
+/* Search should inspect arbitrary custom data, not only the six visible summary fields. */
+const search = container.querySelector<HTMLInputElement>('.toolbar .search-field input')
+if (search) {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(search), 'value')?.set
+    setter?.call(search, 'needle-custom-field-42')
+    search.dispatchEvent(new (w.Event as typeof Event)('input', { bubbles: true }))
+  })
+  await settle(240, 2)
+  check('search finds values in arbitrary custom fields', container.textContent?.includes(big[1776].name) === true && container.querySelectorAll('.card-grid > [data-row]').length === 1)
+} else check('company search field found', false)
+
 await act(async () => { root.unmount() })
+/* With no saved preference, the registry opens as a multi-column card grid. */
+localStorage.removeItem('geocorp.companies.view.v1')
+const defaultContainer = document.createElement('div')
+document.body.appendChild(defaultContainer)
+const defaultRoot = createRoot(defaultContainer)
+await act(async () => {
+  defaultRoot.render(
+    <MemoryRouter initialEntries={['/companies']}>
+      <I18nProvider><ToastProvider><StoreProvider><App /></StoreProvider></ToastProvider></I18nProvider>
+    </MemoryRouter>,
+  )
+})
+await settle(80, 8)
+const defaultCards = defaultContainer.querySelectorAll('.card-grid > [data-row]').length
+check('card grid is the default Companies layout and stays windowed', defaultCards > 0 && defaultCards < 400)
+await act(async () => { defaultRoot.unmount() })
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1) }
 console.log('\nPASS large registry (5,000 companies)')
 process.exit(0)
