@@ -37,6 +37,8 @@ export interface AttachedFile {
   src: string
   /** Original relative path inside the imported folder/archive, retained for search and audit. */
   path?: string
+  /** Sanitized searchable body text for messages such as imported EML. */
+  content?: string
   kind: 'photo' | 'document'
   /** Optional caption shown in the gallery and lightbox. */
   caption?: string

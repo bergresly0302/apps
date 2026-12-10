@@ -24,7 +24,7 @@ import { useGuardedAction } from '../components/ui/PermissionGate'
 
 const COLUMNS_KEY = 'geocorp.companies.columns.v1'
 const VIEW_KEY = 'geocorp.companies.view.v1'
-const PAGE_SIZE = 60
+const PAGE_SIZE = 30
 
 /** Every export format the Import / Export screen supports — all of them are
     one click away from the registry's bulk bar. */
@@ -157,25 +157,25 @@ function columnLabel(t: (k: string, f?: string) => string, key: ColumnKey): stri
 /** Display value for one export field of a record — mirrors what export shows, localized. */
 function detailValue(key: string, c: Company, defs: CustomFieldDef[] = [], categories: Category[] = [], t: (key: string, fallback?: string) => string = (_key, fallback) => fallback ?? ''): string {
   const def = EXPORT_FIELDS.find((f) => f.key === key)
-  if (!def) return '—'
-  if (key === 'password') return c.password ? '••••••••' : '—'
+  if (!def) return ''
+  if (key === 'password') return c.password ? '••••••••' : ''
   switch (key) {
-    case 'revenue': return c.revenue === null ? '—' : fmtMoney(c.revenue)
-    case 'employees': return c.employees === null ? '—' : num(c.employees)
+    case 'revenue': return c.revenue === null ? '' : fmtMoney(c.revenue)
+    case 'employees': return c.employees === null ? '' : num(c.employees)
     case 'healthScore': return `${c.healthScore}/100`
-    case 'lat': return c.lat === null ? '—' : c.lat.toFixed(6)
-    case 'lng': return c.lng === null ? '—' : c.lng.toFixed(6)
+    case 'lat': return c.lat === null ? '' : c.lat.toFixed(6)
+    case 'lng': return c.lng === null ? '' : c.lng.toFixed(6)
     case 'createdAt': return dateTime(c.createdAt)
     case 'updatedAt': return dateTime(c.updatedAt)
-    case 'logo': return c.logo?.src ? (c.logo.caption || c.logo.name) : '—'
-    case 'categoryId': return categoryLabel(t, categories.find((category) => category.id === c.categoryId)) || '—'
-    case 'statusId': return statusChoices(defs, statuses, t).find((status) => status.id === c.statusId)?.label ?? '—'
-    case 'importance': return c.importance ? fieldOptionLabel(defs, 'importance', c.importance, t) : '—'
-    case 'type': return c.type ? fieldOptionLabel(defs, 'type', c.type, t) : '—'
+    case 'logo': return c.logo?.src ? (c.logo.caption || c.logo.name) : ''
+    case 'categoryId': return categoryLabel(t, categories.find((category) => category.id === c.categoryId))
+    case 'statusId': return statusChoices(defs, statuses, t).find((status) => status.id === c.statusId)?.label ?? ''
+    case 'importance': return c.importance ? fieldOptionLabel(defs, 'importance', c.importance, t) : ''
+    case 'type': return c.type ? fieldOptionLabel(defs, 'type', c.type, t) : ''
     default: {
       const value = def.read(c)
       const text = value === null || value === undefined ? '' : String(value)
-      return text.trim() || '—'
+      return text.trim()
     }
   }
 }
@@ -245,32 +245,34 @@ export function Companies() {
         const category = categories.find((x) => x.id === c.categoryId)
         return (
           <td key={key} className="cell-meta cell-hide">
-            <span className="row t-xs t-muted gap-3">
-              <span style={{ width: 6, height: 6, borderRadius: 999, background: category?.color }} />
+            {category ? <span className="row t-xs t-muted gap-3">
+              <span style={{ width: 6, height: 6, borderRadius: 999, background: category.color }} />
               {categoryLabel(t, category)}
-            </span>
+            </span> : null}
           </td>
         )
       }
-      case 'location':
-        return <td key={key} className="cell-meta t-muted t-truncate" style={{ maxWidth: 160 }} title={`${c.city}, ${c.country}`}>{c.city}, {c.country}</td>
+      case 'location': {
+        const location = [c.city, c.country].filter(Boolean).join(', ')
+        return <td key={key} className="cell-meta t-muted t-truncate" style={{ maxWidth: 160 }} title={location}>{location}</td>
+      }
       case 'statusId': {
         const st = liveStatuses.find((s) => s.id === c.statusId)
         return (
           <td key={key} className="cell-meta">
-            <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{st?.name ?? ''}</Badge>
+            {st ? <Badge tone={(st.tone ?? 'neutral') as 'success'} dot>{st.name}</Badge> : null}
           </td>
         )
       }
-      case 'revenue': return <td key={key} className="num t-num cell-hide">{c.revenue === null ? '—' : money(c.revenue)}</td>
-      case 'employees': return <td key={key} className="num t-num t-muted cell-hide">{c.employees === null ? '—' : c.employees}</td>
+      case 'revenue': return <td key={key} className="num t-num cell-hide">{c.revenue === null ? '' : money(c.revenue)}</td>
+      case 'employees': return <td key={key} className="num t-num t-muted cell-hide">{c.employees === null ? '' : c.employees}</td>
       case 'healthScore': return <td key={key} className="num cell-meta"><HealthRing score={c.healthScore} size={28} /></td>
       case 'updatedAt': return <td key={key} className="t-xs t-muted cell-hide nowrap">{relative(c.updatedAt)}</td>
       case 'logo': {
         const src = c.logo?.src
         return (
           <td key={key} className="cell-meta">
-            {src ? <img className="cell-logo" src={src} alt={c.logo?.caption || c.logo?.name || 'logo'} loading="lazy" /> : '—'}
+            {src ? <img className="cell-logo" src={src} alt={c.logo?.caption || c.logo?.name || 'logo'} loading="lazy" /> : null}
           </td>
         )
       }
@@ -421,7 +423,7 @@ export function Companies() {
         }
       />
 
-      <Card flush>
+      <Card flush className="companies-registry-card">
         <div className="toolbar">
           <div className="search-field" style={{ flex: '1 1 260px', maxWidth: 380 }}>
             <Icon name="search" size={14} />
@@ -703,24 +705,23 @@ export function Companies() {
               return (
                 <button key={c.id} data-row className="company-card" onClick={() => navigate(`/companies/${c.id}`)}>
                   <div className="row-between" style={{ marginBottom: 10 }}>
-                    <span className="company-card__mark" style={{ background: `color-mix(in oklab, ${category?.color} 18%, transparent)`, color: category?.color }}>
-                      <Icon name={category?.icon as 'building'} size={15} />
-                    </span>
-                    <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{st?.name ?? ''}</Badge>
+                    {category && <span className="company-card__mark" style={{ background: `color-mix(in oklab, ${category.color} 18%, transparent)`, color: category.color }}>
+                      <Icon name={category.icon as 'building'} size={15} />
+                    </span>}
+                    {st && <Badge tone={(st.tone ?? 'neutral') as 'success'} dot>{st.name}</Badge>}
                   </div>
-                  <div className="t-sm" style={{ fontWeight: 600, color: 'var(--fg)' }}>{c.name}</div>
-                  <div className="t-xs t-subtle mt-1">{c.city}, {c.country}</div>
-                  <div className="row-between" style={{ marginTop: 14 }}>
-                    <div>
+                  {c.name && <div className="t-sm" style={{ fontWeight: 600, color: 'var(--fg)' }}>{c.name}</div>}
+                  {(c.city || c.country) && <div className="t-xs t-subtle mt-1">{[c.city, c.country].filter(Boolean).join(', ')}</div>}
+                  {(c.revenue !== null || c.employees !== null) && <div className="row-between" style={{ marginTop: 14 }}>
+                    {c.revenue !== null && <div>
                       <div className="t-2xs t-subtle">{t('field.revenue')}</div>
-                      <div className="t-sm t-num fw-600">{c.revenue === null ? '—' : money(c.revenue)}</div>
-                    </div>
-                    <div>
+                      <div className="t-sm t-num fw-600">{money(c.revenue)}</div>
+                    </div>}
+                    {c.employees !== null && <div>
                       <div className="t-2xs t-subtle">{t('field.employees')}</div>
-                      <div className="t-sm t-num fw-600">{c.employees === null ? '—' : c.employees}</div>
-                    </div>
-                    <HealthRing score={c.healthScore} size={34} />
-                  </div>
+                      <div className="t-sm t-num fw-600">{c.employees}</div>
+                    </div>}
+                  </div>}
                 </button>
               )
             })}

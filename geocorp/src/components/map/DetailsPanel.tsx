@@ -260,6 +260,7 @@ export function DetailsPanel({
                     <span className="doc-row__icon"><Icon name="file" size={14} /></span>
                     <div className="grow">
                       <div className="t-sm t-truncate fw-550">{d.name}</div>
+                      {d.path && <div className="t-2xs t-subtle t-truncate" title={d.path}>{d.path}</div>}
                       <div className="t-2xs t-subtle">{d.size ?? 'Document'}</div>
                     </div>
                     <IconButton

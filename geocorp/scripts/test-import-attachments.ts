@@ -198,23 +198,91 @@ console.log('\n5. Folder import: XLSX + images/ primary + All_images/ full set')
   await ok('Excel rows link images and documents by company name/email without cross-linking', () => {
     assert.equal(parsed.rows.length, 2)
     assert.equal(parsed.rows[0]['Company name'], 'Acme Corp')
-    assert.equal(bundle.photos.length, 2, 'main image is not duplicated from All_images/ _01')
-    assert.equal(bundle.photos.filter((photo) => photo.primary).length, 1)
+    assert.equal(bundle.photos.length, 1, 'logo/main image is not duplicated from All_images/ _01')
+    assert.equal(bundle.logo?.name, 'Acme_Corp.jpg')
     assert.ok(bundle.photos.some((photo) => photo.name.endsWith('_02.jpg')))
     assert.deepEqual(bundle.documents.map((document) => document.name), ['licence.pdf'])
     assert.deepEqual(betaBundle.documents.map((document) => document.name), ['contract.pdf'])
-    assert.deepEqual(betaBundle.photos.map((photo) => photo.name), ['beta-logo.png'])
-    assert.equal(betaBundle.photos[0].primary, true)
+    assert.equal(betaBundle.logo?.name, 'beta-logo.png')
+    assert.equal(betaBundle.photos.length, 0)
     assert.equal(parsed.warnings?.length ?? 0, 0)
   })
 }
 
-console.log('\n6. Extracted GeoCorp XLSX ZIP folders use the manifest without losing links')
+console.log('\n6. Automatic IP-folder and email attachment discovery')
+{
+  const sheet = toXlsx([
+    ['Company name', 'City', 'IP address', 'Port', 'Username', 'Password'],
+    ['Acme Corp', 'Boston', '192.168.1.101', '80', 'admin', '12345'],
+  ])
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const imageBytes = Buffer.from(png(31).split(',')[1], 'base64')
+  const fullImageBytes = Buffer.from(png(32).split(',')[1], 'base64')
+  const eml = [
+    'From: alerts@network.example',
+    'To: operations@acme.example',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="attach-boundary"',
+    '',
+    '--attach-boundary',
+    'Content-Type: text/plain; charset="utf-8"',
+    'Content-Transfer-Encoding: 7bit',
+    '',
+    'Acme Corp server 192.168.1.101 is being serviced today.',
+    '--attach-boundary',
+    'Content-Type: image/png; name="mail-image.png"',
+    'Content-Transfer-Encoding: base64',
+    'Content-Disposition: attachment; filename="mail-image.png"',
+    '',
+    imageBytes.toString('base64'),
+    '--attach-boundary--',
+    '',
+  ].join('\r\n')
+  const files = [
+    withPath(new File([await sheet.arrayBuffer()], 'companies.xlsx'), 'companies.xlsx'),
+    withPath(new File([imageBytes], '192.168.1.101_80_admin_12345_01.jpg'), 'images/192.168.1.101_80_admin_12345_01.jpg'),
+    withPath(new File([fullImageBytes], '192.168.1.101_80_admin_12345_02.jpg'), 'All_images/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12345_02.jpg'),
+    withPath(new File([eml], 'forwarded.eml', { type: 'message/rfc822' }), 'mail/forwarded.eml'),
+  ]
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const record: Record<string, string> = {}
+  for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
+  const bundle = bundleForRow(parsed, record)
+  await ok('IP + port + username + password path aliases find images/ and All_images/ automatically', () => {
+    assert.ok(bundle.logo?.path?.includes('images/192.168.1.101_80_admin_12345_01.jpg'))
+    assert.ok(bundle.photos.some((photo) => photo.path?.includes('All_images/192.168.1.101_80_admin_12345/')))
+  })
+  await ok('email body evidence links its MIME image and searchable message to the same company', () => {
+    assert.ok(bundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
+    const emailDocument = bundle.documents.find((document) => document.name === 'forwarded.eml')
+    assert.ok(emailDocument?.content?.includes('192.168.1.101'))
+    assert.ok(emailDocument?.path?.endsWith('mail/forwarded.eml'))
+  })
+}
+
+console.log('\n7. Extracted GeoCorp XLSX ZIP folders use the manifest without losing links')
 {
   const { blob, filename } = await buildExport([companies[0]], {
     format: 'zip', fields: ALL_FIELDS, includePhotos: true, includeDocuments: false, includeCustomFields: true, zipParts: ['xlsx'],
   }, defs)
   const entries = await readZip(await blob.arrayBuffer())
+  const xlsxPath = [...entries.keys()].find((path) => path.toLowerCase().endsWith('.xlsx'))
+  const xlsxEntry = xlsxPath ? entries.get(xlsxPath) : undefined
+  if (xlsxEntry) {
+    const xlsxParts = await readZip(xlsxEntry.data.buffer.slice(xlsxEntry.data.byteOffset, xlsxEntry.data.byteOffset + xlsxEntry.data.byteLength) as ArrayBuffer)
+    const sheetXml = xlsxParts.get('xl/worksheets/sheet1.xml')
+    await ok('exported XLSX keeps attachment paths as text without unsafe external-link relationships', () => {
+      assert.ok(sheetXml)
+      assert.ok(!new TextDecoder().decode(sheetXml.data).includes('<hyperlinks>'))
+      assert.ok(![...xlsxParts.keys()].some((path) => path.includes('externalLinks') || /_rels\/sheet1\.xml\.rels$/.test(path)))
+    })
+  } else {
+    await ok('XLSX export exists inside the ZIP', () => assert.fail('companies.xlsx missing'))
+  }
   const files = [...entries.values()].map((entry) => {
     const file = new File([entry.data.slice().buffer as ArrayBuffer], entry.name.split('/').pop() ?? entry.name)
     Object.defineProperty(file, 'webkitRelativePath', { value: `Extracted/${entry.name}` })
@@ -233,7 +301,7 @@ console.log('\n6. Extracted GeoCorp XLSX ZIP folders use the manifest without lo
   })
 }
 
-console.log('\n7. Export rules and no-picture / incomplete / large file parsing')
+console.log('\n8. Export rules and no-picture / incomplete / large file parsing')
 {
   const { blob, filename } = await buildExport([companies[0]], {
     format: 'zip', fields: ['id', 'name', 'city'], includePhotos: true, includeDocuments: false, includeCustomFields: true, zipParts: ['csv'],
@@ -263,7 +331,7 @@ console.log('\n7. Export rules and no-picture / incomplete / large file parsing'
   await ok('large CSV import retains every row', () => assert.equal(large.rows.length, 10000))
 }
 
-console.log('\n8. Imported blank and attachment-path preservation')
+console.log('\n9. Imported blank and attachment-path preservation')
 {
   const blank = normalizeCompany({
     name: '', categoryId: '', statusId: '', employees: null, revenue: null,
@@ -285,7 +353,7 @@ console.log('\n8. Imported blank and attachment-path preservation')
   })
 }
 
-console.log('\n9. Value coercion')
+console.log('\n10. Value coercion')
 {
   const d = (type: string, extra: Partial<CustomFieldDef> = {}) => ({ id: 'x', key: 'k', label: 'K', target: 'custom', type, ...extra }) as CustomFieldDef
   await ok('numbers with units / separators', () => {

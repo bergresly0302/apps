@@ -602,28 +602,21 @@ export async function buildExport(
   }) : []
   if (options.format === 'docx') return { blob: toDocx(rows, tx('export.officeTitle', 'GeoCorp company report'), primaryImages), filename: `${base}.docx` }
   if (options.format === 'pptx') return { blob: toPptx(rows, tx('export.officeTitle', 'GeoCorp company report'), primaryImages), filename: `${base}.pptx` }
-  const attachmentsCol = options.includePhotos && withImages ? rows[0].length - 1 : -1
-  const attachmentsTarget = (c: Company): string | null =>
-    imagePlan.logoPaths[c.id]
-    ?? imagePlan.refs[c.id]?.find((r) => r.primary)?.path
-    ?? imagePlan.refs[c.id]?.[0]?.path
-    ?? null
-  const attachmentsLinks = attachmentsCol >= 0
-    ? { col: attachmentsCol, cells: [null, ...companies.map((c) => attachmentsTarget(c))] as (string | null)[] }
-    : undefined
   const jsonText = jsonPayload()
   /* BOM so Excel detects UTF-8 (Arabic headers open correctly). */
   const csvText = '\ufeff' + toCsv(rows)
   const geojsonText = toGeoJson(companies, options, defs, categories)
   const kmlText = toKml(companies, options, defs, imagePlan.refs, categories)
-  const xlsxBytes = () => toXlsx(rows, 'Companies', attachmentsLinks).arrayBuffer().then((b) => new Uint8Array(b))
+  /* Keep attachment paths as plain text: external hyperlink relationships in
+     XLSX trigger Excel's unsafe external-data prompt for folder-relative files. */
+  const xlsxBytes = () => toXlsx(rows, 'Companies').arrayBuffer().then((b) => new Uint8Array(b))
 
   /* Single-file formats, only when no image folder is requested. */
   if (options.format === 'csv' && !withImages && !options.includeDocuments) {
     return { blob: new Blob([csvText], { type: 'text/csv;charset=utf-8' }), filename: `${base}.csv` }
   }
   if (options.format === 'xlsx' && !withImages && !options.includeDocuments) {
-    return { blob: toXlsx(rows, 'Companies', attachmentsLinks), filename: `${base}.xlsx` }
+    return { blob: toXlsx(rows, 'Companies'), filename: `${base}.xlsx` }
   }
   if (options.format === 'json' && !withImages && !options.includeDocuments) {
     return { blob: new Blob([jsonText], { type: 'application/json' }), filename: `${base}.json` }
@@ -738,6 +731,8 @@ export interface ParsedImport {
   bundles?: Record<string, RecordBundle>
   /** Every file in the archive by its relative path (Attachments / logo cells). */
   files?: Record<string, AttachedFile>
+  /** Raw email messages extracted from ZIPs for evidence-based association. */
+  emails?: { path: string; data: Uint8Array }[]
   /** Non-fatal parse/import problems that must be shown rather than discarded. */
   warnings?: string[]
   note?: string
@@ -763,7 +758,7 @@ const MIME: Record<string, string> = {
   doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  zip: 'application/zip', kml: 'application/vnd.google-earth.kml+xml', dwg: 'application/acad',
+  zip: 'application/zip', eml: 'message/rfc822', mime: 'message/rfc822', kml: 'application/vnd.google-earth.kml+xml', dwg: 'application/acad',
 }
 const fileDataUrl = (entry: { name: string; data: Uint8Array }): string => {
   const ext = /\.([a-z0-9]+)$/i.exec(entry.name)?.[1]?.toLowerCase() ?? ''
@@ -773,6 +768,79 @@ const fileDataUrl = (entry: { name: string; data: Uint8Array }): string => {
   return `data:${MIME[ext] ?? 'application/octet-stream'};base64,${btoa(binary)}`
 }
 const humanSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
+
+
+interface ParsedEmailAttachment { name: string; data: Uint8Array; contentType: string }
+interface ParsedEmail { headers: Map<string, string>; body: string; attachments: ParsedEmailAttachment[] }
+
+const decodeEmailBytes = (body: string, encoding: string): Uint8Array => {
+  if (/base64/i.test(encoding)) {
+    try { return Uint8Array.from(atob(body.replace(/[^\da-z+/=]/gi, '')), (char) => char.charCodeAt(0)) } catch { return new Uint8Array() }
+  }
+  if (/quoted-printable/i.test(encoding)) {
+    const clean = body.replace(/=\r?\n/g, '')
+    const bytes: number[] = []
+    for (let i = 0; i < clean.length; i++) {
+      if (clean[i] === '=' && /^[\da-f]{2}$/i.test(clean.slice(i + 1, i + 3))) { bytes.push(parseInt(clean.slice(i + 1, i + 3), 16)); i += 2 }
+      else bytes.push(clean.charCodeAt(i) & 0xff)
+    }
+    return new Uint8Array(bytes)
+  }
+  return new TextEncoder().encode(body)
+}
+
+/** Reads RFC822 messages without depending on a network service or third-party parser. */
+function parseEmailMessage(source: string): ParsedEmail {
+  const attachments: ParsedEmailAttachment[] = []
+  const bodies: string[] = []
+  const rootSplit = source.search(/\r?\n\r?\n/)
+  const rawHeaders = rootSplit < 0 ? source : source.slice(0, rootSplit)
+  const rootBody = rootSplit < 0 ? '' : source.slice(rootSplit).replace(/^\r?\n\r?\n/, '')
+  const headers = new Map<string, string>()
+  for (const line of rawHeaders.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)) {
+    const colon = line.indexOf(':')
+    if (colon > 0) headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim())
+  }
+  const parsePart = (part: string, depth = 0) => {
+    if (depth > 6) return
+    const split = part.search(/\r?\n\r?\n/)
+    const partHeaderText = split < 0 ? part : part.slice(0, split)
+    const body = split < 0 ? '' : part.slice(split).replace(/^\r?\n\r?\n/, '')
+    const partHeaders = new Map<string, string>()
+    for (const line of partHeaderText.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)) {
+      const colon = line.indexOf(':')
+      if (colon > 0) partHeaders.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim())
+    }
+    const type = partHeaders.get('content-type') ?? 'text/plain'
+    const disposition = partHeaders.get('content-disposition') ?? ''
+    const boundary = /boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(type)
+    if (/multipart\//i.test(type) && boundary) {
+      const delimiter = `--${boundary[1] ?? boundary[2]}`
+      for (const chunk of body.split(delimiter).slice(1)) {
+        const trimmed = chunk.replace(/^\r?\n|\r?\n--?\s*$|\r?\n$/g, '')
+        if (trimmed && trimmed !== '--') parsePart(trimmed, depth + 1)
+      }
+      return
+    }
+    const params = `${disposition}; ${type}`
+    const extendedName = /(?:filename|name)\*\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(params)
+    const plainName = /(?:filename|name)\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(params)
+    const rawName = extendedName?.[1] ?? extendedName?.[2] ?? plainName?.[1] ?? plainName?.[2]
+    let filename = rawName
+    if (rawName?.includes("''")) {
+      try { filename = decodeURIComponent(rawName.slice(rawName.indexOf("''") + 2)) } catch { /* retain supplied name */ }
+    }
+    const decoded = decodeEmailBytes(body, partHeaders.get('content-transfer-encoding') ?? '')
+    if (filename || /attachment/i.test(disposition)) {
+      const name = filename ?? `email-attachment-${attachments.length + 1}.bin`
+      attachments.push({ name: name.replace(/[\\/]/g, '_'), data: decoded, contentType: type.split(';')[0].trim() })
+    } else if (/text\/plain/i.test(type)) bodies.push(new TextDecoder('utf-8', { fatal: false }).decode(decoded))
+    else if (/text\/html/i.test(type)) bodies.push(new TextDecoder('utf-8', { fatal: false }).decode(decoded).replace(/<[^>]+>/g, ' '))
+  }
+  parsePart(`${rawHeaders}\r\n\r\n${rootBody}`)
+  const body = bodies.join(' ').replace(/(?:password|passwd|secret|token|api[_ -]?key)\s*[:=]\s*[^\s,;]+/gi, '[redacted]').replace(/\s+/g, ' ').trim().slice(0, 200_000)
+  return { headers, body, attachments }
+}
 
 /** Files of one row: archive bundle by id → by name+city → by Attachments/logo cell paths. */
 export function bundleForRow(source: Pick<ParsedImport, 'bundles' | 'files' | 'photos'> | null | undefined, record: Record<string, string>): RecordBundle {
@@ -997,12 +1065,16 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
       parsed = { format: `ZIP · ${dataEntry.name.split('.').pop()!.toUpperCase()}`, ...geo }
     }
 
-    /* Every file by path — resolves Attachments / logo cells. */
+    /* Every file by path — resolves Attachments cells and nested folder names. */
     const files: Record<string, AttachedFile> = {}
+    const emails: { path: string; data: Uint8Array }[] = []
     for (const e of entries.values()) {
       if (e.name.endsWith('/') || e.name.startsWith('__MACOSX') || e === dataEntry) continue
       const isImage = /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(e.name)
-      if (!isImage && !e.name.startsWith('documents/')) continue
+      const isEmail = /\.(eml|mime)$/i.test(e.name)
+      const isDocument = /\.(pdf|txt|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i.test(e.name)
+      if (isEmail) { emails.push({ path: e.name, data: e.data }); continue }
+      if (!isImage && !isDocument && !/^(documents|all_documents|attachments|all_attachments|files)\//i.test(e.name)) continue
       if (/manifest\.json$/i.test(e.name)) continue
       files[e.name] = {
         id: `imp-${e.name}`,
@@ -1070,6 +1142,7 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
     parsed.photos = photos
     parsed.bundles = bundles
     parsed.files = files
+    parsed.emails = emails
     const notes = []
     if (imageCount) notes.push(`${imageCount} images`)
     if (docCount) notes.push(`${docCount} documents`)
@@ -1114,6 +1187,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
   const parsed = await parseImportFile(dataFile)
   const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name))
   const documentExtensions = /\.(pdf|txt|csv|json|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i
+  const emailFiles = files.filter((file) => /\.(eml|mime)$/i.test(file.name))
   const documentFiles = files.filter((file) => {
     if (file === dataFile || !documentExtensions.test(file.name)) return false
     const path = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
@@ -1129,6 +1203,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
   const index = new Map<string, ImportRowIdentity[]>()
   const rowsById = new Map<string, ImportRowIdentity>()
   const rowsByNameCity = new Map<string, ImportRowIdentity>()
+  const identities: ImportRowIdentity[] = []
   const aliasesFor = (row: Record<string, string>) => {
     const values = new Set<string>()
     const add = (raw: string) => {
@@ -1152,6 +1227,15 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     const selectedFields = naming?.fields ?? []
     const mappedCustomFields = Object.keys(row).filter((key) => key.startsWith('custom:'))
     for (const key of new Set([...identityFields, ...selectedFields, ...mappedCustomFields])) add(row[key] ?? '')
+    /* Legacy attachment libraries often encode network credentials directly
+       in a folder or filename, e.g. IP_port_user_password or IP_user_password.
+       Index the common composites even when no explicit filename rule was set. */
+    const networkIdentity = ['ipAddress', 'port', 'username', 'password']
+      .map((key) => String(row[key] ?? '').trim()).filter(Boolean)
+    for (let start = 0; start < networkIdentity.length; start++) {
+      const composite = networkIdentity.slice(start).filter(Boolean)
+      if (composite.length >= 2) add(composite.map(slugNamePart).join('_'))
+    }
     if (naming?.fields.length) {
       const partial = { ...row, name, city } as unknown as Partial<Company>
       add(imageNameBase(partial, naming.fields))
@@ -1165,6 +1249,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     const name = mapped.name?.trim() ?? ''
     const city = mapped.city?.trim() ?? ''
     const identity = { id, name, city, row: mapped }
+    identities.push(identity)
     if (id) rowsById.set(id, identity)
     rowsByNameCity.set(recordMatchKey(name, city), identity)
     for (const alias of aliasesFor(mapped)) {
@@ -1180,7 +1265,8 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
   const unmatchedDocumentPaths = new Set<string>()
   const pathsByAlias = new Map<string, string>()
   const warnings: string[] = [...(parsed.warnings ?? [])]
-  const primaryStem = (name: string) => normKey(name.replace(/\.[^.]+$/, '').replace(/[_-](?:0*[1-9]\d*|\d+)$/, ''))
+  const basenameWithoutExtension = (name: string) => name.replace(/\.[a-z0-9]{1,10}$/i, '')
+  const primaryStem = (name: string) => normKey(basenameWithoutExtension(name).replace(/[_-](?:0*[1-9]\d*|\d+)$/, ''))
   const unmatchedPaths = new Set<string>()
   for (const file of imageFiles) {
     const relative = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
@@ -1192,7 +1278,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     if (!tail.length || tail.some((part) => /^manifest\.json$/i.test(part))) continue
     const isFull = root === 'all_images' || root === 'photos'
     const inCompanyFolder = tail.length > 1 ? tail[0] : ''
-    const stem = tail[tail.length - 1].replace(/\.[^.]+$/, '')
+    const stem = basenameWithoutExtension(tail[tail.length - 1])
     const folderAlias = inCompanyFolder ? normKey(inCompanyFolder) : ''
     let matches = folderAlias ? index.get(folderAlias) ?? [] : []
     if (!matches.length && inCompanyFolder) matches = index.get(normKey(inCompanyFolder.replace(/[-_]\d+$/, ''))) ?? []
@@ -1246,7 +1332,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       const found = index.get(normKey(folder)) ?? index.get(normKey(folder.replace(/[-_]\\d+$/, ''))) ?? []
       if (found.length) matches.push(...found)
     }
-    const stem = file.name.replace(/\.[^.]+$/, '')
+    const stem = file.name.replace(/\.[a-z0-9]{1,10}$/i, '')
     if (!matches.length) matches = index.get(normKey(stem)) ?? index.get(primaryStem(stem)) ?? []
     const uniqueRows = [...new Map(matches.map((match) => [`${match.id}|${normKey(match.name)}|${normKey(match.city)}`, match])).values()]
     const bytes = new Uint8Array(await file.arrayBuffer())
@@ -1268,6 +1354,79 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       continue
     }
     documentAssets.push({ identity: uniqueRows[0], file: attached })
+  }
+
+  /* Import .eml messages from the selected folder/ZIP. Match using exact
+     company email addresses, IPs/registration identifiers in the message text,
+     or a unique company-identity directory; ambiguous matches are never linked. */
+  const unmatchedEmailPaths = new Set<string>()
+  const emailSources: { path: string; data: Uint8Array }[] = [...(parsed.emails ?? [])]
+  for (const emailFile of emailFiles) {
+    const path = ((emailFile as File & { webkitRelativePath?: string }).webkitRelativePath || emailFile.name).replace(/\\/g, '/')
+    emailSources.push({ path, data: new Uint8Array(await emailFile.arrayBuffer()) })
+  }
+  for (const { path: relative, data: bytes } of emailSources) {
+    const emailName = relative.split('/').pop() ?? relative
+    const message = parseEmailMessage(new TextDecoder('utf-8', { fatal: false }).decode(bytes))
+    const headerText = ['from', 'to', 'cc', 'reply-to'].map((key) => message.headers.get(key) ?? '').join(' ')
+    const headerEmails = new Set((headerText.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(normKey))
+    const candidateSet = new Map<string, ImportRowIdentity>()
+    for (const identity of identities) {
+      const key = identity.id ? `id:${identity.id}` : recordMatchKey(identity.name, identity.city)
+      const rowEmails = new Set((`${identity.row.email ?? ''} ${identity.row.contacts ?? ''}`.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(normKey))
+      const emailHit = [...headerEmails].some((email) => rowEmails.has(email))
+      const bodyKey = normKey(message.body)
+      const bodyHit = [identity.id, identity.name, identity.row.ipAddress, identity.row.registerCode, identity.row.serialNumber]
+        .filter((value) => String(value ?? '').trim().length >= 6)
+        .some((value) => bodyKey.includes(normKey(String(value))))
+      if (emailHit || bodyHit) candidateSet.set(key, identity)
+    }
+    const segments = relative.split('/').filter(Boolean).slice(0, -1)
+    for (const segment of segments) {
+      for (const identity of index.get(normKey(segment)) ?? []) {
+        const key = identity.id ? `id:${identity.id}` : recordMatchKey(identity.name, identity.city)
+        candidateSet.set(key, identity)
+      }
+    }
+    const matched = candidateSet.size === 1 ? [...candidateSet.values()][0] : undefined
+    const emailDocument: AttachedFile = {
+      id: `email-${normKey(relative)}`,
+      name: emailName,
+      src: fileDataUrl({ name: emailName, data: bytes }),
+      path: relative,
+      content: message.body,
+      kind: 'document',
+      size: humanSize(bytes.length),
+    }
+    filesByPath[relative] = emailDocument
+    if (!matched) {
+      unmatchedEmailPaths.add(relative)
+      continue
+    }
+    documentAssets.push({ identity: matched, file: emailDocument })
+    const ownerKey = matched.id || recordMatchKey(matched.name, matched.city)
+    for (const attachment of message.attachments) {
+      const path = `${relative}#attachment=${encodeURIComponent(attachment.name)}`
+      const isImage = /^image\//i.test(attachment.contentType) || /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(attachment.name)
+      const attached: AttachedFile = {
+        id: `email-attachment-${normKey(path)}`,
+        name: attachment.name,
+        src: fileDataUrl({ name: attachment.name, data: attachment.data }),
+        path,
+        kind: isImage ? 'photo' : 'document',
+        size: humanSize(attachment.data.length),
+      }
+      filesByPath[path] = attached
+      if (isImage) {
+        const bucket = assets.get(ownerKey) ?? { main: [], full: [] }
+        bucket.full.push(attached)
+        assets.set(ownerKey, bucket)
+      } else documentAssets.push({ identity: matched, file: attached })
+    }
+  }
+  if (unmatchedEmailPaths.size) {
+    const examples = [...unmatchedEmailPaths].slice(0, 3).join(', ')
+    warnings.push(`${unmatchedEmailPaths.size} email message(s) were not attached because a unique company match could not be confirmed${examples ? ` (${examples})` : ''}.`)
   }
 
   /* The manifest keeps associations intact for content-addressed All_images/library files. */
@@ -1327,6 +1486,45 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       }
     }
   }
+  /* ZIP archives without manifests still get a complete path-based pass. */
+  const alreadyLinkedSources = new Set<string>([
+    ...documentAssets.map(({ file }) => file.src),
+    ...[...assets.values()].flatMap((bucket) => [...bucket.main, ...bucket.full].map((file) => file.src)),
+    ...Object.values(bundles).flatMap((bundle) => [...bundle.photos, ...bundle.documents, ...(bundle.logo ? [bundle.logo] : []), ...Object.values(bundle.fields).flat()]).map((file) => file.src),
+  ])
+  for (const [archivePath, file] of Object.entries(filesByPath)) {
+    if (alreadyLinkedSources.has(file.src) || /manifest\.json$/i.test(archivePath)) continue
+    const parts = (file.path || archivePath).split('/').filter(Boolean)
+    const rootIndex = parts.findIndex((part) => /^(all_images|images|photos|documents|all_documents|attachments|all_attachments|files)$/i.test(part))
+    const tail = rootIndex >= 0 ? parts.slice(rootIndex + 1) : parts
+    let matches: ImportRowIdentity[] = []
+    for (const folder of tail.slice(0, -1)) {
+      const alias = normKey(folder)
+      matches.push(...(index.get(alias) ?? []))
+    }
+    const stem = file.name.replace(/\.[a-z0-9]{1,10}$/i, '')
+    if (!matches.length) matches = [...(index.get(normKey(stem)) ?? []), ...(index.get(primaryStem(stem)) ?? [])]
+    const uniqueRows = [...new Map(matches.map((row) => [`${row.id}|${normKey(row.name)}|${normKey(row.city)}`, row])).values()]
+    if (uniqueRows.length !== 1) {
+      if (rootIndex >= 0 && file.kind === 'photo') unmatchedPaths.add(file.path || archivePath)
+      else if (rootIndex >= 0 && file.kind === 'document') unmatchedDocumentPaths.add(file.path || archivePath)
+      continue
+    }
+    const identity = uniqueRows[0]
+    if (file.kind === 'photo') {
+      const key = identity.id || recordMatchKey(identity.name, identity.city)
+      const bucket = assets.get(key) ?? { main: [], full: [] }
+      const root = parts[rootIndex]?.toLowerCase()
+      ;(root === 'all_images' || root === 'photos' ? bucket.full : bucket.main).push(file)
+      assets.set(key, bucket)
+      unmatchedPaths.delete(file.path || archivePath)
+    } else {
+      documentAssets.push({ identity, file })
+      unmatchedDocumentPaths.delete(file.path || archivePath)
+    }
+    alreadyLinkedSources.add(file.src)
+  }
+
   if (unmatchedPaths.size) warnings.push(`${unmatchedPaths.size} image file(s) were not matched to a company; check folder names and the name/city/email column mapping.`)
   if (unmatchedDocumentPaths.size) {
     const examples = [...unmatchedDocumentPaths].slice(0, 3).join(', ')
@@ -1350,7 +1548,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       ...bucket.main.slice(1).map(({ primary: _primary, ...photo }) => photo),
       ...bucket.full.filter((photo) => {
         if (!main) return true
-        const stem = normKey(photo.name.replace(/\.[^.]+$/, ''))
+        const stem = normKey(photo.name.replace(/\.[a-z0-9]{1,10}$/i, ''))
         return stem !== mainStem && stem !== `${mainStem}1` && stem !== `${mainStem}01`
       }),
     ].filter((photo) => {
@@ -1363,6 +1561,9 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     if (!matched) continue
     const mergeGallery = (key: string) => {
       const bundle = bundles[key] ?? emptyBundle()
+      /* The flat images/ folder is the designated main-image/logo source when
+         a manifest or explicit logo column did not provide a separate logo. */
+      if (!bundle.logo && main) bundle.logo = { ...main, logo: true }
       const galleryWithoutLogo = gallery.filter((photo) => photo.src !== bundle.logo?.src)
       const unique = new Map([...galleryWithoutLogo, ...bundle.photos].map((photo) => [photo.src, photo]))
       bundle.photos = [...unique.values()]

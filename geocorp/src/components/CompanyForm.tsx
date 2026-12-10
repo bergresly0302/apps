@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Button, ConfirmDialog, Field, Modal, useToast } from './ui/primitives'
+import { Button, ConfirmDialog, Field, IconButton, Modal, useToast } from './ui/primitives'
 import { Icon } from './ui/Icon'
 import { ImageryPicker } from './map/ImageryPicker'
 import { useStore } from '../lib/store'
 import type { AttachedFile, Company } from '../lib/types'
 import { PhotoManager } from './PhotoManager'
+import { documentFromFile, downloadAttachment } from '../lib/recordActions'
 import { FieldControl } from './FieldControl'
 import { FieldManager } from './FieldManager'
 import { ManageOptionsDialog } from './ManageOptionsDialog'
@@ -28,7 +29,7 @@ import {
 /** Values are held as strings (or arrays / files for the richer types). */
 type Draft = Record<string, FieldValue>
 /** What an autosaved draft holds: the values typed, and the values the form opened with (three-way restore). */
-type FormDraft = { values: Draft; initial: Draft; photos: AttachedFile[]; primaryPhotoId: string | null }
+type FormDraft = { values: Draft; initial: Draft; photos: AttachedFile[]; documents: AttachedFile[]; primaryPhotoId: string | null }
 
 const asText = (value: FieldValue): string =>
   value === null || value === undefined ? '' : Array.isArray(value) ? value.join(', ') : String(value)
@@ -77,6 +78,8 @@ export function CompanyForm({
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [photos, setPhotos] = useState<AttachedFile[]>([])
+  const [documents, setDocuments] = useState<AttachedFile[]>([])
+  const documentInput = useRef<HTMLInputElement>(null)
   const [primaryPhotoId, setPrimaryPhotoId] = useState<string | null>(null)
   const [managingField, setManagingField] = useState<CustomFieldDef | null>(null)
   const [managingCategories, setManagingCategories] = useState(false)
@@ -93,6 +96,7 @@ export function CompanyForm({
     setDirty(false)
     setConfirmDiscard(false)
     setPhotos(company?.photos ?? [])
+    setDocuments(company?.documents ?? [])
     setPrimaryPhotoId(company?.primaryPhotoId ?? null)
     setPickerOpen(false)
     const seed: Draft = {}
@@ -129,14 +133,14 @@ export function CompanyForm({
   /* Write the draft a moment after typing stops, and at once when the page
      is hidden or closed — an unfinished form is never lost. */
   const latestDraft = useRef<FormDraft | null>(null)
-  latestDraft.current = open && dirty ? { values, initial: initialRef.current, photos, primaryPhotoId } : null
+  latestDraft.current = open && dirty ? { values, initial: initialRef.current, photos, documents, primaryPhotoId } : null
   const saveDraftNow = () => {
     const d = latestDraft.current
     if (!d) return
     const stored = writeDraft('company', draftId, d, {
       base: company?.updatedAt,
       /* Storage full: keep the typed values, drop pictures still held inline. */
-      lighten: (x) => ({ ...x, photos: x.photos.filter((p) => !p.src.startsWith('data:')) }),
+      lighten: (x) => ({ ...x, photos: x.photos.filter((p) => !p.src.startsWith('data:')), documents: x.documents.filter((d) => !d.src.startsWith('data:')) }),
     })
     if (stored) setDraftSavedAt(new Date().toISOString())
   }
@@ -145,7 +149,7 @@ export function CompanyForm({
     const timer = window.setTimeout(saveDraftNow, 1500)
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, dirty, values, photos, primaryPhotoId])
+  }, [open, dirty, values, photos, documents, primaryPhotoId])
   useEffect(() => {
     if (!open) return
     const onHide = () => { if (document.visibilityState === 'hidden') saveDraftNow() }
@@ -163,7 +167,7 @@ export function CompanyForm({
      the record's CURRENT value (it may have changed on another device). */
   const restoreDraft = () => {
     if (!offered) return
-    const { values: dv, initial, photos: dp, primaryPhotoId: dprim } = offered.data
+    const { values: dv, initial, photos: dp, documents: dd = [], primaryPhotoId: dprim } = offered.data
     setValues((current) => {
       const next = { ...current }
       for (const [k, v] of Object.entries(dv)) {
@@ -172,6 +176,7 @@ export function CompanyForm({
       return next
     })
     if (JSON.stringify(dp) !== JSON.stringify(company?.photos ?? [])) setPhotos(dp)
+    if (JSON.stringify(dd) !== JSON.stringify(company?.documents ?? [])) setDocuments(dd)
     if (dprim !== undefined) setPrimaryPhotoId(dprim)
     setDirty(true)
     setOffered(null)
@@ -213,6 +218,22 @@ export function CompanyForm({
     el?.focus({ preventScroll: true })
   }
 
+  const addDocuments = async (files: FileList | null) => {
+    if (!files?.length) return
+    const incoming = Array.from(files)
+    const added: AttachedFile[] = []
+    for (const file of incoming) {
+      const result = await documentFromFile(file)
+      if ('error' in result) toast(result.error, 'warning')
+      else {
+        added.push(result.file)
+        if (result.offline) toast(t('detail.fileQueuedOffline', '{name} is saved on this device and will upload when connected').replace('{name}', file.name), 'warning')
+      }
+    }
+    if (added.length) { setDocuments((current) => [...current, ...added]); setDirty(true) }
+    if (documentInput.current) documentInput.current.value = ''
+  }
+
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
     const next: Record<string, string> = {}
@@ -238,6 +259,7 @@ export function CompanyForm({
 
     const patch: Partial<Company> = {
       photos,
+      documents,
       primaryPhotoId: primaryPhotoId && photos.some((p) => p.id === primaryPhotoId) ? primaryPhotoId : photos[0]?.id ?? null,
       customFields: { ...(company?.customFields ?? {}) },
     }
@@ -607,6 +629,28 @@ export function CompanyForm({
                 return current && typeof current === 'object' && !Array.isArray(current) ? (current as AttachedFile).src : undefined
               })()}
             />
+          </div>
+
+          <div className="stack-2">
+            <div className="row-between">
+              <span className="field__label">{t('details.documents', 'Document attachments')}</span>
+              <Button type="button" size="sm" variant="secondary" icon="upload" onClick={() => documentInput.current?.click()}>
+                {t('detail.upload', 'Add files')}
+              </Button>
+              <input ref={documentInput} type="file" hidden multiple onChange={(event) => void addDocuments(event.target.files)} aria-label={t('detail.uploadDocument', 'Add document attachments')} />
+            </div>
+            {documents.map((document) => (
+              <div className="doc-row" key={document.id}>
+                <span className="doc-row__icon"><Icon name="file" size={15} /></span>
+                <div className="grow">
+                  <div className="t-sm t-truncate fw-550">{document.name}</div>
+                  {document.path && <div className="t-2xs t-subtle t-truncate" title={document.path}>{document.path}</div>}
+                  <div className="t-xs t-subtle">{document.size ?? '—'}</div>
+                </div>
+                <IconButton name="download" label={t('detail.downloadNamed', { name: document.name })} onClick={() => { if (!downloadAttachment(document)) toast(t('detail.fileMissing', '{name} has no stored file to download').replace('{name}', document.name), 'warning') }} />
+                <IconButton name="trash" label={t('detail.deleteNamed', { name: document.name })} onClick={() => { setDocuments((current) => current.filter((item) => item.id !== document.id)); setDirty(true) }} />
+              </div>
+            ))}
           </div>
         </section>
 

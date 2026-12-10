@@ -94,9 +94,9 @@ const openMs = performance.now() - t0
 const rows = () => container.querySelectorAll('tbody > tr[data-row]').length
 /* 1 ---------------------------------------------------------------------- */
 const pageText = container.textContent ?? ''
-check('Companies page opens with 5,000 companies', rows() === 60, `${Math.round(openMs)} ms; 60 records on page 1`)
+check('Companies page opens with 5,000 companies', rows() === 30, `${Math.round(openMs)} ms; 30 records on page 1`)
 check('the result count shows all 5,000', /5[,.\u202f\u00a0]?000/.test(pageText))
-check('pagination limits the first page to 60 companies', pageText.includes('Page 1 of 84'))
+check('pagination limits the first page to 30 companies', pageText.includes('Page 1 of 167'))
 
 const next = [...container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.getAttribute('aria-label') === 'Next')
 if (next) {
@@ -104,12 +104,12 @@ if (next) {
   await act(async () => { next.click() })
   await settle()
   const secondPageNames = [...container.querySelectorAll('tbody > tr[data-row]')].map((row) => row.textContent).join('|')
-  check('Next page navigates to a different bounded batch', container.textContent?.includes('Page 2 of 84') === true && rows() === 60 && secondPageNames !== firstPageNames)
+  check('Next page navigates to a different bounded batch', container.textContent?.includes('Page 2 of 167') === true && rows() === 30 && secondPageNames !== firstPageNames)
   const previous = [...container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.getAttribute('aria-label') === 'Previous')
   if (previous) {
     await act(async () => { previous.click() })
     await settle()
-    check('Previous returns to the first page', container.textContent?.includes('Page 1 of 84') === true && rows() === 60)
+    check('Previous returns to the first page', container.textContent?.includes('Page 1 of 167') === true && rows() === 30)
   } else check('Previous page control found', false)
 } else check('Next page control found', false)
 
@@ -119,7 +119,7 @@ if (cardsBtn) {
   await act(async () => { cardsBtn.click() })
   await settle()
   const cards = container.querySelectorAll('.card-grid > [data-row]').length
-  check('card layout remains bounded to the current page', cards > 0 && cards <= 60, `${cards} cards in the DOM`)
+  check('card layout remains bounded to the current page', cards > 0 && cards <= 30, `${cards} cards in the DOM`)
 } else {
   check('card layout switch found', false)
 }

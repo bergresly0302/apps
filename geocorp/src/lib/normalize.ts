@@ -82,6 +82,7 @@ export function normalizeCompany(raw: unknown, fallbackId: string, options: { pr
       kind: 'photo' as const,
       caption: typeof p.caption === 'string' ? p.caption : undefined,
       path: typeof p.path === 'string' ? p.path : undefined,
+      content: typeof p.content === 'string' ? p.content : undefined,
       takenAt: typeof p.takenAt === 'string' ? p.takenAt : undefined,
       size: typeof p.size === 'string' ? p.size : undefined,
     }))
@@ -138,6 +139,7 @@ export function normalizeCompany(raw: unknown, fallbackId: string, options: { pr
         kind: 'document' as const,
         size: typeof d.size === 'string' ? d.size : undefined,
         path: typeof d.path === 'string' ? d.path : undefined,
+        content: typeof d.content === 'string' ? d.content : undefined,
       })),
     recordVersion: toNumber(input.recordVersion) ?? 1,
     customFields:

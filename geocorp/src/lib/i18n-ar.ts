@@ -619,6 +619,8 @@ const ar: Record<string, string> = {
   'detail.archiveTitle': 'أرشفة هذه الشركة؟',
   'detail.showOnMap': 'عرض على الخريطة',
   'detail.upload': 'رفع',
+  'detail.uploadDocument': 'إضافة مرفقات مستندات',
+  'detail.fileQueuedOffline': 'تم حفظ {name} على هذا الجهاز وسيُرفع عند الاتصال',
   'detail.saved': 'تم حفظ التغييرات',
 
   'io.mode': 'الوضع',
@@ -1993,6 +1995,7 @@ const ar: Record<string, string> = {
   'photos.addCaption': 'إضافة {caption}',
   'photos.roleDescription': 'معرض صور',
   'detail.logoOf': 'شعار {name}',
+  'detail.logoPath': 'مسار ملف الشعار',
   'field.addOptionTo': 'أضف خيارًا إلى {label}',
   'field.newOptionFor': 'خيار جديد لـ {label}',
   'field.removeOption': 'إزالة الخيار {option}',
