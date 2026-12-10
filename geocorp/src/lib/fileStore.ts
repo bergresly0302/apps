@@ -1,17 +1,11 @@
 /**
- * Photos, logos and documents on the GeoCorp server (`/api/files`).
+ * Photos, logos and documents on the GeoCorp project server (`/api/files`).
  *
  * A file is uploaded once, stored under its SHA-256 and referenced by the
  * short URL `/api/files/<sha256>` — records no longer carry megabytes of
- * base64, so saving and syncing stay fast and the browser cache stays small.
- *
- *  - New pictures are uploaded as soon as they are picked. Offline (or
- *    without a server) they are kept inside the record as before, and moved
- *    to the server automatically later (`offloadInline`), exactly like the
- *    photos stored by older versions.
- *  - Every uploaded or viewed file is also kept in this browser's file cache,
- *    so pictures still show without a connection.
- *  - The same picture attached twice is stored once (content-addressed).
+ * base64, so saving and syncing stay fast. File bytes are fetched from the
+ * project server on demand; the browser does not keep a durable file cache.
+ * The same picture attached twice is stored once (content-addressed).
  */
 import { sessionHeaders } from './auth'
 
@@ -41,14 +35,6 @@ export function dataUrlToBlob(src: string): Blob | null {
 }
 
 /** Keep a copy in this browser so the picture shows offline too. */
-async function cacheCopy(url: string, blob: Blob): Promise<void> {
-  try {
-    if (typeof caches === 'undefined') return
-    const cache = await caches.open(FILE_CACHE)
-    await cache.put(url, new Response(blob, { headers: { 'content-type': blob.type || 'application/octet-stream', 'content-length': String(blob.size) } }))
-  } catch { /* private mode / quota — the server copy is enough online */ }
-}
-
 export type UploadResult = { url: string } | { error: 'offline' | 'session' | 'full' | 'too-large' | 'failed' }
 
 /** Upload bytes to the server file store. Never throws. */
@@ -69,7 +55,6 @@ export async function uploadFile(blob: Blob): Promise<UploadResult> {
   if (res.status === 413) return { error: 'too-large' }
   if (res.status === 507) return { error: 'full' }
   if (!res.ok || !body.ok || !isServerFile(body.url)) return { error: 'failed' }
-  void cacheCopy(body.url, blob)
   return { url: body.url }
 }
 

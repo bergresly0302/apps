@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import { accountMiddleware } from './account-store'
 import { apiSecurityMiddleware } from './api-security'
@@ -48,6 +49,10 @@ async function main() {
     assert.equal(stateWrite.status, 200, 'authenticated device state is saved')
     const stateRead = await call('GET', '/api/device-state', '', cookie, '')
     assert.deepEqual(stateRead.body.state, { 'geocorp.devicePrefs.v1': '{\"autoSync\":true}', 'geocorp.draft.company.1': '{\"name\":\"Acme\"}' })
+    const reopenedDb = new DatabaseSync(path.join(root, 'data', 'geocorp.sqlite'))
+    const persisted = reopenedDb.prepare('SELECT value FROM client_state WHERE account_id = ? AND key = ?').get((setup.body.account as { id: string }).id, 'geocorp.devicePrefs.v1') as { value?: string } | undefined
+    reopenedDb.close()
+    assert.equal(persisted?.value, '{\"autoSync\":true}', 'device state is committed in the project SQLite database, not browser storage')
     const secretState = await call('PUT', '/api/device-state', JSON.stringify({ changes: { 'geocorp.session.v1': '{\"token\":\"secret\"}' } }), cookie)
     assert.equal(secretState.status, 400, 'browser auth tokens are not copied into the database state table')
 

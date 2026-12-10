@@ -21,6 +21,7 @@ import { act } from 'react-dom/test-utils'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { accountMiddleware } from './account-store'
+import { clientStateMiddleware } from './client-state-store'
 import { journalMiddleware } from './journal-store'
 import { fileStoreMiddleware } from './file-store'
 import { profileMiddleware } from './profile-store'
@@ -46,11 +47,14 @@ try { Object.defineProperty((w.location as object), 'assign', { configurable: tr
 
 /* Fresh installation: no session. */
 localStorage.clear()
+const { installVolatileStorage } = await import('../src/lib/volatileStorage')
+installVolatileStorage()
+Object.defineProperty(g, 'localStorage', { configurable: true, get: () => (w as any).localStorage })
 localStorage.setItem('geocorp.lang.v1', 'en')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'geocorp-boot-'))
 type MW = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => void
-const chain: MW[] = [liveEventsMiddleware(), instanceMiddleware(root), accountMiddleware(root), journalMiddleware(root), fileStoreMiddleware(root), profileMiddleware(root)]
+const chain: MW[] = [liveEventsMiddleware(), instanceMiddleware(root), accountMiddleware(root), clientStateMiddleware(root), journalMiddleware(root), fileStoreMiddleware(root), profileMiddleware(root)]
 const server = http.createServer((req, res) => {
   let i = 0
   const next = () => { const mw = chain[i++]; if (mw) mw(req, res, next); else { res.statusCode = 404; res.setHeader('content-type', 'text/html'); res.end('<!doctype html>') } }
@@ -62,7 +66,12 @@ const nodeFetch = globalThis.fetch
 const routed = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
   const { signal: _signal, ...rest } = init ?? {}
-  return nodeFetch(url.startsWith('/') ? base + url : url.replace('http://localhost', base), rest)
+  const headers = new Headers(rest.headers)
+  try {
+    const saved = JSON.parse(localStorage.getItem('geocorp.session.v1') ?? '{}') as { token?: string }
+    if (saved.token) headers.set('x-geocorp-session', saved.token)
+  } catch { /* fresh installation */ }
+  return nodeFetch(url.startsWith('/') ? base + url : url.replace('http://localhost', base), { ...rest, headers })
 }) as typeof fetch
 g.fetch = routed
 w.fetch = routed
@@ -130,6 +139,32 @@ check('creating the administrator signs in with a server session', signedIn)
 await settle(80)
 check('the dashboard opens', !text().includes('Create the administrator') && (store as ReturnType<typeof useStore> | null)?.actor.name === 'Ada Admin', text().slice(0, 120))
 
+const stateHeaders = { 'x-geocorp-session': getSession()?.token ?? '' }
+const readDeviceState = async () => (await (await nodeFetch(base + '/api/device-state', { headers: stateHeaders })).json()) as { state?: Record<string, string> }
+const diskReady = await waitFor(() => getDiskStateStatus().ready, 5000)
+check('account state hydrates from the project SQLite database', diskReady)
+localStorage.setItem('geocorp.test.preference.v1', 'database-confirmed')
+const preferenceSaved = await waitFor(async () => (await readDeviceState()).state?.['geocorp.test.preference.v1'] === 'database-confirmed', 5000)
+check('volatile UI preference is saved only after SQLite confirms it', preferenceSaved)
+
+/* A failed DB commit keeps the latest change queued and exposes an error. */
+const realFetch = g.fetch as typeof fetch
+const failingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+  if (url === '/api/device-state' && init?.method === 'PUT') return new Response('{"ok":false}', { status: 503 })
+  return realFetch(input, init)
+}) as typeof fetch
+g.fetch = failingFetch
+w.fetch = failingFetch
+localStorage.setItem('geocorp.test.preference.v1', 'retry-after-failure')
+const saveFailureShown = await waitFor(() => Boolean(getDiskStateStatus().error) && getDiskStateStatus().pending > 0, 5000)
+check('database save failures retain the queued value and report an error', saveFailureShown)
+g.fetch = realFetch
+w.fetch = realFetch
+w.dispatchEvent(new (w.Event as typeof Event)('online'))
+const retried = await waitFor(async () => (await readDeviceState()).state?.['geocorp.test.preference.v1'] === 'retry-after-failure', 6000)
+check('a retry writes the retained change to SQLite', retried)
+
 const localCount = store!.companies.length
 const reached = await waitFor(async () => (await serverCompanies()).length === localCount, 10000)
 check('this device\'s records reach the server automatically', reached, `server=${(await serverCompanies()).length} local=${localCount}`)
@@ -141,6 +176,16 @@ await act(async () => { store!.updateCompany(target.id, { phone: '+20 2 5555 010
 check('an edit is queued at once', store!.pendingCount >= 1 || store!.syncStatus.state === 'saving')
 const saved = await waitFor(async () => (await serverCompanies()).find((c) => c.id === target.id)?.data.phone === '+20 2 5555 0101', 6000)
 check('the edit is saved to the server within seconds', saved)
+
+/* navigator.onLine can be false when Internet is disconnected even though the
+   browser can still reach its same-origin locally hosted SQLite backend. */
+Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: false })
+await act(async () => { store!.updateCompany(target.id, { description: 'saved while Internet is offline' }) })
+await settle(30, 2)
+const offlineLocalSave = await store!.syncNow()
+const offlineReached = await waitFor(async () => (await serverCompanies()).find((c) => c.id === target.id)?.data.description === 'saved while Internet is offline', 6000)
+check('offline status does not block saves to the local SQLite API', offlineLocalSave && offlineReached)
+Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: true })
 
 /* Another device renames the record. */
 const rev = ((await (await nodeFetch(base + '/api/sync?since=0')).json()) as { rev: number }).rev

@@ -32,12 +32,14 @@ ok([...parts.keys()].filter((n) => n.endsWith('.xml') && !n.startsWith('[')).eve
 ok(!/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/.test(sheet), 'XML-illegal characters stripped')
 const longest = Math.max(...[...sheet.matchAll(/<t xml:space="preserve">([^<]*)<\/t>/g)].map((m) => m[1].length))
 ok(longest <= XLSX_CELL_MAX, `cell text within Excel's 32,767 limit (${longest})`)
-const rels = part('xl/worksheets/_rels/sheet1.xml.rels')
-const target = /Target="([^"]+)"/.exec(rels)![1]
-ok(/^images\/%D8/.test(target) && !/[ #]/.test(target), `hyperlink target is a valid URI (${target.slice(0, 40)}…)`)
+const sheetRels = part('xl/worksheets/_rels/sheet1.xml.rels')
+const target = /Target="([^"]+)"/.exec(sheetRels)?.[1] ?? ''
+ok(sheet.includes('<hyperlink ref="D2"') && /TargetMode="External"/.test(sheetRels), 'attachment cell is an external hyperlink')
+ok(target.startsWith('images/%D8') && target.includes('%23'), `hyperlink target is a valid relative URI (${target.slice(0, 40)}…)`)
+ok(sheet.includes('images/شركة الرياض #1.jpg'), 'attachment paths remain visible as cell text')
 const sheetName = /<sheet name="([^"]+)"/.exec(part('xl/workbook.xml'))![1]
 ok(sheetName.length <= 31 && !/[:\\/?*[\]]/.test(sheetName), `sheet name valid for Excel ("${sheetName}")`)
-const order = ['<dimension', '<sheetViews', '<sheetFormatPr', '<cols', '<sheetData', '<hyperlinks'].map((t) => sheet.indexOf(t))
+const order = ['<dimension', '<sheetViews', '<sheetFormatPr', '<cols', '<sheetData', '</worksheet>'].map((t) => sheet.indexOf(t))
 ok(order.every((v, i) => v >= 0 && (i === 0 || v > order[i - 1])), 'worksheet children in schema order')
 
 console.log('2. round trip')

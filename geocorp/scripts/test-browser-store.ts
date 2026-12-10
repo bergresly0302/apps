@@ -1,11 +1,7 @@
-/**
- * §11 — Expanded browser storage: IndexedDB kv with fake-indexeddb.
- * Run with: npx tsx scripts/test-browser-store.ts
- */
+/* Legacy IndexedDB is import-only; all new persistent state belongs in the project database. */
 import assert from 'node:assert'
 import 'fake-indexeddb/auto'
 
-/* Minimal localStorage so hydrate() can mirror values under Node. */
 const mem = new Map<string, string>()
 ;(globalThis as Record<string, unknown>).localStorage = {
   getItem: (k: string) => mem.get(k) ?? null,
@@ -13,7 +9,21 @@ const mem = new Map<string, string>()
   removeItem: (k: string) => { mem.delete(k) },
 }
 
-const { browserStoreSet, browserStoreHydrate } = await import('../src/lib/browserStore')
+const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+  const req = indexedDB.open('geocorp-browser-store', 1)
+  req.onupgradeneeded = () => req.result.createObjectStore('kv')
+  req.onsuccess = () => resolve(req.result)
+  req.onerror = () => reject(req.error)
+})
+await new Promise<void>((resolve, reject) => {
+  const tx = legacy.transaction('kv', 'readwrite')
+  tx.objectStore('kv').put('{"companies":[{"id":"old-record"}]}', 'geocorp.records.v1')
+  tx.oncomplete = () => resolve()
+  tx.onerror = () => reject(tx.error)
+})
+legacy.close()
+
+const { browserStoreSet, browserStoreGet, browserStoreHydrate, purgeBrowserStore } = await import('../src/lib/browserStore')
 
 let passed = 0
 const ok = async (label: string, fn: () => void | Promise<void>) => {
@@ -22,31 +32,31 @@ const ok = async (label: string, fn: () => void | Promise<void>) => {
   console.log(`  OK ${label}`)
 }
 
-await ok('set writes through to the IndexedDB store', async () => {
-  const written = await browserStoreSet('geocorp.records.v1', JSON.stringify({ companies: [{ id: 'c-1' }] }))
-  assert.equal(written, true)
-})
-
-await ok('hydrate returns true and mirrors keys into localStorage', async () => {
+await ok('legacy IndexedDB values are imported into the volatile runtime view', async () => {
   const found = await browserStoreHydrate(['geocorp.records.v1'])
   assert.equal(found, true)
-  const cached = mem.get('geocorp.records.v1')
-  assert.ok(cached && cached.includes('c-1'))
+  assert.ok(mem.get('geocorp.records.v1')?.includes('old-record'))
+  assert.equal(await browserStoreGet('geocorp.records.v1'), '{"companies":[{"id":"old-record"}]}')
 })
 
-await ok('hydrate with no stored keys returns false and touches nothing', async () => {
+await ok('new writes are not reported as durably saved in browser storage', async () => {
+  const written = await browserStoreSet('geocorp.fields.v1', '[{"id":"field-1"}]')
+  assert.equal(written, false)
+  assert.equal(await browserStoreGet('geocorp.fields.v1'), '[{"id":"field-1"}]')
+  assert.equal(await browserStoreHydrate(['geocorp.fields.v1']), false, 'runtime writes are never written into IndexedDB')
+})
+
+await ok('empty legacy keys leave unrelated runtime values unchanged', async () => {
   mem.set('sentinel', 'keep-me')
-  const found = await browserStoreHydrate(['geocorp.fields.v1'])
+  const found = await browserStoreHydrate(['geocorp.categories.v1'])
   assert.equal(found, false)
   assert.equal(mem.get('sentinel'), 'keep-me')
-  assert.equal(mem.has('geocorp.fields.v1'), false)
 })
 
-await ok('a fresh key round-trips after the first write', async () => {
-  assert.equal(await browserStoreSet('geocorp.categories.v1', '[{"id":"cat"}]'), true)
-  const found = await browserStoreHydrate(['geocorp.categories.v1'])
-  assert.equal(found, true)
-  assert.equal(mem.get('geocorp.categories.v1'), '[{"id":"cat"}]')
+await ok('purging removes the legacy browser database', async () => {
+  await purgeBrowserStore()
+  const names = await indexedDB.databases()
+  assert.equal(names.some((entry) => entry.name === 'geocorp-browser-store'), false)
 })
 
 console.log(`\nPASS browser store: ${passed} checks`)

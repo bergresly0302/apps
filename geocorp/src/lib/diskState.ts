@@ -18,6 +18,7 @@ const containsSecret = (value: unknown): boolean => {
 let ready = false
 let flushing: Promise<void> | null = null
 let hydrating: Promise<boolean> | null = null
+let unsubscribeStorage: (() => void) | null = null
 let scheduled = false
 let lastError: string | null = null
 const pending = new Map<string, string | null>()
@@ -93,9 +94,22 @@ export function hydrateDiskState(): Promise<boolean> {
   ready = false
   try {
     const response = await fetch('/api/device-state', { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' } })
-    if (!response.ok) return false
+    if (!response.ok) {
+      /* A missing session is normal on the sign-in screen. Other failures
+         must be visible and subsequent edits must remain queued for retry. */
+      if (response.status === 401) {
+        ready = false
+        lastError = null
+      } else {
+        ready = true
+        lastError = `Could not load saved project data (HTTP ${response.status})`
+        if (!unsubscribeStorage) unsubscribeStorage = subscribeVolatileStorage(queueChange)
+      }
+      emit()
+      return false
+    }
     const body = await response.json() as { ok?: boolean; state?: Record<string, string> }
-    if (!body.ok || !body.state || typeof body.state !== 'object') return false
+    if (!body.ok || !body.state || typeof body.state !== 'object') throw new Error('The project database returned an invalid saved-state response')
     const current = snapshotVolatileStorage()
     const merged = { ...current }
     const migration: Record<string, string | null> = {}
@@ -103,18 +117,27 @@ export function hydrateDiskState(): Promise<boolean> {
       if (forbiddenKey(key)) continue
       try { if (containsSecret(JSON.parse(value))) continue } catch { /* text preference */ }
       if (Object.hasOwn(body.state, key)) merged[key] = body.state[key]
-      else migration[key] = value
+      else if (!pending.has(key)) migration[key] = value
     }
     for (const [key, value] of Object.entries(body.state)) if (!forbiddenKey(key)) merged[key] = value
+    /* Keep changes typed during a temporary database outage; confirmed server
+       values replace stale browser copies, but queued edits remain pending. */
+    for (const [key, value] of pending) {
+      if (value === null) delete merged[key]
+      else merged[key] = value
+    }
     replaceVolatileStorage(merged)
-    for (const [key, value] of Object.entries(migration)) pending.set(key, value)
+    for (const [key, value] of Object.entries(migration)) if (!pending.has(key)) pending.set(key, value)
     ready = true
-    subscribeVolatileStorage(queueChange)
+    lastError = null
+    if (!unsubscribeStorage) unsubscribeStorage = subscribeVolatileStorage(queueChange)
     emit()
     if (pending.size) await flushDiskState()
     return lastError === null
   } catch (error) {
+    ready = true
     lastError = error instanceof Error ? error.message : String(error)
+    if (!unsubscribeStorage) unsubscribeStorage = subscribeVolatileStorage(queueChange)
     emit()
     return false
   }
@@ -136,4 +159,5 @@ export function clearAccountDiskState(): void {
 if (typeof window !== 'undefined') {
   window.addEventListener('geocorp:session-ready', () => { void hydrateDiskState() })
   window.addEventListener('geocorp:session-ended', () => clearAccountDiskState())
+  window.addEventListener('online', () => { void hydrateDiskState() })
 }

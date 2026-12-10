@@ -1457,10 +1457,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const syncNow = useCallback(async (): Promise<boolean> => {
-    if (!navigator.onLine) {
-      toast(tx('sync.toastOffline', 'You are offline — changes remain on this device and are not yet on the server.'), 'warning')
-      return false
-    }
+    /* navigator.onLine reports internet reachability, not same-origin/local
+       backend reachability. Always try the project API first so a locally
+       hosted SQLite database continues saving changes without Internet. */
     setSyncing(true)
     try {
       if (syncInFlight.current) await new Promise<void>((resolve) => syncWaiters.current.push(resolve))
@@ -1527,7 +1526,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   /* One silent pull shortly after mount (brings other devices' changes in). */
   useEffect(() => {
-    if (!navigator.onLine || !readDevicePrefs().autoSync) return
+    if (!readDevicePrefs().autoSync) return
     const id = window.setTimeout(() => {
       setSyncing(true)
       void runSync().finally(() => setSyncing(false))
@@ -1545,10 +1544,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (wake) { failures = 0; nextAllowedAt = 0; pushFailures.current = 0 }
       if (disposed || Date.now() < nextAllowedAt) return
       if (!readDevicePrefs().autoSync) return
-      if (document.visibilityState === 'hidden' || !navigator.onLine) {
-        if (!navigator.onLine && queuedCount()) setSyncState('offline')
-        return
-      }
+      if (document.visibilityState === 'hidden') return
       const result = await runSync({ push: wake })
       if (result.ok) { failures = 0; nextAllowedAt = 0 } else {
         failures += 1
@@ -1557,7 +1553,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     const interval = window.setInterval(() => void tick(), 30_000)
     const wake = () => { if (document.visibilityState === 'visible') void tick(true) }
-    const offline = () => { if (queuedCount()) setSyncState('offline') }
+    /* Even with no Internet, the same-origin local SQLite API may be reachable. */
+    const offline = () => { if (queuedCount()) void tick(true) }
     const closing = () => { if (readDevicePrefs().autoSync) beaconQueued(companiesRef.current, actorRef.current.name) }
     window.addEventListener('focus', wake)
     window.addEventListener('online', wake)

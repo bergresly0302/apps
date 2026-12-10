@@ -79,7 +79,7 @@ function readView(): View {
     const saved = localStorage.getItem(VIEW_KEY)
     if (saved === 'table' || saved === 'cards') return saved
   } catch { /* private mode */ }
-  return 'cards'
+  return 'table'
 }
 
 function collectSearchValues(value: unknown, out: string[], key = ''): void {

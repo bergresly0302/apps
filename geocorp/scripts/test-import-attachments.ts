@@ -256,6 +256,13 @@ console.log('\n6. Automatic IP-folder and email attachment discovery')
     assert.ok(bundle.logo?.path?.includes('images/192.168.1.101_80_admin_12345_01.jpg'))
     assert.ok(bundle.photos.some((photo) => photo.path?.includes('All_images/192.168.1.101_80_admin_12345/')))
   })
+  const ipOnlyParsed = await parseImportFiles(files, defs, undefined, ['ipAddress'])
+  const ipOnlyBundle = bundleForRow(ipOnlyParsed, record)
+  await ok('selected IP-only matching detects credential-suffixed image names', () => {
+    assert.ok(ipOnlyBundle.logo?.name.includes('192.168.1.101_80_admin_12345_01.jpg'))
+    assert.ok(ipOnlyBundle.photos.some((photo) => photo.path?.includes('All_images/192.168.1.101_80_admin_12345/')))
+    assert.ok(ipOnlyBundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
+  })
   await ok('email body evidence links its MIME image and searchable message to the same company', () => {
     assert.ok(bundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
     const emailDocument = bundle.documents.find((document) => document.name === 'forwarded.eml')
@@ -275,10 +282,16 @@ console.log('\n7. Extracted GeoCorp XLSX ZIP folders use the manifest without lo
   if (xlsxEntry) {
     const xlsxParts = await readZip(xlsxEntry.data.buffer.slice(xlsxEntry.data.byteOffset, xlsxEntry.data.byteOffset + xlsxEntry.data.byteLength) as ArrayBuffer)
     const sheetXml = xlsxParts.get('xl/worksheets/sheet1.xml')
-    await ok('exported XLSX keeps attachment paths as text without unsafe external-link relationships', () => {
+    const sheetRels = xlsxParts.get('xl/worksheets/_rels/sheet1.xml.rels')
+    await ok('exported XLSX hyperlinks attachment paths to files included beside the workbook', () => {
       assert.ok(sheetXml)
-      assert.ok(!new TextDecoder().decode(sheetXml.data).includes('<hyperlinks>'))
-      assert.ok(![...xlsxParts.keys()].some((path) => path.includes('externalLinks') || /_rels\/sheet1\.xml\.rels$/.test(path)))
+      assert.ok(new TextDecoder().decode(sheetXml.data).includes('<hyperlinks>'))
+      assert.ok(sheetRels, 'worksheet relationship part is present')
+      const relationXml = new TextDecoder().decode(sheetRels!.data)
+      const targets = [...relationXml.matchAll(/Target="([^"]+)"/g)].map((match) => match[1])
+      assert.ok(targets.length > 0, 'external attachment targets are present')
+      assert.ok(targets.every((target) => entries.has(target)), `all targets are included in the outer export ZIP: ${targets.join(', ')}`)
+      assert.ok(![...xlsxParts.keys()].some((path) => path.includes('externalLinks')), 'no workbook data-source links are added')
     })
   } else {
     await ok('XLSX export exists inside the ZIP', () => assert.fail('companies.xlsx missing'))
@@ -307,9 +320,9 @@ console.log('\n8. Export rules and no-picture / incomplete / large file parsing'
     format: 'zip', fields: ['id', 'name', 'city'], includePhotos: true, includeDocuments: false, includeCustomFields: true, zipParts: ['csv'],
   }, defs)
   const parsed = await parseImportFile(new File([await blob.arrayBuffer()], filename))
-  const attachmentColumn = parsed.columns.find((column) => normKey(column) === 'attachments')
+  const attachmentColumns = parsed.columns.filter((column) => normKey(column) === 'attachments' || /^attachments\d+$/.test(normKey(column)))
   const groupedCustom = parsed.columns.find((column) => normKey(column) === 'customfields')
-  const attachmentCell = attachmentColumn ? parsed.rows[0][attachmentColumn] : ''
+  const attachmentCell = attachmentColumns.map((column) => parsed.rows[0][column] ?? '').filter(Boolean).join(' | ')
   await ok('internal description is excluded from grouped and named export fields', () => {
     assert.ok(!parsed.columns.some((column) => normKey(column) === 'internaldescription'))
     assert.ok(!parsed.rows[0][groupedCustom ?? '']?.includes('internal_description'))

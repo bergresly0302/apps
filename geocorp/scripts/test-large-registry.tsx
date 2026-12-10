@@ -137,7 +137,7 @@ if (search) {
 } else check('company search field found', false)
 
 await act(async () => { root.unmount() })
-/* With no saved preference, the registry opens as a multi-column card grid. */
+/* With no saved preference, the registry opens in the requested table layout. */
 localStorage.removeItem('geocorp.companies.view.v1')
 const defaultContainer = document.createElement('div')
 document.body.appendChild(defaultContainer)
@@ -150,8 +150,8 @@ await act(async () => {
   )
 })
 await settle(80, 8)
-const defaultCards = defaultContainer.querySelectorAll('.card-grid > [data-row]').length
-check('card grid is the default Companies layout and stays windowed', defaultCards > 0 && defaultCards < 400)
+const defaultTableRows = defaultContainer.querySelectorAll('tbody > tr[data-row]').length
+check('table is the default Companies layout and stays paginated', defaultTableRows === 30 && defaultContainer.textContent?.includes('Page 1 of 167') === true)
 await act(async () => { defaultRoot.unmount() })
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1) }
 console.log('\nPASS large registry (5,000 companies)')

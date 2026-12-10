@@ -1,148 +1,70 @@
 /**
- * Expanded browser storage — the local-storage layer, upgraded.
+ * Legacy browser-store migration adapter.
  *
- * localStorage is synchronous but tiny (~5 MB) and dies with the browser
- * profile. This module keeps the same key/value mental model on top of
- * **IndexedDB** instead: origin-private, typically hundreds of MB, and
- * eligible for eviction protection (`navigator.storage.persist()`).
- *
- * Contract:
- *  - `browserStoreSet` — dual-write target; always called together with the
- *    synchronous localStorage cache so reads stay sync after boot.
- *  - `browserStoreHydrate` — one-time boot migration: copies whatever the
- *    IndexedDB store already holds into localStorage (and reports whether it
- *    held anything), so React can keep its synchronous initial read. A fresh
- *    browser (empty IndexedDB) falls through to the profile file / legacy
- *    localStorage untouched.
- *  - Every failure (unsupported, blocked, quota) degrades to a no-op — the
- *    localStorage cache alone keeps the app fully functional.
- *
- * Eviction: without persisted storage the browser may clear IndexedDB under
- * pressure; Settings → Storage surfaces the status and offers the standard
- * `persist()` request (see rasterLayers.requestPersistentStorage).
+ * IndexedDB was previously treated as a durable application store. It is now
+ * read only during boot so older installations can migrate their profile into
+ * the project database. New writes stay in memory and are committed through
+ * the SQLite-backed profile/device-state APIs; the browser is not a persistence
+ * fallback.
  */
-
 const DB_NAME = 'geocorp-browser-store'
-const DB_VERSION = 1
 const STORE = 'kv'
 
 let dbPromise: Promise<IDBDatabase | null> | null = null
-let persistentWritesDisabled = false
 const volatileValues = new Map<string, string>()
+const oversized = new Map<string, string>()
 
-const openDb = (): Promise<IDBDatabase | null> => {
+const openLegacyDb = (): Promise<IDBDatabase | null> => {
   if (dbPromise) return dbPromise
   dbPromise = new Promise((resolve) => {
     try {
-      const factory = globalThis.indexedDB
-      if (!factory) {
-        resolve(null)
-        return
-      }
-      const req = factory.open(DB_NAME, DB_VERSION)
-      req.onupgradeneeded = () => {
+      if (typeof indexedDB === 'undefined') { resolve(null); return }
+      /* Do not create a new legacy database just to attempt a migration. */
+      const req = indexedDB.open(DB_NAME)
+      let wasCreated = false
+      req.onupgradeneeded = (event) => { if (event.oldVersion === 0) wasCreated = true }
+      req.onsuccess = () => {
         const db = req.result
-        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE)
+        if (!wasCreated) { resolve(db); return }
+        db.close()
+        const remove = indexedDB.deleteDatabase(DB_NAME)
+        remove.onsuccess = () => resolve(null)
+        remove.onerror = () => resolve(null)
+        remove.onblocked = () => resolve(null)
       }
-      req.onsuccess = () => resolve(req.result)
       req.onerror = () => resolve(null)
       req.onblocked = () => resolve(null)
-    } catch {
-      resolve(null)
-    }
+    } catch { resolve(null) }
   })
   return dbPromise
-}
-
-/** Write one key into the expanded store. Returns false when unavailable. */
-export const browserStoreSet = async (key: string, value: string): Promise<boolean> => {
-  volatileValues.set(key, value)
-  if (persistentWritesDisabled) return false
-  const db = await openDb()
-  if (!db) return false
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE, 'readwrite')
-      tx.objectStore(STORE).put(value, key)
-      tx.oncomplete = () => resolve(true)
-      tx.onerror = () => resolve(false)
-      tx.onabort = () => resolve(false)
-    } catch {
-      resolve(false)
-    }
-  })
 }
 
 const idbGet = async (db: IDBDatabase, key: string): Promise<unknown> =>
   new Promise((resolve) => {
     try {
-      const tx = db.transaction(STORE, 'readonly')
-      const req = tx.objectStore(STORE).get(key)
+      if (!db.objectStoreNames.contains(STORE)) { resolve(undefined); return }
+      const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key)
       req.onsuccess = () => resolve(req.result)
       req.onerror = () => resolve(undefined)
-    } catch {
-      resolve(undefined)
-    }
+    } catch { resolve(undefined) }
   })
 
-/** Read one key from the expanded store. Undefined when absent/unavailable. */
-export const browserStoreGet = async (key: string): Promise<string | undefined> => {
-  const inMemory = volatileValues.get(key)
-  if (inMemory !== undefined) return inMemory
-  if (persistentWritesDisabled) return undefined
-  const db = await openDb()
-  if (!db) return undefined
-  const value = await idbGet(db, key)
-  return typeof value === 'string' ? value : undefined
+/** Runtime compatibility only. Durable success is reported by the DB-backed caller. */
+export const browserStoreSet = async (key: string, value: string): Promise<boolean> => {
+  volatileValues.set(key, value)
+  return false
 }
+
+/** Read only the in-memory migration snapshot; never consult browser disk. */
+export const browserStoreGet = async (key: string): Promise<string | undefined> => volatileValues.get(key)
 
 /**
- * Boot migration: apply every key the expanded store holds to the
- * localStorage cache. Returns true when at least one key was found — i.e.
- * when this device already has an expanded working set and the profile file
- * must not overwrite it.
+ * One-time import of pre-migration IndexedDB values into the runtime view.
+ * The caller must send these values to the project database before they are
+ * considered saved. The legacy database itself is never written again.
  */
-/* Values too large for localStorage (≈5 MB — about 4,000 companies) are kept
-   here after hydration, so the synchronous first read still finds them. */
-const oversized = new Map<string, string>()
-
-/** Synchronous read: localStorage first, then a value hydrated from IndexedDB that did not fit. */
-export const readCached = (key: string): string | null => {
-  try {
-    const v = localStorage.getItem(key)
-    if (v !== null) return v
-  } catch { /* storage blocked */ }
-  return oversized.get(key) ?? null
-}
-
-/** Remember a value that the localStorage cache refused (the IndexedDB copy is authoritative). */
-export const keepOversized = (key: string, value: string): void => {
-  oversized.set(key, value)
-  /* A stale smaller copy must never be read back after a reload. */
-  try { localStorage.removeItem(key) } catch { /* blocked */ }
-}
-
-export const disableBrowserStorePersistence = (): void => { persistentWritesDisabled = true }
-
-/** Remove the old browser cache only after the SQLite-backed sync succeeds. */
-export const purgeBrowserStore = async (): Promise<void> => {
-  persistentWritesDisabled = true
-  const db = await openDb()
-  db?.close()
-  dbPromise = null
-  volatileValues.clear()
-  await new Promise<void>((resolve) => {
-    try {
-      const req = indexedDB.deleteDatabase(DB_NAME)
-      req.onsuccess = () => resolve()
-      req.onerror = () => resolve()
-      req.onblocked = () => resolve()
-    } catch { resolve() }
-  })
-}
-
 export const browserStoreHydrate = async (keys: readonly string[]): Promise<boolean> => {
-  const db = await openDb()
+  const db = await openLegacyDb()
   if (!db) return false
   let found = false
   for (const key of keys) {
@@ -154,10 +76,45 @@ export const browserStoreHydrate = async (keys: readonly string[]): Promise<bool
       localStorage.setItem(key, value)
       oversized.delete(key)
     } catch {
-      /* Too big for the localStorage cache: keep it in memory for the first
-         read, and drop any older copy so it cannot shadow the real data. */
-      keepOversized(key, value)
+      oversized.set(key, value)
+      try { localStorage.removeItem(key) } catch { /* blocked */ }
     }
   }
   return found
+}
+
+/** Synchronous runtime read, including migrated values too large for localStorage. */
+export const readCached = (key: string): string | null => {
+  try {
+    const value = localStorage.getItem(key)
+    if (value !== null) return value
+  } catch { /* storage blocked */ }
+  return oversized.get(key) ?? volatileValues.get(key) ?? null
+}
+
+export const keepOversized = (key: string, value: string): void => {
+  oversized.set(key, value)
+  volatileValues.set(key, value)
+  try { localStorage.removeItem(key) } catch { /* blocked */ }
+}
+
+/** Retained as a no-op for callers from older bundles. */
+export const disableBrowserStorePersistence = (): void => {}
+
+/** Delete migrated legacy browser data after its project-database copy is confirmed. */
+export const purgeBrowserStore = async (): Promise<void> => {
+  volatileValues.clear()
+  oversized.clear()
+  const db = await openLegacyDb()
+  db?.close()
+  dbPromise = null
+  await new Promise<void>((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') { resolve(); return }
+      const req = indexedDB.deleteDatabase(DB_NAME)
+      req.onsuccess = () => resolve()
+      req.onerror = () => resolve()
+      req.onblocked = () => resolve()
+    } catch { resolve() }
+  })
 }

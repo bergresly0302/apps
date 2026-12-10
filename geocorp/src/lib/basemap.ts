@@ -171,13 +171,13 @@ async function purgeLegacyBasemaps(): Promise<void> {
 
 /** Custom basemaps — server/SQLite-backed collection; browser is only a volatile working copy. */
 export async function loadBasemaps(): Promise<StoredBasemap[]> {
-  const list = await reconcile('basemaps', localCopy).catch(() => localAll())
+  if (!await listServer('basemaps')) throw new Error('The project database could not be reached. Basemap data was not loaded.')
+  const list = await reconcile('basemaps', localCopy)
   const server = await listServer('basemaps')
-  if (server) {
-    const serverIds = new Set(server.map((item) => String(item.id ?? '')))
-    if ((oldBrowserBasemaps ?? []).every((item) => serverIds.has(item.id))) await purgeLegacyBasemaps()
-  }
-  return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  if (!server) throw new Error('The project database could not confirm basemap data.')
+  const serverIds = new Set(server.map((item) => String(item.id ?? '')))
+  if ((oldBrowserBasemaps ?? []).every((item) => serverIds.has(item.id))) await purgeLegacyBasemaps()
+  return list.filter((item) => serverIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
 }
 
 export async function saveBasemap(name: string, rawText: string): Promise<StoredBasemap> {

@@ -45,11 +45,13 @@ if ('caches' in window) {
 /* Boot from the local server's SQLite profile and per-account state. Legacy
    browser values are only kept in memory long enough to reconcile/migrate. */
 void (async () => {
-  const fromBrowserCache = await browserStoreHydrate(Object.values(PROFILE_KEYS))
+  await browserStoreHydrate(Object.values(PROFILE_KEYS))
   disableBrowserStorePersistence()
   const mode = await reconcileBrowserWithServer()
-  const fromBrowser = mode === 'server' ? false : fromBrowserCache
-  await prepareProfileStorage({ apply: !fromBrowser })
+  /* The server profile is authoritative whenever this URL can reach the
+     project database. Legacy browser values remain available only for an
+     offline boot or as an explicit first-run migration into the DB. */
+  await prepareProfileStorage({ apply: mode !== 'offline' })
   await initAccounts().catch(() => undefined)
   await hydrateDiskState()
   /* Language preference is loaded after SQLite-backed state hydration. */

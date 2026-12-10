@@ -186,7 +186,8 @@
 .companies-registry-card { overflow: visible; }
 .companies-registry-card .table-foot {
   position: sticky;
-  bottom: 0;
+  /* Keep the fixed Customize UI control clear of the paging actions. */
+  bottom: 76px;
   z-index: var(--z-sticky);
   flex-wrap: wrap;
   box-shadow: 0 -8px 18px color-mix(in oklab, var(--bg-app) 65%, transparent);

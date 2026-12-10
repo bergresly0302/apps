@@ -6,7 +6,7 @@
  * other change — the same principle the details panel uses for custom fields.
  */
 import type { AttachedFile, Category, Company } from './types'
-import { toCsv, parseCsv, toXlsx, parseXlsx } from './spreadsheet'
+import { toCsv, parseCsv, toXlsx, parseXlsx, type XlsxLinks } from './spreadsheet'
 import { createZip, readZip, entryToDataUrl } from './zip'
 import { formatFieldValue, optionPairs, readField, fieldOptionLabel, type CustomFieldDef } from './customFields'
 import { loadLanguage, currentLang, translate } from './i18n'
@@ -219,13 +219,26 @@ function tableRows(companies: Company[], options: ExportOptions, defs: CustomFie
   const custom = options.includeCustomFields ? exportableDefs(defs).filter((d) => d.target === 'custom' && d.id !== 'cf-photos') : []
   const hasImages = Boolean(imagePlan && (Object.values(imagePlan.refs).some((list) => list.length > 0) || Object.keys(imagePlan.logoPaths).length > 0))
   const attachments = options.format !== 'docx' && options.format !== 'pptx' && options.includePhotos && imagePlan && hasImages ? { index: fields.length + (options.includeCustomFields ? 1 : 0) + custom.length, plan: imagePlan as ImagePlan } : null
+  const attachmentPathsForCompany = (company: Company): string[] => {
+    if (!attachments) return []
+    const primary = company.photos.find((photo) => photo.id === resolvePrimaryPhotoId(company)) ?? company.photos[0]
+    const primaryPath = attachments.plan.refs[company.id]?.find((ref) => ref.primary)?.path ?? attachments.plan.refs[company.id]?.[0]?.path
+    const logoPath = company.logo?.src ? attachments.plan.logoPaths[company.id] : undefined
+    return [...new Set((company.logo?.src
+      ? [logoPath, ...(primary && primary.src !== company.logo.src ? [primaryPath] : [])]
+      : [primaryPath]).filter((path): path is string => Boolean(path)))]
+  }
+  const attachmentColumns = attachments ? Math.max(1, ...companies.map((company) => attachmentPathsForCompany(company).length)) : 0
   const header = [
     ...fields.map((f) => colLabel(f.key, f.label)),
     ...(options.includeCustomFields ? [tx('export.customFieldsCol', 'Custom fields')] : []),
     /* One column per user-defined field, labelled the way the user named it. */
     ...custom.map((d) => d.label),
-    /* Relative paths of the record's image files — clickable in XLSX. */
-    ...(attachments ? [tx('export.attachmentsCol', 'Attachments')] : []),
+    /* One path per column so every exported image attachment can be a distinct
+       external hyperlink in XLSX while remaining re-importable as text. */
+    ...(attachments ? Array.from({ length: attachmentColumns }, (_, index) =>
+      index === 0 ? tx('export.attachmentsCol', 'Attachments') : `${tx('export.attachmentsCol', 'Attachments')} ${index + 1}`,
+    ) : []),
   ]
   /* Duplicate header names (a built-in column and a user field sharing a label)
      break table rendering keys and header-based re-import mapping — qualify
@@ -250,20 +263,19 @@ function tableRows(companies: Company[], options: ExportOptions, defs: CustomFie
             .join(' | ')]
         : []),
       ...custom.map((d) => formatFieldValue(d, readField(c, d))),
-      ...(attachments
-        ? [(() => {
-            const primary = c.photos.find((photo) => photo.id === resolvePrimaryPhotoId(c)) ?? c.photos[0]
-            const primaryPath = attachments.plan.refs[c.id]?.find((ref) => ref.primary)?.path ?? attachments.plan.refs[c.id]?.[0]?.path
-            const logoPath = c.logo?.src ? attachments.plan.logoPaths[c.id] : undefined
-            const paths = c.logo?.src
-              ? [logoPath, ...(primary && primary.src !== c.logo.src ? [primaryPath] : [])]
-              : [primaryPath]
-            return [...new Set(paths.filter((path): path is string => Boolean(path)))].join(' | ')
-          })()]
-        : []),
+      ...(attachments ? (() => {
+        const paths = attachmentPathsForCompany(c)
+        return Array.from({ length: attachmentColumns }, (_, index) => paths[index] ?? null)
+      })() : []),
     ]),
   ]
-  return { fields, rows }
+  const xlsxLinks: XlsxLinks[] | undefined = attachments ? Array.from({ length: attachmentColumns }, (_, index) => ({
+    col: attachments.index + index,
+    /* Header row is unlinked; each path gets its own external link to the
+       corresponding image included beside the workbook in the export archive. */
+    cells: [null, ...companies.map((company) => attachmentPathsForCompany(company)[index] ?? null)],
+  })) : undefined
+  return { fields, rows, xlsxLinks }
 }
 
 function recordObject(c: Company, options: ExportOptions, defs: CustomFieldDef[] = [], categories: Category[] = []) {
@@ -591,7 +603,7 @@ export async function buildExport(
     ? await planImages(companies, 'All_images', options.imageNaming, defs)
     : { entries: [], refs: {} as Record<string, { path: string; caption?: string; primary?: boolean }[]>, logoPaths: {}, totalImages: 0 }
 
-  const { rows } = tableRows(companies, options, defs, imagePlan, categories)
+  const { rows, xlsxLinks } = tableRows(companies, options, defs, imagePlan, categories)
   /* Office reports are native editable files, generated from the same filtered rows
      and selected field catalogue as CSV/XLSX/JSON/GIS exports. The primary company
      image is embedded in each report when photo export is enabled. */
@@ -607,16 +619,16 @@ export async function buildExport(
   const csvText = '\ufeff' + toCsv(rows)
   const geojsonText = toGeoJson(companies, options, defs, categories)
   const kmlText = toKml(companies, options, defs, imagePlan.refs, categories)
-  /* Keep attachment paths as plain text: external hyperlink relationships in
-     XLSX trigger Excel's unsafe external-data prompt for folder-relative files. */
-  const xlsxBytes = () => toXlsx(rows, 'Companies').arrayBuffer().then((b) => new Uint8Array(b))
+  /* Attachment paths remain readable in the cell and link externally to the
+     corresponding relative file included beside the workbook in the ZIP. */
+  const xlsxBytes = () => toXlsx(rows, 'Companies', xlsxLinks).arrayBuffer().then((b) => new Uint8Array(b))
 
   /* Single-file formats, only when no image folder is requested. */
   if (options.format === 'csv' && !withImages && !options.includeDocuments) {
     return { blob: new Blob([csvText], { type: 'text/csv;charset=utf-8' }), filename: `${base}.csv` }
   }
   if (options.format === 'xlsx' && !withImages && !options.includeDocuments) {
-    return { blob: toXlsx(rows, 'Companies'), filename: `${base}.xlsx` }
+    return { blob: toXlsx(rows, 'Companies', xlsxLinks), filename: `${base}.xlsx` }
   }
   if (options.format === 'json' && !withImages && !options.includeDocuments) {
     return { blob: new Blob([jsonText], { type: 'application/json' }), filename: `${base}.json` }
@@ -1027,11 +1039,13 @@ export function autoMapColumns(columns: string[], defs: CustomFieldDef[] = []): 
     const n = normKey(column)
     const direct = candidates.find((c) => c.labels.some((l) => normKey(l) === n))
     const custom = defs.find((d) => d.target === 'custom' && normKey(d.label) === n)
+    const attachmentLabels = ['attachments', 'Attachments', translate('ar', 'export.attachmentsCol', undefined, 'Attachments'), translate('en', 'export.attachmentsCol', undefined, 'Attachments')].map(normKey)
+    const numberedAttachment = attachmentLabels.some((label) => n === label || (n.startsWith(label) && /^\d+$/.test(n.slice(label.length))))
     const special = [
       { key: 'customFields', labels: ['customFields', 'Custom fields', translate('ar', 'export.customFieldsCol', undefined, 'Custom fields'), translate('en', 'export.customFieldsCol', undefined, 'Custom fields')] },
-      { key: 'attachments', labels: ['attachments', 'Attachments', translate('ar', 'export.attachmentsCol', undefined, 'Attachments'), translate('en', 'export.attachmentsCol', undefined, 'Attachments')] },
+      { key: 'attachments', labels: attachmentLabels },
     ].find((c) => c.labels.some((l) => normKey(l) === n))
-    out[column] = special?.key || direct?.key || (custom ? `custom:${custom.key}` : '') || EXPORT_COLUMN_ALIASES[n] || ''
+    out[column] = (numberedAttachment ? 'attachments' : '') || special?.key || direct?.key || (custom ? `custom:${custom.key}` : '') || EXPORT_COLUMN_ALIASES[n] || ''
   }
   return out
 }
@@ -1173,7 +1187,13 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
  * `All_images/` (full company gallery). Association is based on company name,
  * name+city, record id, or the optional field-based image naming control.
  */
-export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [], naming?: ImageNaming): Promise<ParsedImport> {
+export async function parseImportFiles(
+  files: File[],
+  defs: CustomFieldDef[] = [],
+  naming?: ImageNaming,
+  matchFields: string[] = ['ipAddress', 'port', 'username', 'password', 'email'],
+  mappingOverride?: Record<string, string>,
+): Promise<ParsedImport> {
   const candidates = files.filter((file) => {
     const path = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
     return !file.name.startsWith('~$') && !/(^|\/)(images|all_images|photos|documents|all_documents|attachments|all_attachments|files)\//i.test(path)
@@ -1198,7 +1218,7 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     return /\.(pdf|txt|doc|docx|xls|ppt|pptx|odt|ods|odp|dwg)$/i.test(file.name)
   })
 
-  const mapping = autoMapColumns(parsed.columns, defs)
+  const mapping = mappingOverride ?? autoMapColumns(parsed.columns, defs)
   type ImportRowIdentity = { id: string; name: string; city: string; row: Record<string, string> }
   const index = new Map<string, ImportRowIdentity[]>()
   const rowsById = new Map<string, ImportRowIdentity>()
@@ -1220,22 +1240,16 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
       add(`${name}_${city}`)
       add(`${name} ${city}`)
     }
-    /* Files can be named or nested by an email, phone, username, or another
-       field the user selected in the image-naming control. Only unique row
-       matches are accepted below, so common values never cross-link records. */
-    const identityFields = ['email', 'phone', 'website', 'username', 'ipAddress', 'number', 'serialNumber', 'registerCode']
-    const selectedFields = naming?.fields ?? []
-    const mappedCustomFields = Object.keys(row).filter((key) => key.startsWith('custom:'))
-    for (const key of new Set([...identityFields, ...selectedFields, ...mappedCustomFields])) add(row[key] ?? '')
-    /* Legacy attachment libraries often encode network credentials directly
-       in a folder or filename, e.g. IP_port_user_password or IP_user_password.
-       Index the common composites even when no explicit filename rule was set. */
-    const networkIdentity = ['ipAddress', 'port', 'username', 'password']
-      .map((key) => String(row[key] ?? '').trim()).filter(Boolean)
-    for (let start = 0; start < networkIdentity.length; start++) {
-      const composite = networkIdentity.slice(start).filter(Boolean)
-      if (composite.length >= 2) add(composite.map(slugNamePart).join('_'))
-    }
+    /* File matching can use any fields selected in the import UI. ID/name/city
+       remain compatibility fallbacks; selected fields add explicit identifiers
+       such as IP, port, username, password, email, or custom fields. */
+    const selectedFields = [...new Set([...matchFields, ...(naming?.fields ?? [])])]
+    for (const key of selectedFields) add(row[key] ?? '')
+    /* Also index selected multi-field sequences for legacy names like
+       IP_port_username_password; individual selected fields are indexed above. */
+    const networkKeys = ['ipAddress', 'port', 'username', 'password'].filter((key) => selectedFields.includes(key))
+    const networkIdentity = networkKeys.map((key) => String(row[key] ?? '').trim()).filter(Boolean)
+    if (networkIdentity.length > 1) add(networkIdentity.map(slugNamePart).join('_'))
     if (naming?.fields.length) {
       const partial = { ...row, name, city } as unknown as Partial<Company>
       add(imageNameBase(partial, naming.fields))
@@ -1259,6 +1273,37 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     }
   }
 
+  /* Match a folder/file component both as a whole (email/ID paths) and as
+     contiguous delimiter-separated segments. That recognizes a selected IP in
+     names such as 192.168.1.101_80_admin_12345_01.jpg without requiring a fixed
+     number/order of trailing filename parts. Ambiguity is checked by callers. */
+  const rowsForPathPart = (part: string): ImportRowIdentity[] => {
+    const unique = new Map<string, ImportRowIdentity>()
+    const addMatches = (value: string) => {
+      for (const identity of index.get(normKey(value)) ?? []) {
+        unique.set(`${identity.id}|${normKey(identity.name)}|${normKey(identity.city)}`, identity)
+      }
+    }
+    addMatches(part)
+    const tokens = part.split(/[\\s_-]+/).filter(Boolean)
+    for (let start = 0; start < tokens.length; start++) {
+      let candidate = ''
+      for (let end = start; end < tokens.length; end++) {
+        candidate = candidate ? `${candidate}_${tokens[end]}` : tokens[end]
+        addMatches(candidate)
+      }
+    }
+    return [...unique.values()]
+  }
+  const rowsForFileName = (name: string): ImportRowIdentity[] => {
+    const stem = basenameWithoutExtension(name)
+    const candidates = new Map<string, ImportRowIdentity>()
+    for (const part of [stem, primaryStem(stem)]) {
+      for (const identity of rowsForPathPart(part)) candidates.set(`${identity.id}|${normKey(identity.name)}|${normKey(identity.city)}`, identity)
+    }
+    return [...candidates.values()]
+  }
+
   const filesByPath: Record<string, AttachedFile> = { ...(parsed.files ?? {}) }
   const assets = new Map<string, { main: AttachedFile[]; full: AttachedFile[] }>()
   const documentAssets: { identity: ImportRowIdentity; file: AttachedFile }[] = []
@@ -1279,11 +1324,9 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     const isFull = root === 'all_images' || root === 'photos'
     const inCompanyFolder = tail.length > 1 ? tail[0] : ''
     const stem = basenameWithoutExtension(tail[tail.length - 1])
-    const folderAlias = inCompanyFolder ? normKey(inCompanyFolder) : ''
-    let matches = folderAlias ? index.get(folderAlias) ?? [] : []
-    if (!matches.length && inCompanyFolder) matches = index.get(normKey(inCompanyFolder.replace(/[-_]\d+$/, ''))) ?? []
-    if (!matches.length) matches = index.get(normKey(stem)) ?? []
-    if (!matches.length) matches = index.get(primaryStem(stem)) ?? []
+    let matches = inCompanyFolder ? rowsForPathPart(inCompanyFolder) : []
+    if (!matches.length && inCompanyFolder) matches = rowsForPathPart(inCompanyFolder.replace(/[-_]\d+$/, ''))
+    if (!matches.length) matches = rowsForFileName(stem)
     const uniqueRows = [...new Map(matches.map((match) => [`${match.id}|${normKey(match.name)}|${normKey(match.city)}`, match])).values()]
     const path = tail.join('/')
     const fullPath = relative
@@ -1329,11 +1372,11 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     const parentFolders = rootIndex >= 0 ? tail.slice(0, -1) : (parts.length > 2 ? parts.slice(1, -1) : [])
     let matches: ImportRowIdentity[] = []
     for (const folder of parentFolders) {
-      const found = index.get(normKey(folder)) ?? index.get(normKey(folder.replace(/[-_]\\d+$/, ''))) ?? []
+      const found = rowsForPathPart(folder).length ? rowsForPathPart(folder) : rowsForPathPart(folder.replace(/[-_]\d+$/, ''))
       if (found.length) matches.push(...found)
     }
     const stem = file.name.replace(/\.[a-z0-9]{1,10}$/i, '')
-    if (!matches.length) matches = index.get(normKey(stem)) ?? index.get(primaryStem(stem)) ?? []
+    if (!matches.length) matches = rowsForFileName(stem)
     const uniqueRows = [...new Map(matches.map((match) => [`${match.id}|${normKey(match.name)}|${normKey(match.city)}`, match])).values()]
     const bytes = new Uint8Array(await file.arrayBuffer())
     const attached: AttachedFile = {
@@ -1373,17 +1416,18 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     const candidateSet = new Map<string, ImportRowIdentity>()
     for (const identity of identities) {
       const key = identity.id ? `id:${identity.id}` : recordMatchKey(identity.name, identity.city)
-      const rowEmails = new Set((`${identity.row.email ?? ''} ${identity.row.contacts ?? ''}`.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(normKey))
+      const emailSource = matchFields.includes('email') ? String(identity.row.email ?? '') : ''
+      const rowEmails = new Set((emailSource.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(normKey))
       const emailHit = [...headerEmails].some((email) => rowEmails.has(email))
       const bodyKey = normKey(message.body)
-      const bodyHit = [identity.id, identity.name, identity.row.ipAddress, identity.row.registerCode, identity.row.serialNumber]
+      const bodyHit = [identity.id, identity.name, ...matchFields.map((field) => identity.row[field]), identity.row.registerCode, identity.row.serialNumber]
         .filter((value) => String(value ?? '').trim().length >= 6)
         .some((value) => bodyKey.includes(normKey(String(value))))
       if (emailHit || bodyHit) candidateSet.set(key, identity)
     }
     const segments = relative.split('/').filter(Boolean).slice(0, -1)
     for (const segment of segments) {
-      for (const identity of index.get(normKey(segment)) ?? []) {
+      for (const identity of rowsForPathPart(segment)) {
         const key = identity.id ? `id:${identity.id}` : recordMatchKey(identity.name, identity.city)
         candidateSet.set(key, identity)
       }
@@ -1499,11 +1543,10 @@ export async function parseImportFiles(files: File[], defs: CustomFieldDef[] = [
     const tail = rootIndex >= 0 ? parts.slice(rootIndex + 1) : parts
     let matches: ImportRowIdentity[] = []
     for (const folder of tail.slice(0, -1)) {
-      const alias = normKey(folder)
-      matches.push(...(index.get(alias) ?? []))
+      matches.push(...rowsForPathPart(folder))
     }
     const stem = file.name.replace(/\.[a-z0-9]{1,10}$/i, '')
-    if (!matches.length) matches = [...(index.get(normKey(stem)) ?? []), ...(index.get(primaryStem(stem)) ?? [])]
+    if (!matches.length) matches = rowsForFileName(stem)
     const uniqueRows = [...new Map(matches.map((row) => [`${row.id}|${normKey(row.name)}|${normKey(row.city)}`, row])).values()]
     if (uniqueRows.length !== 1) {
       if (rootIndex >= 0 && file.kind === 'photo') unmatchedPaths.add(file.path || archivePath)

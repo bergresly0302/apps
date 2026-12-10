@@ -197,6 +197,9 @@ export function ImportExport() {
   const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number; serverSaved: boolean; warnings: number } | null>(null)
   const [source, setSource] = useState<ParsedImport | null>(null)
   const [fileName, setFileName] = useState('')
+  const [matchFields, setMatchFields] = useState<string[]>(['ipAddress', 'port', 'username', 'password', 'email'])
+  const [matchingAttachments, setMatchingAttachments] = useState(false)
+  const sourceFilesRef = useRef<File[]>([])
   const [mapping, setMapping] = useState<Record<string, string>>({})
   const [dedupe, setDedupe] = useState(true)
   const [updateExisting, setUpdateExisting] = useState(true)
@@ -343,7 +346,8 @@ export function ImportExport() {
     if (!files.length) return
     setParseError(null)
     try {
-      const parsed = await parseImportFiles(files, fieldDefs, naming)
+      sourceFilesRef.current = files
+      const parsed = await parseImportFiles(files, fieldDefs, naming, matchFields)
       if (!parsed.rows.length) throw new Error(t('io.noDataRows', 'The file has a header but no data rows'))
       setSource(parsed)
       const label = files.find((file) => /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name))?.name ?? files[0].name
@@ -360,6 +364,21 @@ export function ImportExport() {
   }
   const loadFile = async (file: File) => loadFiles([file])
 
+  const rescanAttachments = async () => {
+    const files = sourceFilesRef.current
+    if (!files.length) return
+    setMatchingAttachments(true)
+    try {
+      const parsed = await parseImportFiles(files, fieldDefs, naming, matchFields, mapping)
+      setSource(parsed)
+      toast(t('io.attachmentsRescanned', 'Attachment matching updated'), parsed.warnings?.length ? 'warning' : 'success')
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'), 'error')
+    } finally {
+      setMatchingAttachments(false)
+    }
+  }
+
   const loadSample = async () => {
     const file = new File([SAMPLE_CSV], 'companies_q4_sample.csv', { type: 'text/csv' })
     await loadFile(file)
@@ -373,7 +392,11 @@ export function ImportExport() {
     return rows.map((row, index) => {
       const record: Record<string, string> = {}
       for (const [column, target] of Object.entries(mapping)) {
-        if (target) record[target] = (row[column] ?? '').trim()
+        if (!target) continue
+        const value = (row[column] ?? '').trim()
+        if (target === 'attachments') {
+          if (value) record[target] = [record[target], value].filter(Boolean).join(' | ')
+        } else record[target] = value
       }
       return { index: index + 2, record }
     })
@@ -673,6 +696,10 @@ export function ImportExport() {
       toast(t('io.importRolledBack', 'Import failed — every change was rolled back, nothing was saved'), 'error')
       return
     }
+    /* Let React commit the batched create/update before syncNow snapshots the
+       field-level queue. Without this yield a fast import can report an empty
+       queue and leave the actual imported rows for the background timer. */
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
     const serverSaved = await syncNow()
     const warningCount = issues.filter((issue) => issue.tone === 'warning').length
     setLastCommit({ ...frozen, serverSaved, warnings: warningCount })
@@ -694,6 +721,7 @@ export function ImportExport() {
     setLastCommit(null)
     setProgress(0)
     setSource(null)
+    sourceFilesRef.current = []
     setFileName('')
     setParseError(null)
   }
@@ -866,6 +894,32 @@ export function ImportExport() {
                     </tbody>
                   </table>
                 </div>
+                <div className="stack-3 p-4" style={{ borderTop: '1px solid var(--line-subtle)', background: 'var(--bg-inset)' }}>
+                  <div>
+                    <div className="t-sm fw-550">{t('io.matchFieldsTitle', 'Match attachments using these fields')}</div>
+                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'Company ID, name and city remain fallback matches. Selected fields also match folder names, file names, and email content; ambiguous files are left unattached and reported.')}</p>
+                  </div>
+                  <div className="row gap-2 flex-wrap">
+                    {TARGET_FIELDS.filter((field) => !['attachments', 'logo', 'customFields', 'id'].includes(field.key)).map((field) => (
+                      <label key={field.key} className="chip" data-active={matchFields.includes(field.key) || undefined} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={matchFields.includes(field.key)}
+                          onChange={(event) => setMatchFields((current) => event.target.checked
+                            ? [...new Set([...current, field.key])]
+                            : current.filter((key) => key !== field.key))}
+                        />
+                        {field.label}
+                      </label>
+                    ))}
+                  </div>
+                  <div className="row gap-3 flex-wrap">
+                    <Button size="sm" variant="secondary" icon="search" loading={matchingAttachments} disabled={matchingAttachments} onClick={() => void rescanAttachments()}>
+                      {t('io.rescanAttachments', 'Re-scan attachments')}
+                    </Button>
+                    <span className="t-xs t-subtle">{t('io.matchFilenameExample', 'Example: IP address matches 192.168.1.101_80_admin_12345_01.jpg')}</span>
+                  </div>
+                </div>
                 <div className="card__foot" style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-4)', flexWrap: 'wrap' }}>
                   <ToggleRow title={t('io.skipDuplicates')} description={t('io.skipDuplicatesDesc')} checked={dedupe} onChange={setDedupe} />
                   <ToggleRow title={t('io.updateExisting')} description={t('io.updateExistingDesc')} checked={updateExisting} onChange={setUpdateExisting} />
@@ -976,7 +1030,11 @@ export function ImportExport() {
                       <Icon name="check" size={17} />
                     </span>
                     <div>
-                      <div className="t-sm fw-600">{(lastCommit?.valid ?? validRows.length) === 1 ? t('io.importedFromOne', { file: fileName }) : t('io.importedFrom', { n: lastCommit?.valid ?? validRows.length, file: fileName })}</div>
+                      <div className="t-sm fw-600">{lastCommit && !lastCommit.serverSaved
+                        ? t('io.importPendingConfirmation', 'Import is waiting for project database confirmation ({n} records)').replace('{n}', String(lastCommit.valid))
+                        : (lastCommit?.valid ?? validRows.length) === 1
+                          ? t('io.importedFromOne', { file: fileName })
+                          : t('io.importedFrom', { n: lastCommit?.valid ?? validRows.length, file: fileName })}</div>
                       <div className="t-xs t-subtle">
                         {(lastCommit?.skipped ?? skipped) === 1 ? t('io.rowsSkippedOne') : t('io.rowsSkipped', { n: lastCommit?.skipped ?? skipped })}{(lastCommit?.unlocated ?? unlocated) ? ` · ${t('io.withoutCoordsCount', '{n} created without coordinates').replace('{n}', String(lastCommit?.unlocated ?? unlocated))}` : ''}
                         {source?.photos ? ` · ${t('io.imagesAttached', { n: Object.values(source.photos).flat().length })}` : ''}

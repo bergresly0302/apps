@@ -87,16 +87,6 @@ const cellText = (value: string): string => {
   return clean.length <= XLSX_CELL_MAX ? clean : `${clean.slice(0, XLSX_CELL_MAX - 1)}…`
 }
 
-/** Hyperlink targets must be valid URIs: percent-encode each path segment
- *  (spaces, Arabic letters, #, %) but keep the separators. Absolute URLs pass
- *  through encodeURI so existing escapes survive. */
-const linkTarget = (target: string): string => {
-  if (/^[a-z][a-z0-9+.-]*:/i.test(target)) {
-    try { return encodeURI(decodeURI(target)) } catch { return encodeURI(target) }
-  }
-  return target.split('/').map((seg) => encodeURIComponent(seg)).join('/')
-}
-
 function columnName(index: number): string {
   let name = ''
   let n = index + 1
@@ -112,8 +102,8 @@ function columnName(index: number): string {
 const sheetNameSafe = (name: string) =>
   xmlSafe(name).replace(/[:\\/?*[\]]/g, ' ').replace(/^'+|'+$/g, '').trim().slice(0, 31) || 'Sheet1'
 
-/** Optional hyperlinks to embed: one column, one target per row (null = no link).
- *  Used for the Attachments column — each record's cell opens its primary image. */
+/** External hyperlinks: one column, one target per row (null = no link).
+ * Used by the Attachments column to open the exported relative file path. */
 export interface XlsxLinks {
   col: number
   cells: (string | null)[]
@@ -128,16 +118,22 @@ const XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
  * "We found a problem with some content" because cells reference style ids
  * that, from its point of view, don't exist.
  */
-export function toXlsx(rows: (string | number | null | undefined)[][], sheetName = 'Companies', links?: XlsxLinks): Blob {
-  const linkTargets = links?.cells ?? []
+const linkTarget = (target: string): string => {
+  /* OOXML external hyperlink targets are URIs. Preserve slashes so relative
+     links resolve beside the workbook; encode spaces, Unicode, and # safely. */
+  return target.split('/').map((segment) => encodeURIComponent(segment)).join('/')
+}
+
+export function toXlsx(rows: (string | number | null | undefined)[][], sheetName = 'Companies', links?: XlsxLinks | XlsxLinks[]): Blob {
   const width = rows.reduce((m, r) => Math.max(m, r.length), 0)
   const linkedRefs: { ref: string; target: string }[] = []
+  const linksByColumn = new Map((Array.isArray(links) ? links : links ? [links] : []).map((link) => [link.col, link.cells]))
   const sheetRows = rows
     .map((row, r) => {
       const cells = row
         .map((value, c) => {
           const ref = `${columnName(c)}${r + 1}`
-          const target = links && c === links.col ? linkTargets[r] : null
+          const target = linksByColumn.get(c)?.[r] ?? null
           /* Style ids: 0 normal, 1 hyperlink, 2 bold header. */
           const styleId = r === 0 ? 2 : target ? 1 : 0
           const style = styleId ? ` s="${styleId}"` : ''
@@ -164,11 +160,11 @@ export function toXlsx(rows: (string | number | null | undefined)[][], sheetName
   }).join('')
 
   const hyperlinksXml = linkedRefs.length
-    ? `<hyperlinks>${linkedRefs.map((l, i) => `<hyperlink ref="${l.ref}" r:id="rId${i + 1}"/>`).join('')}</hyperlinks>`
+    ? `<hyperlinks>${linkedRefs.map((link, index) => `<hyperlink ref="${link.ref}" r:id="rId${index + 1}"/>`).join('')}</hyperlinks>`
     : ''
   const sheetRels = linkedRefs.length
     ? `${XML_HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${linkedRefs
-        .map((l, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${esc(linkTarget(l.target))}" TargetMode="External"/>`)
+        .map((link, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${esc(linkTarget(link.target))}" TargetMode="External"/>`)
         .join('')}</Relationships>`
     : null
 
