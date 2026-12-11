@@ -261,7 +261,7 @@ export async function buildDocx(
     docParts.push(`</w:p>`)
 
     // ---- Logo image (if present) ----
-    if (coverSrc?.startsWith('data:')): {
+    if (coverSrc?.startsWith('data:')) {
       imgCounter++
       const imageId = `rId${imgCounter + 1}`
       const imageExt = ext

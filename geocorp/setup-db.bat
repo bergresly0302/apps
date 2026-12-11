@@ -1,0 +1,130 @@
+@echo off
+REM ============================================================
+REM GeoCorp GIS - Database Setup Script
+REM Initializes PostgreSQL database and runs migrations
+REM ============================================================
+
+echo ============================================
+echo   GeoCorp GIS - Database Setup
+echo ============================================
+echo.
+
+REM Check if we're in the right directory
+cd /d "%~dp0geocorp\backend"
+
+echo [1/4] Checking PostgreSQL connection...
+
+REM Try to connect to PostgreSQL
+pg_isready -h localhost -p 5432 >nul 2>&1
+if %errorLevel% equ 0 (
+    echo     PostgreSQL is running on localhost:5432
+) else (
+    echo     [WARNING] PostgreSQL not detected on localhost:5432
+    echo     You need PostgreSQL running before proceeding
+    echo.
+    echo     Options:
+    echo       1. Install PostgreSQL from https://www.postgresql.org/download/windows/
+    echo       2. Use Docker: docker run -d --name postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16-alpine
+    echo       3. Use a cloud PostgreSQL service (Supabase, Neon, Railway, etc.)
+    echo.
+    choice /C YN /M "Do you want to continue anyway? (Y/N)"
+    if errorLevel 2 goto :end
+)
+
+echo.
+
+REM Check if .env file exists
+echo [2/4] Checking configuration...
+
+if exist ".env" (
+    echo     .env file found
+    type .env | findstr DATABASE_URL >nul 2>&1
+    if %errorLevel% equ 0 (
+        echo     DATABASE_URL is configured
+    ) else (
+        echo     [WARNING] DATABASE_URL not found in .env
+        echo     Please edit .env and add:
+        echo     DATABASE_URL="postgresql://postgres:password@localhost:5432/geocorp_gis?schema=public"
+        choice /C YN /M "Continue anyway? (Y/N)"
+        if errorLevel 2 goto :end
+    )
+) else (
+    echo     [INFO] No .env file found
+    echo     Creating .env from .env.example...
+    
+    if exist ".env.example" (
+        copy /Y ".env.example" ".env" >nul
+        echo     .env created
+    ) else (
+        echo     Creating .env with default values...
+        (
+            echo # GeoCorp GIS Backend Environment Variables
+            echo.
+            echo # Server Configuration
+            echo PORT=4000
+            echo NODE_ENV=development
+            echo FRONTEND_URL=http://localhost:5173
+            echo.
+            echo # Database Configuration
+            echo DATABASE_URL="postgresql://postgres:postgres@localhost:5432/geocorp_gis?schema=public"
+            echo.
+            echo # JWT Configuration
+            echo JWT_SECRET=change-this-in-production
+            echo JWT_EXPIRATION=7d
+            echo.
+            echo # Upload Configuration
+            echo UPLOAD_DIR=./uploads
+        ) > .env
+        echo     .env created with default values
+    )
+)
+
+echo.
+
+REM Check if Prisma client is generated
+echo [3/4] Checking Prisma client...
+
+if exist "node_modules\@prisma\client" (
+    echo     Prisma client found in node_modules
+) else (
+    echo     [INFO] Prisma client not found, generating...
+    call npx prisma7 generate
+    if %errorLevel% neq 0 (
+        echo     [ERROR] Failed to generate Prisma client
+        goto :end
+    )
+    echo     Prisma client generated
+)
+
+echo.
+
+REM Run migrations
+echo [4/4] Running database migrations...
+
+echo     Running: npx prisma7 migrate dev
+call npx prisma7 migrate dev
+
+if %errorLevel% equ 0 (
+    echo.
+    echo ============================================
+    echo   Database Setup Complete!
+    echo ============================================
+    echo.
+    echo Database tables created successfully.
+    echo You can now run the application with: run.bat
+    echo.
+) else (
+    echo.
+    echo [ERROR] Migration failed
+    echo.
+    echo Possible solutions:
+    echo   1. Make sure PostgreSQL is running
+    echo   2. Check DATABASE_URL in .env file
+    echo   3. Ensure database user has proper permissions
+    echo   4. Try: npx prisma7 db push (for development)
+    echo.
+)
+
+:end
+pause
+exit /b 0

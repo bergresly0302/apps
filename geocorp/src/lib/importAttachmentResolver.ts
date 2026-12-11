@@ -542,7 +542,7 @@ export function processImportWithAttachments(
 
     // Find existing company
     const existing =
-      row.id && companiesById.get(row.id?.trim()) ??
+      (row.id && companiesById.get(row.id?.trim())) ??
       companiesByNameCity.get(`${normKey(row.name)}|${normKey(row.city)}`) ??
       null
 
