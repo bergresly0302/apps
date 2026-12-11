@@ -1,3 +1,123 @@
+/* --------------------------------- Attachment Match Config -------------------------------- */
+.match-config {
+  display: flex; flex-direction: column; gap: var(--sp-4);
+}
+.match-config__section {
+  display: flex; flex-direction: column; gap: var(--sp-3);
+}
+.match-config__section-title {
+  font-size: var(--fs-sm); font-weight: 600;
+  color: var(--fg-subtle);
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-caps);
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--line-subtle);
+}
+.match-config__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: var(--sp-2);
+}
+.match-config__field {
+  display: flex; align-items: flex-start; gap: var(--sp-3);
+  padding: var(--sp-3);
+  background: var(--bg-sunken);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: all var(--dur-1) var(--ease);
+}
+.match-config__field:hover {
+  border-color: var(--accent);
+}
+.match-config__field.is-selected {
+  background: color-mix(in oklab, var(--accent) 8%, var(--bg-sunken));
+  border-color: var(--accent);
+}
+.match-config__field input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+.match-config__field-label {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--fg);
+  flex: 1;
+}
+.match-config__field-desc {
+  display: block;
+  margin-top: var(--sp-1);
+}
+.match-config__combination-info {
+  display: flex; align-items: flex-start; gap: var(--sp-2);
+  padding: var(--sp-3);
+  background: color-mix(in oklab, var(--accent) 6%, var(--bg-sunken));
+  border-radius: var(--r-sm);
+  border-left: 3px solid var(--accent);
+}
+.match-config__empty {
+  display: flex; align-items: flex-start; gap: var(--sp-2);
+  padding: var(--sp-3);
+  background: color-mix(in oklab, #ff5630 8%, var(--bg-sunken));
+  border-radius: var(--r-sm);
+  border-left: 3px solid #ff5630;
+}
+.match-config__actions {
+  display: flex; align-items: center; justify-content: space-between;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-subtle);
+}
+.match-config__selection-info {
+  font-size: var(--fs-2xs);
+  color: var(--fg-subtle);
+}
+
+/* --------------------------------- Pagination -------------------------------- */
+.pagination {
+  display: flex; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-5); border-top: 1px solid var(--line-subtle);
+  background: var(--bg-sunken); border-radius: var(--r-sm) var(--r-sm) 0 0;
+}
+.pagination button {
+  min-width: 80px;
+}
+
+/* Sticky toolbar card */
+.toolbar-card {
+  position: sticky; top: 0; z-index: var(--z-sticky);
+  background: var(--bg-app);
+}
+
+/* Company card grid */
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+}
+
+.company-card {
+  display: flex; flex-direction: column;
+  padding: var(--sp-4);
+  background: var(--bg-card);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  text-align: left;
+  cursor: pointer;
+  transition: all var(--dur-1) var(--ease);
+  min-height: 180px;
+}
+.company-card:hover {
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px color-mix(in oklab, var(--accent) 15%, transparent);
+  transform: translateY(-2px);
+}
+.company-card__mark {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border-radius: var(--r-sm);
+  flex-shrink: 0;
+}
+
 /* --------------------------------- Sidebar -------------------------------- */
 .sidebar {
   position: sticky; top: 0; height: 100dvh;

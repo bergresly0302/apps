@@ -547,6 +547,9 @@ const en: Record<string, string> = {
   'list.viewTable': 'Table',
   'list.viewCards': 'Cards',
   'list.selectRow': 'Select {name}',
+  'list.showingRange': 'Showing {from}–{to} of {total}',
+  'list.pageInfo': 'Page {page} of {total}',
+  'list.page': ' Page',
 
   /* dashboard */
   'dash.title': 'Dashboard',
@@ -628,6 +631,16 @@ const en: Record<string, string> = {
   'io.includeDocuments': 'Include documents',
   'io.includeCustom': 'Include custom fields',
   'io.includeCustomHint': 'Adds every dynamic field as its own column',
+  'io.matchConfigTitle': 'Attachment Matching Configuration',
+  'io.standardFields': 'Standard Company Fields',
+  'io.customFields': 'Custom Fields',
+  'io.customFieldsSelected': '{n} custom field(s) selected',
+  'io.noFieldsSelected': 'No fields selected. Attachments will not be automatically matched.',
+  'io.combinationInfo': 'When multiple fields are selected, they work together to improve matching accuracy. All selected criteria must match for a file to be linked.',
+  'io.resetDefaults': 'Reset to defaults',
+  'io.matchDescription': 'Select which company fields the system should use to automatically identify and link attachments during import. You can choose multiple fields — when several are selected, they work together to improve accuracy.',
+  'io.matchExample': 'Example: If you select IP address, all files containing that IP (like 192.168.1.101_80_admin_12345_01.jpg) will be matched, even if other parts differ.',
+  'io.matchCombination': 'Combination matching: When you select multiple fields, ALL selected criteria must match for an attachment to be linked. This helps prevent incorrect associations.',
   'io.generate': 'Generate export',
   'io.exported': '{summary} exported',
   'io.nothingToExport': 'Nothing to export in this scope',
@@ -810,7 +823,7 @@ const en: Record<string, string> = {
   'status.pending': 'Under Review',
   'status.onboarding': 'In Preparation',
   'status.inactive': 'Inactive',
-  'status.flagged': 'Requires Review',
+  'status.flagged': 'Needs Review',
 
   /* validation */
   'valid.required': '{name} is required',

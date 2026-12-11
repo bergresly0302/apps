@@ -146,9 +146,16 @@ export function Companies() {
   const [type, setType] = useState('all')
   /* ?health=low (Dashboard → Action required): records below 60/100. */
   const [lowHealth, setLowHealth] = useState(params.get('health') === 'low')
+  // Date-added filter (spec §5): Any time / Today / Last 7 days / Last 30 days / Custom range
+  const [dateFilter, setDateFilter] = useState<'all' | 'today' | 'week' | 'month' | 'custom'>('all')
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
   const [sort, setSort] = useState<SortKey>('updatedAt')
   const [dir, setDir] = useState<'asc' | 'desc'>('desc')
-  const [view, setView] = useState<View>('table')
+  const [view, setView] = useState<View>('cards') // Default to grid/cards view
+  // Pagination (spec §5.3): 30 rows per page
+  const ROWS_PER_PAGE = 30
+  const [page, setPage] = useState(1)
   const [visibleColumns, setVisibleColumns] = useState<ColumnKey[]>(readColumns)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   /* Route the registry's selection into the Import / Export screen, preselecting
@@ -244,19 +251,58 @@ export function Companies() {
   const rows = useMemo(() => {
     const needle = debouncedQ.trim().toLowerCase()
     let out = companies.filter((c) => !c.archived)
+
+    // --- Universal search (spec §6): all company data ---
     if (needle) {
-      out = out.filter((c) =>
-        [c.name, c.city, c.country, c.email, c.description, ...c.tags]
-          .join(' ')
-          .toLowerCase()
-          .includes(needle),
-      )
+      out = out.filter((c) => {
+        // Core searchable fields
+        const core = [
+          c.name, c.city, c.country, c.region, c.address,
+          c.email, c.phone, c.website,
+          c.description, c.summary, c.note,
+          c.ipAddress, c.username, c.port,
+          c.serialNumber, c.registerCode, c.number,
+          c.governorate,
+          c.statusId, c.importance, c.type, c.categoryId,
+        ].filter(Boolean).join(' ').toLowerCase()
+        if (core.includes(needle)) return true
+        // Tags
+        if (c.tags.some((t) => t.toLowerCase().includes(needle))) return true
+        // Custom fields (all of them)
+        const customValues = Object.values(c.customFields ?? {}).filter((v) => v != null && v !== '')
+          .map((v) => (Array.isArray(v) ? v.join(' ') : String(v))).join(' ').toLowerCase()
+        if (customValues.includes(needle)) return true
+        // Photo captions (attachment metadata proxy)
+        const captions = c.photos.map((p) => p.caption ?? p.name).join(' ').toLowerCase()
+        if (captions.includes(needle)) return true
+        return false
+      })
     }
+
     if (cat !== 'all') out = out.filter((c) => c.categoryId === cat)
     if (status !== 'all') out = out.filter((c) => c.statusId === status)
     if (importance !== 'all') out = out.filter((c) => c.importance === importance)
     if (type !== 'all') out = out.filter((c) => c.type === type)
     if (lowHealth) out = out.filter((c) => c.healthScore < 60)
+
+    // --- Date-added filter (spec §5) ---
+    if (dateFilter !== 'all') {
+      const now = Date.now()
+      const startOfToday = new Date().setHours(0, 0, 0, 0)
+      out = out.filter((c) => {
+        const added = new Date(c.createdAt).getTime()
+        if (dateFilter === 'today') return added >= startOfToday
+        if (dateFilter === 'week') return added >= startOfToday - 7 * 86400_000
+        if (dateFilter === 'month') return added >= startOfToday - 30 * 86400_000
+        if (dateFilter === 'custom') {
+          const from = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : 0
+          const to = dateTo ? new Date(`${dateTo}T23:59:59`).getTime() : Infinity
+          return added >= from && added <= to
+        }
+        return true
+      })
+    }
+
     const factor = dir === 'asc' ? 1 : -1
     out = [...out].sort((a, b) => {
       switch (sort) {
@@ -268,7 +314,13 @@ export function Companies() {
       }
     })
     return out
-  }, [companies, debouncedQ, cat, status, importance, type, lowHealth, sort, dir])
+  }, [companies, debouncedQ, cat, status, importance, type, lowHealth, dateFilter, dateFrom, dateTo, sort, dir])
+
+  // Pagination: slice rows for current page
+  const totalPages = Math.max(1, Math.ceil(rows.length / ROWS_PER_PAGE))
+  const safePage = Math.min(page, totalPages)
+  const paginatedRows = rows.slice((safePage - 1) * ROWS_PER_PAGE, safePage * ROWS_PER_PAGE)
+  const totalCompanies = companies.filter((c) => !c.archived).length
 
   const toggleSort = (key: SortKey) => {
     if (sort === key) setDir(dir === 'asc' ? 'desc' : 'asc')
@@ -277,9 +329,9 @@ export function Companies() {
 
   const colSpan = 3 + orderedColumns.length
   /* D3: with thousands of records only the rows near the screen are rendered. */
-  const tableWin = useWindowedList(rows, { estimate: 64 })
-  const gridWin = useWindowedList(rows, { estimate: 170 })
-  const allSelected = rows.length > 0 && selected.length === rows.length
+  const tableWin = useWindowedList(paginatedRows, { estimate: 64 })
+  const gridWin = useWindowedList(paginatedRows, { estimate: 170 })
+  const allSelected = paginatedRows.length > 0 && selected.length === paginatedRows.length
   /* Property filters read the LIVE field definitions — editing an option list
      in the field editor updates this filter (and every other screen) at once. */
   const importanceOptions = useMemo(
@@ -292,13 +344,13 @@ export function Companies() {
       ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
     [fieldDefs, companies],
   )
-  const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all' || lowHealth
+  const hasFilters = Boolean(debouncedQ) || cat !== 'all' || status !== 'all' || importance !== 'all' || type !== 'all' || lowHealth || dateFilter !== 'all' || dateFrom !== '' || dateTo !== ''
 
   const dropHealth = () => {
     setLowHealth(false)
     if (params.has('health')) { params.delete('health'); setParams(params, { replace: true }) }
   }
-  const clearFilters = () => { setQ(''); setCat('all'); setStatus('all'); setImportance('all'); setType('all'); dropHealth() }
+  const clearFilters = () => { setQ(''); setCat('all'); setStatus('all'); setImportance('all'); setType('all'); dropHealth(); setDateFilter('all'); setDateFrom(''); setDateTo('') }
 
   const [bulkArchiveOpen, setBulkArchiveOpen] = useState(false)
   const bulkArchive = () => {
@@ -340,7 +392,7 @@ export function Companies() {
         }
       />
 
-      <Card flush>
+      <Card flush className="toolbar-card">
         <div className="toolbar">
           <div className="search-field" style={{ flex: '1 1 260px', maxWidth: 380 }}>
             <Icon name="search" size={14} />
@@ -368,6 +420,21 @@ export function Companies() {
             <option value="all">{t('filter.allType', 'All types')}</option>
             {typeOptions.map((v) => <option key={v} value={v}>{t(`type.${v}`, v)}</option>)}
           </select>
+          {/* Date-added filter (spec §5) */}
+          <select className="select select--sm" value={dateFilter} onChange={(e) => setDateFilter(e.target.value as typeof dateFilter)} aria-label={t('io.timeFilter', 'Added')} style={{ width: 'auto' }}>
+            <option value="all">{t('io.timeAll', 'Any time')}</option>
+            <option value="today">{t('io.timeDay', 'Today')}</option>
+            <option value="week">{t('io.timeWeek', 'Last 7 days')}</option>
+            <option value="month">{t('io.timeMonth', 'Last 30 days')}</option>
+            <option value="custom">{t('common.date', 'Custom range')}</option>
+          </select>
+          {dateFilter === 'custom' && (
+            <>
+              <input type="date" className="input input--sm" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} style={{ width: 130 }} aria-label={t('io.fromDate', 'From')} />
+              <span className="t-2xs t-subtle" style={{ lineHeight: 3 }}>–</span>
+              <input type="date" className="input input--sm" value={dateTo} onChange={(e) => setDateTo(e.target.value)} style={{ width: 130 }} aria-label={t('io.toDate', 'To')} />
+            </>
+          )}
           {lowHealth && (
             <Button size="sm" variant="secondary" iconRight="x" onClick={dropHealth} aria-label={t('list.lowHealthClear', 'Remove filter: health below 60')}>
               {t('list.lowHealth', 'Health below 60')}
@@ -638,11 +705,45 @@ export function Companies() {
         )}
 
         {!loading && rows.length > 0 && (
-          <div className="table-foot">
-            <span className="t-xs t-subtle">{rows.length === 1 ? t('list.showingOne', { n: rows.length }) : t('list.showingMany', { n: rows.length })}</span>
-            <span className="spacer" />
-            <span className="t-xs t-subtle">{t('list.sortedBy', { sort: SORT_LABEL_KEY[sort] ? t(SORT_LABEL_KEY[sort]) : sort, dir: t(dir === 'asc' ? 'list.sortAsc' : 'list.sortDesc') })}</span>
-          </div>
+          <>
+            <div className="table-foot">
+              <span className="t-xs t-subtle">
+                {totalCompanies > ROWS_PER_PAGE
+                  ? t('list.showingRange', { from: (safePage - 1) * ROWS_PER_PAGE + 1, to: Math.min(safePage * ROWS_PER_PAGE, totalCompanies), total: totalCompanies })
+                  : rows.length === 1 ? t('list.showingOne', { n: rows.length }) : t('list.showingMany', { n: rows.length })}
+              </span>
+              <span className="spacer" />
+              <span className="t-xs t-subtle">{t('list.sortedBy', { sort: SORT_LABEL_KEY[sort] ? t(SORT_LABEL_KEY[sort]) : sort, dir: t(dir === 'asc' ? 'list.sortAsc' : 'list.sortDesc') })}</span>
+            </div>
+            {/* Pagination controls */}
+            {totalPages > 1 && (
+              <div className="pagination">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="chevronLeft"
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={safePage === 1}
+                  aria-label={t('action.previous')}
+                >
+                  {t('action.previous')}
+                </Button>
+                <span className="t-xs t-subtle" style={{ margin: '0 8px' }}>
+                  {t('list.pageInfo', { page: safePage, total: totalPages })}
+                </span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  iconRight="chevronRight"
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={safePage === totalPages}
+                  aria-label={t('action.next')}
+                >
+                  {t('action.next')}
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </Card>
 

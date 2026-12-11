@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { AttachedFile, Category, Company, FormDef } from './types'
+import { CompanyMetadata } from './companyMetadata'
 import { companies as seedCompanies, seedForm, categories as TAXONOMY_CATEGORIES, statuses as TAXONOMY_STATUSES } from './seed'
 import { useToast } from '../components/ui/primitives'
 import { normalizeCompany, registerCategoryId, unregisterCategoryId } from './normalize'
@@ -384,6 +385,9 @@ interface Store {
 
   /* data */
   companies: Company[]
+  /** Non-persistent in-memory metadata per company. Replaced a raw Map with a
+   *  dedicated class; never written to localStorage or IndexedDB. */
+  companyMetadata: CompanyMetadata
   updateCompany: (id: string, patch: Partial<Company>) => void
   addPhoto: (id: string, photo: AttachedFile) => void
   removePhoto: (id: string, photoId: string) => void
@@ -562,6 +566,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const persisted = useRef(readData()).current
   const [companies, setCompanies] = useState<Company[]>(
     () => (persisted?.companies ?? seedCompanies).map((c, i) => normalizeCompany(c, c?.id ?? `c-seed-${i}`)),
+  )
+  /** Non-persistent in-memory metadata derived from companies. Replaced a raw
+   *  Map with a dedicated class so the non-persistent contract is explicit and
+   *  the API is typed. Derived from the current Company list on every change —
+   *  never written to localStorage or IndexedDB. */
+  const companyMetadata = useMemo<CompanyMetadata>(
+    () => new CompanyMetadata().merge(companies),
+    [companies],
   )
   const [form, setForm] = useState<FormDef>(persisted?.form ?? seedForm)
   const [fieldDefs, setFieldDefs] = useState<CustomFieldDef[]>(readFields)
@@ -1670,6 +1682,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       syncing,
       lastSyncAt,
       companies,
+      companyMetadata,
       updateCompany,
       addPhoto,
       removePhoto,
@@ -1734,7 +1747,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       can: (code: PermissionCode) => permissions.has(code),
       canAny: (codes: PermissionCode[]) => canAny(actor, codes, roles),
     }),
-    [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
+    [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, companyMetadata, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
       archiveCompany, restoreCompany, deleteCompany, duplicateCompany, reinstateCompanies, hasSampleData, deleteSampleData, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
       addField, updateField, removeField, reorderField, addOption, removeOption, setFieldHidden,
       replaceFieldDefs, restoreDefaultFieldDefs,

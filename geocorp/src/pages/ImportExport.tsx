@@ -30,8 +30,10 @@ import { recordAudit } from '../lib/audit'
 import { readDevicePrefs } from '../lib/devicePrefs'
 import { SampleDataCard } from '../components/SampleData'
 import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
+import { AttachmentMatchConfig } from '../components/AttachmentMatchConfig'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
+import { resolveImportType, resolveImportStatus, resolveImportImportance, DEFAULT_TYPE_OPTIONS } from '../lib/taxonomy'
 import { statusChoices, selectOptionsFor } from '../lib/customFields'
 
 type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
@@ -194,6 +196,36 @@ export function ImportExport() {
   const [mappingOpen, setMappingOpen] = useState(false)
   const [parseError, setParseError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+
+  // Attachment matching configuration (spec §4.2)
+  const [matchConfig, setMatchConfig] = useState<import('../lib/importAttachmentResolver').AttachmentMatchConfig>(
+    () => {
+      try {
+        const raw = localStorage.getItem('geocorp.attachmentMatchConfig.v1')
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          if (parsed && typeof parsed === 'object') {
+            return {
+              ipAddress: Boolean(parsed.ipAddress),
+              port: Boolean(parsed.port),
+              username: Boolean(parsed.username),
+              password: Boolean(parsed.password),
+              serialNumber: Boolean(parsed.serialNumber),
+              registerCode: Boolean(parsed.registerCode),
+              email: Boolean(parsed.email),
+              name: Boolean(parsed.name),
+              city: Boolean(parsed.city),
+              customFields: Array.isArray(parsed.customFields) ? parsed.customFields : [],
+            }
+          }
+        }
+      } catch { /* invalid storage */ }
+      return import('../lib/importAttachmentResolver').DEFAULT_MATCH_CONFIG
+    },
+  )
+  useEffect(() => {
+    try { localStorage.setItem('geocorp.attachmentMatchConfig.v1', JSON.stringify(matchConfig)) } catch { /* private mode */ }
+  }, [matchConfig])
 
   /* ------------------------------- Export state ------------------------------ */
   const [exportFormat, setExportFormat] = useState<ExportFormat>('xlsx')
@@ -463,6 +495,22 @@ export function ImportExport() {
         .split(/[|,،;]/)
         .map((s) => s.trim())
         .filter(Boolean)
+
+      // --- Type and Status: never invent, never auto-assign (spec §4.3, §4.5) ---
+      // Type is resolved only if the raw value matches a known option; unknown →
+      // empty, never fabricated (spec §4.3).
+      const resolvedType = typeDef && record.type != null && record.type !== ''
+        ? resolveImportType(record.type, typeDef.options ?? DEFAULT_TYPE_OPTIONS)
+        : ''
+      // Status: Open → Active, Closed → Inactive, other recognised → id (spec §4.5).
+      const resolvedStatus = record.statusId != null && record.statusId !== ''
+        ? resolveImportStatus(record.statusId)
+        : ''
+      // Importance: known values only; empty stays empty.
+      const resolvedImportance = importanceDef && record.importance != null && record.importance !== ''
+        ? resolveImportImportance(record.importance)
+        : ''
+
       /* Rename the incoming attachments from the chosen field values once the
          values are known — before anything is created or merged. */
       const renaming = naming
@@ -508,7 +556,7 @@ export function ImportExport() {
       }
       const primaryFromArchive = photos.find((photo) => photo.primary)?.id ?? photos[0]?.id ?? null
 
-      const payload = {
+      const payload: Partial<Company> = {
         ...(photos.length && primaryFromArchive ? { primaryPhotoId: primaryFromArchive } : {}),
         ...(logoFromArchive ? {
           logo: {
@@ -526,12 +574,12 @@ export function ImportExport() {
         username: record.username ?? '',
         port: record.port ?? '',
         password: record.password ?? '',
-        importance: importanceDef ? resolveOptionValue(importanceDef, record.importance ?? '') : record.importance ?? '',
-        type: typeDef ? resolveOptionValue(typeDef, record.type ?? '') : record.type ?? '',
         note: record.note ?? '',
         number: record.number ?? '',
         serialNumber: record.serialNumber ?? '',
         registerCode: record.registerCode ?? '',
+        ...(resolvedImportance ? { importance: resolvedImportance } : {}),
+        ...(resolvedType ? { type: resolvedType } : {}),
         ...(Object.keys(custom).length ? { customFields: custom as Company['customFields'] } : {}),
         ...(documents.length ? { documents } : {}),
         city: record.city,
@@ -539,7 +587,7 @@ export function ImportExport() {
         region: record.region ?? '',
         address: record.address ?? '',
         categoryId: resolveCategory(record.categoryId ?? ''),
-        statusId: resolveStatus(record.statusId ?? ''),
+        statusId: resolvedStatus || undefined,
         employees: toNumberLoose(record.employees) ?? 0,
         revenue: toNumberLoose(record.revenue) ?? 0,
         ...(record.tags ? { tags } : {}),
@@ -710,6 +758,16 @@ export function ImportExport() {
                 {source?.note && <p className="t-xs t-muted">{source.note}</p>}
               </div>
             </Card>
+
+            {/* Attachment matching configuration (spec §4.2) */}
+            <AttachmentMatchConfig
+              config={matchConfig}
+              onChange={setMatchConfig}
+              customFields={fieldDefs.filter((d) => d.target === 'custom')}
+              onReset={() => setMatchConfig(
+                import('../lib/importAttachmentResolver').DEFAULT_MATCH_CONFIG
+              )}
+            />
 
             {stage !== 'idle' && source && (
               <Card

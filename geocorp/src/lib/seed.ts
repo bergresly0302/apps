@@ -73,7 +73,8 @@ const c = (
   username: `ops-${name.toLowerCase().replace(/[^a-z]+/g, '').slice(0, 12)}`,
   password: '',
   importance: health >= 85 ? 'Critical' : health >= 70 ? 'High' : health >= 55 ? 'Medium' : 'Low',
-  type: ['Customer', 'Partner', 'Supplier'][Number(id.slice(2)) % 3],
+  // Type is user-defined (spec §4.3) — seed data never auto-assigns.
+  type: '',
   note: Number(id.slice(2)) % 4 === 0 ? 'Quarterly review outstanding — see audit pack.' : '',
   number: `AC-${id.slice(2)}`,
   serialNumber: `SN-${(Number(id.slice(2)) * 137).toString(36).toUpperCase()}`,

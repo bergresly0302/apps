@@ -10,8 +10,10 @@ import { toCsv, parseCsv, toXlsx, parseXlsx } from './spreadsheet'
 import { createZip, readZip, entryToDataUrl } from './zip'
 import { formatFieldValue, optionPairs, readField, type CustomFieldDef } from './customFields'
 import { loadLanguage, currentLang, translate } from './i18n'
+import { buildDocx, buildPptx } from './officeExport'
+import { resolveImportType, resolveImportStatus, resolveImportImportance } from './taxonomy'
 
-export type ExportFormat = 'csv' | 'xlsx' | 'json' | 'geojson' | 'kml' | 'kmz' | 'zip'
+export type ExportFormat = 'csv' | 'xlsx' | 'json' | 'geojson' | 'kml' | 'kmz' | 'zip' | 'docx' | 'pptx'
 
 /** Translate a key for the app's current language (English fallback). */
 const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
@@ -602,6 +604,16 @@ export async function buildExport(
     return { blob: new Blob([kmlText], { type: 'application/vnd.google-earth.kml+xml' }), filename: `${base}.kml` }
   }
 
+  // ---- Office formats (always include images) ----
+  if (options.format === 'docx') {
+    const result = await buildDocx(companies, options.fields, defs, imagePlan, options.imageNaming)
+    return { blob: result.blob, filename: result.filename }
+  }
+  if (options.format === 'pptx') {
+    const result = await buildPptx(companies, options.fields, defs, imagePlan, options.imageNaming)
+    return { blob: result.blob, filename: result.filename }
+  }
+
   const entries: { name: string; data: Uint8Array }[] = []
   /* Per the product spec every archive carries its images folder; ZIP carries
      every data format so one ZIP is a full backup of the registry. */
@@ -782,15 +794,17 @@ export function resolveOptionValue(def: CustomFieldDef, raw: string): string {
   return raw.trim()
 }
 
-/** Raw imported value → what the field stores (numbers, booleans, lists, option ids). */
-export function coerceImportValue(def: CustomFieldDef, raw: unknown): unknown {
+/** Raw imported value → what the field stores (numbers, booleans, lists, option ids).
+ *  Type is NEVER auto-assigned — unknown values are left empty (spec §4.5).
+ *  Open → Active, Closed → Inactive (spec §4.5). */
+export function coerceImportValue(def: CustomFieldDef, raw: unknown, allCompanies: Company[] = []): unknown {
   if (raw === null || raw === undefined) return raw
   if (typeof raw !== 'string') return raw /* JSON exports already carry typed values */
   const text = raw.trim()
   if (text === '' || text === '—') return undefined
   switch (def.type) {
     case 'integer': case 'decimal': case 'currency': case 'percentage': {
-      const n = toNumberLoose(text.replace(/%|EUR|€|يورو/gi, ''))
+      const n = toNumberLoose(text.replace(/%/g, ''))
       return n === null ? text : def.type === 'integer' ? Math.round(n) : n
     }
     case 'boolean': {
@@ -799,8 +813,12 @@ export function coerceImportValue(def: CustomFieldDef, raw: unknown): unknown {
     }
     case 'multiselect': case 'tags':
       return [...new Set(text.split(/\s*[|,،;]\s*/).map((v) => (def.type === 'multiselect' ? resolveOptionValue(def, v) : v.trim())).filter(Boolean))]
-    case 'select': case 'radio': case 'suggest':
+    case 'select': case 'radio': case 'suggest': {
+      if (def.key === 'type') return resolveImportType(text)
+      if (def.key === 'statusId') return resolveImportStatus(text)
+      if (def.key === 'importance') return resolveImportImportance(text)
       return resolveOptionValue(def, text)
+    }
     default:
       return text
   }

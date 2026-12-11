@@ -158,9 +158,10 @@ export const CORE_FIELDS: CustomFieldDef[] = [
   },
   { id: 'cf-note', key: 'note', label: 'Note', type: 'long_text', target: 'note', builtin: true, placeholder: 'Add a note or reminder' },
   /* The internal description is a built-in custom field, so it travels through
-     the same machinery as user fields (form, details panel, export) without
-     needing a column of its own. */
-  { id: 'cf-internal', key: 'internal_description', label: 'Internal description', type: 'long_text', target: 'custom', builtin: true, placeholder: 'Add an internal description', help: 'Use this for internal operational details.' },
+     the same machinery as user fields (form, details panel) without needing a
+     column of its own. Marked private so it is NEVER included in any export
+     (spec §9.2) — regardless of custom-field export selection. */
+  { id: 'cf-internal', key: 'internal_description', label: 'Internal description', type: 'long_text', target: 'custom', builtin: true, placeholder: 'Add an internal description', help: 'Use this for internal operational details.', private: true },
 
   /* The gallery is a pseudo-field: it renders the photo manager rather than a
      single control, so it has no column of its own. */

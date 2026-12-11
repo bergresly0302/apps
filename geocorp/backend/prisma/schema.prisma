@@ -1,0 +1,330 @@
+// GeoCorp GIS Database Schema
+// PostgreSQL with Prisma ORM
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// Company Records - Main entity containing all company information
+// ============================================================================
+
+model Company {
+  id            String   @id @default(uuid())
+  name          String
+  summary       String   @default("")
+  description   String   @default("")
+  
+  // Location data
+  city          String   @default("")
+  country       String   @default("")
+  region        String   @default("")
+  address       String   @default("")
+  governorate   String   @default("")
+  lat           Decimal? @db.Decimal(10, 8)
+  lng           Decimal? @db.Decimal(11, 8)
+  
+  // Contact information
+  email         String   @default("")
+  phone         String   @default("")
+  website       String   @default("")
+  
+  // Technical access details
+  ipAddress     String   @default("")
+  username      String   @default("")
+  port          String   @default("")
+  password      String   @default("") // Encrypted at rest
+  note          String   @default("")
+  
+  // Identification numbers
+  number        String   @default("")
+  serialNumber  String   @default("")
+  registerCode  String   @default("")
+  
+  // Business data
+  employees     Int      @default(0)
+  revenue       Decimal  @db.Decimal(15, 2) @default(0)
+  healthScore   Int      @default(50)
+  
+  // Classification
+  categoryId    String
+  statusId      String   @default("active")
+  importance    String   @default("")
+  type          String   @default("")
+  tags          String[] @default([])
+  
+  // Attachments
+  photos        AttachedFile[]
+  documents     DocumentFile[]
+  logo          LogoFile?
+  
+  // Custom fields (stored as JSONB for flexibility)
+  customFields  Json     @default("{}")
+  
+  // Metadata
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  createdBy     String   @default("system")
+  updatedBy     String   @default("system")
+  archived      Boolean  @default(false)
+  version       Int      @default(1)
+  
+  // Relations
+  category      Category     @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  status        Status       @relation(fields: [statusId], references: [id])
+  importHistory ImportBatch[]
+  
+  @@index([name])
+  @@index([categoryId])
+  @@index([statusId])
+  @@index([archived])
+  @@index([lat, lng])
+}
+
+// ============================================================================
+// Categories - Company classification
+// ============================================================================
+
+model Category {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  description String   @default("")
+  color       String   @default("#3B82F6")
+  icon        String   @default("building")
+  sortOrder   Int      @default(0)
+  isSystem    Boolean  @default(false) // System categories (Manufacturing, Logistics, etc.)
+  companies   Company[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// ============================================================================
+// Statuses - Company lifecycle status
+// ============================================================================
+
+model Status {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  tone        String   @default("neutral") // neutral, success, warning, danger
+  sortOrder   Int      @default(0)
+  companies   Company[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// ============================================================================
+// Attachments - Photos and images linked to companies
+// ============================================================================
+
+model AttachedFile {
+  id          String   @id @default(uuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  
+  name        String
+  path        String   // Full path to the file (e.g., /uploads/companies/{companyId}/photos/01.jpg)
+  relativePath String   // Relative path for display
+  size        Int      @default(0) // Size in bytes
+  mimeType    String   @default("image/jpeg")
+  width       Int?
+  height      Int?
+  
+  // Image metadata
+  caption     String   @default("")
+  takenAt     DateTime?
+  isPrimary   Boolean  @default(false) // Primary photo for the company
+  isLogo      Boolean  @default(false) // Company logo
+  
+  // Storage info
+  storageType String   @default("local") // local, s3, gcs, etc.
+  storagePath String   @default("") // Path in external storage if applicable
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([companyId])
+  @@index([isPrimary])
+}
+
+model LogoFile {
+  id          String   @id @default(uuid())
+  companyId   String   @unique
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  
+  name        String
+  path        String
+  relativePath String
+  size        Int      @default(0)
+  mimeType    String   @default("image/png")
+  width       Int?
+  height      Int?
+  
+  caption     String   @default("")
+  storageType String   @default("local")
+  storagePath String   @default("")
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// ============================================================================
+// Document attachments
+// ============================================================================
+
+model DocumentFile {
+  id          String   @id @default(uuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  
+  name        String
+  path        String
+  relativePath String
+  size        Int      @default(0)
+  mimeType    String   @default("application/pdf")
+  
+  caption     String   @default("")
+  documentType String  @default("") // contract, invoice, report, etc.
+  
+  storageType String   @default("local")
+  storagePath String   @default("")
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([companyId])
+}
+
+// ============================================================================
+// Import/Export Batches
+// ============================================================================
+
+model ImportBatch {
+  id          String   @id @default(uuid())
+  fileName    String
+  format      String   // csv, xlsx, json, etc.
+  recordCount Int      @default(0)
+  importedCount Int    @default(0)
+  updatedCount Int     @default(0)
+  skippedCount Int     @default(0)
+  status      String   @default("pending") // pending, processing, completed, failed
+  errorMessage String? // Error message if failed
+  config      Json?    // Import configuration used
+  performedBy String   @default("system")
+  createdAt   DateTime @default(now())
+  completedAt DateTime?
+  
+  companies   Company[]
+}
+
+model ExportBatch {
+  id          String   @id @default(uuid())
+  fileName    String
+  format      String   // csv, xlsx, json, docx, pptx, etc.
+  recordCount Int      @default(0)
+  sizeBytes   Int      @default(0)
+  scope       String   @default("all") // all, filtered, selected
+  filterConfig Json?   // Filter configuration if scoped
+  performedBy String   @default("system")
+  createdAt   DateTime @default(now())
+}
+
+// ============================================================================
+// User Management
+// ============================================================================
+
+model User {
+  id          String   @id @default(uuid())
+  email       String   @unique
+  name        String
+  passwordHash String
+  role        String   @default("viewer") // admin, editor, viewer, formManager, mapManager
+  status      String   @default("active") // active, pending, disabled
+  avatarUrl   String?
+  preferences Json     @default("{}") // User preferences
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  lastLoginAt DateTime?
+  
+  @@index([email])
+}
+
+model RolePermission {
+  id          String   @id @default(uuid())
+  role        String
+  permission  String   // e.g., "companies.create", "companies.export", etc.
+  createdAt   DateTime @default(now())
+  
+  @@unique([role, permission])
+  @@index([role])
+}
+
+// ============================================================================
+// Audit Log
+// ============================================================================
+
+model AuditEntry {
+  id          String   @id @default(uuid())
+  actorId     String?
+  actorName   String   @default("system")
+  action      String   // created, updated, deleted, archived, restored, imported, exported, etc.
+  targetType  String   // company, category, user, etc.
+  targetId    String
+  targetName  String?
+  details     Json?    // Additional details about the action
+  ipAddress   String?
+  userAgent   String?
+  createdAt   DateTime @default(now())
+  
+  @@index([actorId])
+  @@index([targetType, targetId])
+  @@index([createdAt])
+}
+
+// ============================================================================
+// Sync Queue (for offline-to-online synchronization)
+// ============================================================================
+
+model SyncQueue {
+  id          String   @id @default(uuid())
+  userId      String
+  entityType  String   // company, category, etc.
+  entityId    String
+  operation   String   // create, update, delete
+  data        Json     // The data to sync
+  createdAt   DateTime @default(now())
+  processedAt DateTime?
+  errorMessage String?
+  
+  @@index([userId, entityType, entityId])
+  @@index([createdAt])
+}
+
+// ============================================================================
+// Attachment Matching Configuration (user preferences)
+// ============================================================================
+
+model AttachmentMatchConfig {
+  id          String   @id @default(uuid())
+  userId      String   @unique
+  user        User     @relation(fields: [userId], references: [id])
+  
+  ipAddress       Boolean @default(true)
+  port            Boolean @default(true)
+  username        Boolean @default(true)
+  password        Boolean @default(false)
+  serialNumber    Boolean @default(true)
+  registerCode    Boolean @default(true)
+  email           Boolean @default(true)
+  name            Boolean @default(true)
+  city            Boolean @default(true)
+  customFields    String[] @default([])
+  
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+}
