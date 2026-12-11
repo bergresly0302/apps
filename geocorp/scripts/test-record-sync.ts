@@ -144,7 +144,10 @@ async function main() {
   edit((l) => l.map((c) => (c.id === 'c-1' ? { ...c, name: 'Nile Trading Co.' } : c)))
   out = await push()
   ok('send fails while offline, nothing is lost', !out.ok && pendingCount() === 1)
-  ok('the queue is kept in browser storage (survives a reload)', (localStorage.getItem('geocorp.sync.dirty.v2') ?? '').includes('c-1'))
+  ok('the volatile queue view uses the database-safe tuple format', (() => {
+    const saved = JSON.parse(localStorage.getItem('geocorp.sync.dirty.v2') ?? '{}') as { version?: number; entries?: { id: string; fields: [string, number][] }[] }
+    return saved.version === 1 && saved.entries?.some((entry) => entry.id === 'c-1' && Array.isArray(entry.fields)) === true
+  })())
   serverUp = true
   out = await push()
   ok('it is sent when the connection returns', out.ok && pendingCount() === 0 && (await serverRecord('c-1'))?.data.name === 'Nile Trading Co.')

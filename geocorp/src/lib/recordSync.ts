@@ -14,14 +14,17 @@
  *  - A deletion cannot silently destroy an edit made elsewhere (and an edit
  *    cannot silently resurrect a deleted record) — both become conflicts.
  *
- * The queue of unsent edits lives in localStorage, so changes made offline or
- * just before the tab closed survive and are sent on the next start. Sending
- * is retried automatically with growing pauses (2 s → 5 min) and immediately
- * when the network or the tab comes back.
+ * The queue metadata is mirrored through volatile localStorage only as a
+ * synchronous runtime view; diskState commits it to the authenticated
+ * project's SQLite client-state table. Field names are serialized as tuple
+ * values (not object keys) so secret-field names never look like stored
+ * credentials. Sending is retried automatically with growing pauses and when
+ * connectivity returns.
  */
 import type { Company } from './types'
 import { getSyncRev } from './profileFile'
 import { sessionHeaders } from './auth'
+import { hydrateDiskState } from './diskState'
 
 const DIRTY_KEY = 'geocorp.sync.dirty.v2'
 const CONFLICTS_KEY = 'geocorp.sync.conflicts.v1'
@@ -71,11 +74,103 @@ const writeJson = (key: string, value: unknown) => {
   try { localStorage.setItem(key, JSON.stringify(value)) } catch { /* quota — kept in memory below */ }
 }
 
-let dirty: Record<string, DirtyEntry> = readJson(DIRTY_KEY, {})
+type DirtySnapshot = { version: 1; entries: { id: string; base: number; fields: [string, number][]; created?: boolean; deleted?: boolean }[] }
+const decodeDirty = (value: unknown): Record<string, DirtyEntry> => {
+  if (!value || typeof value !== 'object') return {}
+  const decoded: Record<string, DirtyEntry> = {}
+  const asEntry = (raw: unknown): DirtyEntry | null => {
+    if (!raw || typeof raw !== 'object') return null
+    const entry = raw as Record<string, unknown>
+    const fields: Record<string, number> = {}
+    if (Array.isArray(entry.fields)) {
+      for (const pair of entry.fields) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'number') fields[pair[0]] = pair[1]
+      }
+    } else if (entry.fields && typeof entry.fields === 'object') {
+      /* Legacy v2 browser cache, migrated immediately to the DB-safe tuple form. */
+      for (const [key, value] of Object.entries(entry.fields as Record<string, unknown>)) if (typeof value === 'number') fields[key] = value
+    }
+    if (typeof entry.base !== 'number') return null
+    return {
+      base: entry.base,
+      fields,
+      ...(entry.created === true ? { created: true } : {}),
+      ...(entry.deleted === true ? { deleted: true } : {}),
+    }
+  }
+  const record = value as Record<string, unknown>
+  if (Array.isArray(record.entries)) {
+    for (const item of record.entries) {
+      if (!item || typeof item !== 'object' || typeof (item as Record<string, unknown>).id !== 'string') continue
+      const row = item as Record<string, unknown>
+      const entry = asEntry(row)
+      if (entry) decoded[row.id as string] = entry
+    }
+    return decoded
+  }
+  for (const [id, raw] of Object.entries(record)) {
+    const entry = asEntry(raw)
+    if (entry) decoded[id] = entry
+  }
+  return decoded
+}
+const readDirty = (): Record<string, DirtyEntry> => {
+  try {
+    const raw = localStorage.getItem(DIRTY_KEY)
+    return raw ? decodeDirty(JSON.parse(raw)) : {}
+  } catch { return {} }
+}
+let dirty: Record<string, DirtyEntry> = readDirty()
 let conflicts: SyncConflict[] = readJson<SyncConflict[]>(CONFLICTS_KEY, []).filter((c) => c && !c.resolved)
 let history: SyncHistoryItem[] = readJson<SyncHistoryItem[]>(HISTORY_KEY, [])
-let stamp = 1
-const saveDirty = () => writeJson(DIRTY_KEY, dirty)
+let stamp = Math.max(1, ...Object.values(dirty).flatMap((entry) => Object.values(entry.fields).map((value) => value + 1)))
+const saveDirty = () => {
+  const snapshot: DirtySnapshot = {
+    version: 1,
+    entries: Object.entries(dirty).map(([id, entry]) => ({
+      id,
+      base: entry.base,
+      fields: Object.entries(entry.fields),
+      ...(entry.created ? { created: true } : {}),
+      ...(entry.deleted ? { deleted: true } : {}),
+    })),
+  }
+  try { localStorage.setItem(DIRTY_KEY, JSON.stringify(snapshot)) } catch { /* retained in memory; disk-state notice reports DB failures */ }
+}
+/* Force old localStorage-format queue entries through the canonical, database-safe serializer. */
+try { if (localStorage.getItem(DIRTY_KEY) !== null) saveDirty() } catch { /* storage is unavailable during server rendering */ }
+
+function mergeDirty(confirmed: Record<string, DirtyEntry>, live: Record<string, DirtyEntry>): Record<string, DirtyEntry> {
+  const merged: Record<string, DirtyEntry> = {}
+  for (const id of new Set([...Object.keys(confirmed), ...Object.keys(live)])) {
+    const saved = confirmed[id]
+    const current = live[id]
+    if (!saved) { merged[id] = current; continue }
+    if (!current) { merged[id] = saved; continue }
+    merged[id] = {
+      base: current.base,
+      fields: { ...saved.fields, ...current.fields },
+      ...(current.created || saved.created ? { created: true } : {}),
+      ...(current.deleted || saved.deleted ? { deleted: true } : {}),
+    }
+  }
+  return merged
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('geocorp:session-ended', () => {
+    dirty = {}
+    setStatus({})
+  })
+  window.addEventListener('geocorp:session-ready', () => {
+    void hydrateDiskState().then(() => {
+      dirty = mergeDirty(readDirty(), dirty)
+      stamp = Math.max(stamp, ...Object.values(dirty).flatMap((entry) => Object.values(entry.fields).map((value) => value + 1)))
+      saveDirty()
+      setStatus({})
+    })
+  })
+}
 
 /** First run of this engine on a browser that has records marked "pending":
  *  queue them (all fields) so nothing typed before the upgrade is lost. */

@@ -172,10 +172,32 @@ await waitFor(() => store!.pendingCount === 0, 6000)
 check('nothing is left pending once sent (no invented count)', store!.pendingCount === 0, `pending=${store!.pendingCount}`)
 
 const target = store!.companies[0]
-await act(async () => { store!.updateCompany(target.id, { phone: '+20 2 5555 0101' }) })
+const { setDevicePrefs } = await import('../src/lib/devicePrefs')
+setDevicePrefs({ autoSync: false })
+await act(async () => { store!.updateCompany(target.id, { phone: '+20 2 5555 0101', password: 'never-store-this-secret-in-the-queue' }) })
 check('an edit is queued at once', store!.pendingCount >= 1 || store!.syncStatus.state === 'saving')
+const queuedState = await waitFor(async () => {
+  const raw = (await readDeviceState()).state?.['geocorp.sync.dirty.v2']
+  if (!raw) return false
+  try {
+    const saved = JSON.parse(raw) as { version?: number; entries?: { id: string; fields: [string, number][] }[] }
+    const entry = saved.entries?.find((item) => item.id === target.id)
+    return saved.version === 1 && entry?.fields.some(([field]) => field === 'phone') === true
+      && entry.fields.some(([field]) => field === 'password') === true
+      && !raw.includes('never-store-this-secret-in-the-queue')
+  } catch { return false }
+}, 6000)
+check('dirty sync queue metadata is confirmed in the project SQLite database', queuedState)
+setDevicePrefs({ autoSync: true })
+await act(async () => { await store!.syncNow() })
 const saved = await waitFor(async () => (await serverCompanies()).find((c) => c.id === target.id)?.data.phone === '+20 2 5555 0101', 6000)
 check('the edit is saved to the server within seconds', saved)
+const queueCleared = await waitFor(async () => {
+  const raw = (await readDeviceState()).state?.['geocorp.sync.dirty.v2']
+  if (!raw) return false
+  try { return (JSON.parse(raw) as { entries?: unknown[] }).entries?.length === 0 } catch { return false }
+}, 6000)
+check('server-confirmed queue clearing is also saved in project SQLite', queueCleared)
 
 /* navigator.onLine can be false when Internet is disconnected even though the
    browser can still reach its same-origin locally hosted SQLite backend. */
