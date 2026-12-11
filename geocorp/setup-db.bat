@@ -109,7 +109,16 @@ if exist "node_modules\@prisma\client" (
     echo     Prisma client found in node_modules/.prisma
 ) else (
     echo     [INFO] Prisma client not found, generating...
-    call npx @prisma/prisma7 generate
+    echo     Current directory: %CD%
+    echo     Checking for schema...
+    if exist "prisma\schema.prisma" (
+        echo     Schema file found: prisma\schema.prisma
+    ) else (
+        echo     [ERROR] Schema file not found!
+        goto :end
+    )
+    echo     Running: npx @prisma/prisma7 generate --schema prisma/schema.prisma
+    call npx @prisma/prisma7 generate --schema prisma/schema.prisma
     if %errorLevel% neq 0 (
         echo     [ERROR] Failed to generate Prisma client
         goto :end
@@ -122,8 +131,9 @@ echo.
 REM Run migrations
 echo [4/4] Running database migrations...
 
-echo     Running: npx @prisma/prisma7 migrate dev
-call npx @prisma/prisma7 migrate dev
+echo     Current directory: %CD%
+echo     Running: npx @prisma/prisma7 migrate dev --schema prisma/schema.prisma
+call npx @prisma/prisma7 migrate dev --schema prisma/schema.prisma
 
 if %errorLevel% equ 0 (
     echo.
@@ -142,7 +152,7 @@ if %errorLevel% equ 0 (
     echo   1. Make sure PostgreSQL is running
     echo   2. Check DATABASE_URL in .env file
     echo   3. Ensure database user has proper permissions
-    echo   4. Try: npx @prisma/prisma7 db push (for development)
+    echo   4. Try: npx @prisma/prisma7 db push --schema prisma/schema.prisma (for development)
     echo.
 )
 
