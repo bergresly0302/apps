@@ -212,7 +212,7 @@ export function ImportExport() {
   const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number; serverSaved: boolean; warnings: number } | null>(null)
   const [source, setSource] = useState<ParsedImport | null>(null)
   const [fileName, setFileName] = useState('')
-  const [matchFields, setMatchFields] = useState<string[]>(['ipAddress', 'port', 'username', 'password', 'email'])
+  const [matchFields, setMatchFields] = useState<string[]>(['id', 'name', 'city', 'ipAddress', 'port', 'username', 'password', 'email'])
   const [matchingAttachments, setMatchingAttachments] = useState(false)
   const sourceFilesRef = useRef<File[]>([])
   const [mapping, setMapping] = useState<Record<string, string>>({})
@@ -989,10 +989,10 @@ export function ImportExport() {
                 <div className="stack-3 p-4" style={{ borderTop: '1px solid var(--line-subtle)', background: 'var(--bg-inset)' }}>
                   <div>
                     <div className="t-sm fw-550">{t('io.matchFieldsTitle', 'Match attachments using these fields')}</div>
-                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'Company ID, name and city remain fallback matches. Selected fields also match folder names, file names, and email content; ambiguous files are left unattached and reported.')}</p>
+                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'Choose one or more company fields. Their values are matched in folder names, file names and email content; files with conflicting or ambiguous evidence are left unattached and reported.')}</p>
                   </div>
                   <div className="row gap-2 flex-wrap">
-                    {TARGET_FIELDS.filter((field) => !['attachments', 'logo', 'customFields', 'id'].includes(field.key)).map((field) => (
+                    {TARGET_FIELDS.filter((field) => !['attachments', 'logo', 'customFields'].includes(field.key)).map((field) => (
                       <label key={field.key} className="chip" data-active={matchFields.includes(field.key) || undefined} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                         <input
                           type="checkbox"

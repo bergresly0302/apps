@@ -269,6 +269,14 @@ console.log('\n6. Automatic IP-folder and email attachment discovery')
     assert.ok(emailDocument?.content?.includes('192.168.1.101'))
     assert.ok(emailDocument?.path?.endsWith('mail/forwarded.eml'))
   })
+  const nameOnlyEmail = withPath(new File([
+    'From: alerts@network.example\r\nTo: operations@acme.example\r\n\r\nAcme Corp server was serviced today.',
+  ], 'message.eml', { type: 'message/rfc822' }), 'mail/message.eml')
+  const ipOnlyEmail = await parseImportFiles([files[0], nameOnlyEmail], defs, undefined, ['ipAddress'])
+  await ok('unselected company name/email do not silently become email matching criteria', () => {
+    assert.equal(bundleForRow(ipOnlyEmail, record).documents.length, 0)
+    assert.ok(ipOnlyEmail.warnings?.some((warning) => warning.includes('email message(s) were not attached')))
+  })
 }
 
 console.log('\n6a. Duplicate imported identities retain row-specific attachment bundles')
@@ -342,6 +350,75 @@ console.log('\n6b. Selected-field matching scores full identity without dropping
   await ok('IP-only mode still finds every image when username/password filename tokens vary', () => {
     assert.equal(bundleForRow(ipOnly, ipRows[0]).photos.length, 2)
     assert.equal(bundleForRow(ipOnly, ipRows[1]).photos.length, 1)
+  })
+}
+
+console.log('\n6c. Any selected company field can combine with IP to disambiguate attachments')
+{
+  const csv = 'Company name,City,IP address,Staff\nAlpha Site,Springfield,192.0.2.55,411\nBeta Site,Springfield,192.0.2.55,522\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(221).split(',')[1], 'base64')], '192.0.2.55_411_front.png', { type: 'image/png' }), 'All_images/192.0.2.55_411_front.png'),
+    withPath(new File([Buffer.from(png(222).split(',')[1], 'base64')], '192.0.2.55_522_front.png', { type: 'image/png' }), 'All_images/192.0.2.55_522_front.png'),
+  ]
+  const mapping = { 'Company name': 'name', City: 'city', 'IP address': 'ipAddress', Staff: 'custom:staff' }
+  const parsed = await parseImportFiles(files, defs, undefined, ['ipAddress', 'custom:staff'], mapping)
+  const records = parsed.rows.map((row) => ({ name: row['Company name'], city: row.City, ipAddress: row['IP address'], 'custom:staff': row.Staff }))
+  await ok('same IP is disambiguated by a selected custom company field', () => {
+    assert.equal(bundleForRow(parsed, records[0], 0).photos[0]?.path, 'Dataset/All_images/192.0.2.55_411_front.png')
+    assert.equal(bundleForRow(parsed, records[1], 1).photos[0]?.path, 'Dataset/All_images/192.0.2.55_522_front.png')
+  })
+  const ipOnly = await parseImportFiles(files, defs, undefined, ['ipAddress'], mapping)
+  await ok('IP-only selection does not guess when multiple companies share that IP', () => {
+    assert.equal(bundleForRow(ipOnly, records[0], 0).photos.length, 0)
+    assert.equal(bundleForRow(ipOnly, records[1], 1).photos.length, 0)
+    assert.ok(ipOnly.warnings?.some((warning) => warning.includes('not matched to a company')))
+  })
+}
+
+console.log('\n6d. Contradictory IP and company-field evidence is flagged, not cross-linked')
+{
+  const csv = 'Company name,City,IP address,Username\nAcme Corp,New York,192.168.1.101,admin\nBeta Corp,Boston,192.168.1.200,router\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(231).split(',')[1], 'base64')], '192.168.1.101_capture.png', { type: 'image/png' }), 'All_images/Beta Corp/192.168.1.101_capture.png'),
+    withPath(new File([Buffer.from(png(232).split(',')[1], 'base64')], 'admin_capture.png', { type: 'image/png' }), 'All_images/Beta Corp/admin_capture.png'),
+  ]
+  const parsed = await parseImportFiles(files, defs, undefined, ['name', 'ipAddress', 'username'])
+  const records = parsed.rows.map((row) => ({ name: row['Company name'], city: row.City, ipAddress: row['IP address'] }))
+  const acme = bundleForRow(parsed, records[0], 0)
+  const beta = bundleForRow(parsed, records[1], 1)
+  await ok('a selected IP conflicting with an explicit company folder is left unattached and reported', () => {
+    assert.equal(acme.photos.length, 0)
+    assert.equal(beta.photos.length, 0)
+    assert.ok(parsed.warnings?.some((warning) => warning.includes('not matched to a company')))
+  })
+}
+
+console.log('\n6e. Unreadable attachment files are reported without aborting company import')
+{
+  const csv = 'Company name,City,IP address\nAcme Corp,New York,192.168.1.101\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const unreadable = withPath(new File(['broken'], '192.168.1.101.png', { type: 'image/png' }), 'All_images/192.168.1.101.png')
+  Object.defineProperty(unreadable, 'arrayBuffer', { value: async () => { throw new Error('permission denied') } })
+  const parsed = await parseImportFiles([
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    unreadable,
+  ], defs, undefined, ['ipAddress'])
+  await ok('company rows survive and an unreadable matching file is explicitly flagged', () => {
+    assert.equal(parsed.rows.length, 1)
+    assert.ok(parsed.warnings?.some((warning) => warning.includes('Could not read image file') && warning.includes('192.168.1.101.png')))
   })
 }
 

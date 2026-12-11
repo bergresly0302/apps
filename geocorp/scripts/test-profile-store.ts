@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
-import { profileMiddleware, profilePath, readProfile, writeProfile } from './profile-store'
+import { profileMiddleware, profilePath, readProfile, sendJson, writeProfile } from './profile-store'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'geocorp-profile-'))
 let passed = 0
@@ -41,6 +41,25 @@ const call = (mw: ReturnType<typeof profileMiddleware>, method: string, url: str
 const main = async () => {
   await ok('missing profile reports exists:false', () => {
     assert.equal(readProfile(root).exists, false)
+  })
+
+  await ok('JSON serialization failures become a bounded API error instead of escaping middleware', () => {
+    let statusCode = 200
+    let responseBody = ''
+    const headers: Record<string, string | number> = {}
+    const response = {
+      setHeader: (key: string, value: string | number) => { headers[key] = value },
+      end: (chunk?: string) => { responseBody = String(chunk ?? '') },
+      get statusCode() { return statusCode },
+      set statusCode(value: number) { statusCode = value },
+    } as unknown as import('node:http').ServerResponse
+    sendJson(response, 200, { toJSON() { throw new RangeError('Invalid string length') } })
+    assert.equal(statusCode, 500)
+    assert.equal(headers['content-type'], 'application/json; charset=utf-8')
+    assert.equal(Number(headers['content-length']), Buffer.byteLength(responseBody))
+    const error = JSON.parse(responseBody) as { ok: boolean; error: string }
+    assert.equal(error.ok, false)
+    assert.match(error.error, /inline attachments/i)
   })
 
   await ok('write → read round-trip preserves keys', () => {

@@ -1200,7 +1200,7 @@ export async function parseImportFiles(
   files: File[],
   defs: CustomFieldDef[] = [],
   naming?: ImageNaming,
-  matchFields: string[] = ['ipAddress', 'port', 'username', 'password', 'email'],
+  matchFields: string[] = ['id', 'name', 'city', 'ipAddress', 'port', 'username', 'password', 'email'],
   mappingOverride?: Record<string, string>,
 ): Promise<ParsedImport> {
   const candidates = files.filter((file) => {
@@ -1234,8 +1234,15 @@ export async function parseImportFiles(
   const rowsByNameCity = new Map<string, ImportRowIdentity[]>()
   const identityByKey = new Map<string, ImportRowIdentity>()
   const identities: ImportRowIdentity[] = []
-  const selectedFields = [...new Set([...matchFields, ...(naming?.fields ?? [])])]
+  /* Only the explicit matching controls determine attachment identity.
+     Image-renaming fields are presentation/export settings, not hidden match
+     criteria, so unchecking a field really removes it from association. */
+  const selectedFields = [...new Set(matchFields)]
   const selectedAliasIndex = new Map<string, Map<string, { identity: ImportRowIdentity; fields: Set<string> }>>()
+  /* Keep company-name/record-ID evidence separate from selected credentials.
+     Otherwise a generic but unique token such as "admin" can override a
+     contradictory company folder and send a file to the wrong record. */
+  const fallbackAliasIndex = new Map<string, ImportRowIdentity[]>()
   const explicitPathOwners = new Map<string, Set<string>>()
   const identityKey = (identity: ImportRowIdentity) => `row:${identity.sourceIndex}`
   const aliasesFor = (row: Record<string, string>) => {
@@ -1299,6 +1306,25 @@ export async function parseImportFiles(
       const matches = index.get(alias) ?? []
       matches.push(identity)
       index.set(alias, matches)
+    }
+    const fallbackAliases = new Set<string>()
+    const addFallbackAlias = (raw: string) => {
+      const value = raw.trim()
+      if (!value || value.length > 256) return
+      fallbackAliases.add(normKey(value))
+      fallbackAliases.add(normKey(slugNamePart(value)))
+    }
+    if (selectedFields.includes('id')) addFallbackAlias(id)
+    if (selectedFields.includes('name')) addFallbackAlias(name)
+    if (selectedFields.includes('city')) addFallbackAlias(city)
+    if (selectedFields.includes('name') && selectedFields.includes('city') && name && city) {
+      addFallbackAlias(`${name}_${city}`)
+      addFallbackAlias(`${name} ${city}`)
+    }
+    for (const alias of fallbackAliases) {
+      const matches = fallbackAliasIndex.get(alias) ?? []
+      matches.push(identity)
+      fallbackAliasIndex.set(alias, matches)
     }
     for (const field of selectedFields) {
       const alias = normKey(mapped[field] ?? '')
@@ -1379,29 +1405,50 @@ export async function parseImportFiles(
     const ipv4 = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g
     for (const match of part.matchAll(ipv4)) addSelectedAlias(match[0])
 
-    if (fieldHits.size) {
-      /* A unique identifier (typically the selected IP) outranks common values
-         like port 80 or username admin. Remaining common matches refine ties. */
-      const multiplier = selectedFields.length + 1
-      const score = (entry: { fields: Set<string>; uniqueFields: Set<string> }) => entry.uniqueFields.size * multiplier + entry.fields.size
-      const best = Math.max(...[...fieldHits.values()].map(score))
-      return [...fieldHits.values()].filter((entry) => score(entry) === best).map((entry) => entry.identity)
+    /* Compatibility evidence (record ID and company name/name+city) is
+       evaluated independently from selected values. Contradictory strong
+       evidence must make a file ambiguous, never silently pick one owner. */
+    const fallbackHits = new Map<string, ImportRowIdentity>()
+    const uniqueFallbackHits = new Map<string, ImportRowIdentity>()
+    const addFallbackMatches = (value: string) => {
+      const owners = fallbackAliasIndex.get(normKey(value)) ?? []
+      for (const identity of owners) fallbackHits.set(identityKey(identity), identity)
+      if (owners.length === 1) uniqueFallbackHits.set(identityKey(owners[0]), owners[0])
     }
-
-    /* Compatibility fallback for record ID, name/city, and legacy file names. */
-    const unique = new Map<string, ImportRowIdentity>()
-    const addMatches = (value: string) => {
-      for (const identity of index.get(normKey(value)) ?? []) unique.set(identityKey(identity), identity)
-    }
-    addMatches(part)
+    addFallbackMatches(part)
     for (let start = 0; start < tokens.length; start++) {
       let candidate = ''
       for (let end = start; end < tokens.length; end++) {
         candidate = candidate ? `${candidate}_${tokens[end]}` : tokens[end]
-        addMatches(candidate)
+        addFallbackMatches(candidate)
       }
     }
-    return [...unique.values()]
+
+    /* A unique selected identifier (typically the IP) outranks common values
+       like port 80 or username admin. Common values alone do not identify an
+       owner; use the record/name fallback instead. */
+    let selectedMatches: ImportRowIdentity[] = []
+    if (fieldHits.size) {
+      const uniqueHits = [...fieldHits.values()].filter((entry) => entry.uniqueFields.size > 0)
+      if (uniqueHits.length) {
+        /* Distinct unique selected values pointing to different rows are
+           contradictory evidence, even if one row matched more fields. */
+        selectedMatches = uniqueHits.map((entry) => entry.identity)
+      }
+    }
+    if (!selectedMatches.length) return [...fallbackHits.values()]
+
+    const selectedKeys = new Set(selectedMatches.map(identityKey))
+    const fallbackKeys = new Set(uniqueFallbackHits.keys())
+    if (fallbackKeys.size && [...fallbackKeys].some((key) => !selectedKeys.has(key))) {
+      /* An IP/credential says one company but a unique company-name/ID path
+         says another. Keep both candidates so the caller flags the file for
+         review rather than cross-linking it. */
+      const candidates = new Map(uniqueFallbackHits)
+      for (const identity of selectedMatches) candidates.set(identityKey(identity), identity)
+      return [...candidates.values()]
+    }
+    return selectedMatches
   }
   const rowsForFileName = (name: string): ImportRowIdentity[] => {
     const stem = basenameWithoutExtension(name)
@@ -1443,7 +1490,14 @@ export async function parseImportFiles(
     const uniqueRows = [...new Map(matches.map((match) => [identityKey(match), match])).values()]
     const path = tail.join('/')
     const fullPath = relative
-    const bytes = new Uint8Array(await file.arrayBuffer())
+    let bytes: Uint8Array
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer())
+    } catch {
+      unmatchedPaths.add(fullPath)
+      warnings.push(`Could not read image file: ${fullPath}`)
+      continue
+    }
     const entry = { name: file.name, data: bytes }
     const attached: AttachedFile = {
       id: `folder-${path}`,
@@ -1487,7 +1541,14 @@ export async function parseImportFiles(
     let matches = rowsForPathPart([...parentFolders, stem].join('_'))
     if (!matches.length) matches = rowsForFileName(stem)
     const uniqueRows = [...new Map(matches.map((match) => [identityKey(match), match])).values()]
-    const bytes = new Uint8Array(await file.arrayBuffer())
+    let bytes: Uint8Array
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer())
+    } catch {
+      unmatchedDocumentPaths.add(relative)
+      warnings.push(`Could not read attachment file: ${relative}`)
+      continue
+    }
     const attached: AttachedFile = {
       id: `folder-document-${relative}`,
       name: file.name,
@@ -1515,7 +1576,12 @@ export async function parseImportFiles(
   const emailSources: { path: string; data: Uint8Array }[] = [...(parsed.emails ?? [])]
   for (const emailFile of emailFiles) {
     const path = ((emailFile as File & { webkitRelativePath?: string }).webkitRelativePath || emailFile.name).replace(/\\/g, '/')
-    emailSources.push({ path, data: new Uint8Array(await emailFile.arrayBuffer()) })
+    try {
+      emailSources.push({ path, data: new Uint8Array(await emailFile.arrayBuffer()) })
+    } catch {
+      unmatchedEmailPaths.add(path)
+      warnings.push(`Could not read email file: ${path}`)
+    }
   }
   for (const { path: relative, data: bytes } of emailSources) {
     const emailName = relative.split('/').pop() ?? relative
@@ -1525,11 +1591,11 @@ export async function parseImportFiles(
     const candidateSet = new Map<string, ImportRowIdentity>()
     for (const identity of identities) {
       const key = identityKey(identity)
-      const emailSource = matchFields.includes('email') ? String(identity.row.email ?? '') : ''
+      const emailSource = selectedFields.includes('email') ? String(identity.row.email ?? '') : ''
       const rowEmails = new Set((emailSource.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(normKey))
       const emailHit = [...headerEmails].some((email) => rowEmails.has(email))
       const bodyKey = normKey(message.body)
-      const bodyHit = [identity.id, identity.name, ...matchFields.map((field) => identity.row[field]), identity.row.registerCode, identity.row.serialNumber]
+      const bodyHit = selectedFields.map((field) => identity.row[field])
         .filter((value) => String(value ?? '').trim().length >= 6)
         .some((value) => bodyKey.includes(normKey(String(value))))
       if (emailHit || bodyHit) candidateSet.set(key, identity)

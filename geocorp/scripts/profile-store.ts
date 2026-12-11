@@ -287,9 +287,14 @@ export function readProfile(root: string): ProfileRead {
     data[RECORDS_KEY] = { ...recordsRest, companies }
 
     const savedAt = savedRow ? (JSON.parse(savedRow.value) as string) : new Date(0).toISOString()
-    const envelope: ProfileEnvelope = { savedAt, data }
-    const serialized = JSON.stringify(envelope)
-    return { exists: true, savedAt, bytes: Buffer.byteLength(serialized, 'utf8'), rev: serverRev(db), data }
+    /* This value is informational only. Avoid serializing the complete profile
+       a second time just to count bytes: a large legacy inline attachment can
+       make V8 throw "Invalid string length" before the HTTP layer can report a
+       useful response. Count the persisted JSON fragments instead. */
+    const metaBytes = metaRows.reduce((total, row) => total + Buffer.byteLength(row.key, 'utf8') + Buffer.byteLength(row.value, 'utf8'), 0)
+    const companyBytes = companyRows.reduce((total, row) => total + Buffer.byteLength(row.data, 'utf8'), 0)
+    const bytes = metaBytes + companyBytes + Buffer.byteLength(savedAt, 'utf8') + 128
+    return { exists: true, savedAt, bytes, rev: serverRev(db), data }
   } catch {
     return { exists: false }
   }
@@ -307,7 +312,26 @@ export function writeProfile(root: string, data: Record<string, unknown>): { sav
 /* -------------------------------- HTTP ----------------------------------- */
 
 export const sendJson = (res: ServerResponse, status: number, body: unknown) => {
-  const payload = JSON.stringify(body)
+  let payload: string
+  try {
+    payload = JSON.stringify(body)
+  } catch (error) {
+    /* A large legacy inline file or a malformed response object must not throw
+       out of Vite's middleware stack and trigger its development error overlay.
+       Keep this fallback literal so serializing the error response cannot fail
+       for the same reason. The persisted data is untouched and callers receive
+       a visible API error that can be retried after payload repair/offload. */
+    const message = error instanceof RangeError && /string length/i.test(error.message)
+      ? 'API response is too large to serialize; check for inline attachments in the saved records.'
+      : 'API response could not be serialized.'
+    const fallback = `{"ok":false,"error":${JSON.stringify(message)}}`
+    res.statusCode = 500
+    res.setHeader('content-type', 'application/json; charset=utf-8')
+    res.setHeader('content-length', Buffer.byteLength(fallback))
+    res.setHeader('cache-control', 'no-store')
+    res.end(fallback)
+    return
+  }
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('content-length', Buffer.byteLength(payload))
