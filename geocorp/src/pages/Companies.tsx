@@ -17,7 +17,7 @@ import { useT } from '../lib/i18n'
 import { categoryLabel } from '../lib/categoryLabels'
 import { money, relative } from '../lib/format'
 import { statuses } from '../lib/seed'
-import { statusChoices, selectOptionsFor, readField, optionPairs, liveStatusDefinitions, fieldOptionLabel } from '../lib/customFields'
+import { statusChoices, selectOptionsFor, readField, optionPairs, liveStatusDefinitions, fieldOptionLabel, formatFieldValue } from '../lib/customFields'
 import type { Category, Company } from '../lib/types'
 import type { CustomFieldDef } from '../lib/customFields'
 import { useGuardedAction } from '../components/ui/PermissionGate'
@@ -125,10 +125,9 @@ function readColumns(): ColumnKey[] {
         for (const item of parsed) {
           if (typeof item !== 'string') continue
           const mapped = LEGACY_KEY_MAP[item] ?? item
-          if (ALL_COLUMNS.includes(mapped)) seen.add(mapped)
+          if (ALL_COLUMNS.includes(mapped) || mapped.startsWith('custom:')) seen.add(mapped)
         }
-        const valid = ALL_COLUMNS.filter((k) => seen.has(k))
-        return valid
+        return [...ALL_COLUMNS.filter((k) => seen.has(k)), ...[...seen].filter((k) => k.startsWith('custom:'))]
       }
     }
   } catch { /* private mode */ }
@@ -147,7 +146,11 @@ const SPECIAL_LABEL_KEYS: Record<string, string> = {
   updatedAt: 'list.columnUpdated',
 }
 
-function columnLabel(t: (k: string, f?: string) => string, key: ColumnKey): string {
+function columnLabel(t: (k: string, f?: string) => string, key: ColumnKey, defs: CustomFieldDef[] = []): string {
+  if (key.startsWith('custom:')) {
+    const field = defs.find((item) => item.key === key.slice('custom:'.length))
+    return field ? t(`field.${field.key}`, field.label) : key.slice('custom:'.length)
+  }
   const special = SPECIAL_LABEL_KEYS[key]
   if (special) return t(special, key)
   const def = EXPORT_FIELDS.find((f) => f.key === key)
@@ -156,6 +159,11 @@ function columnLabel(t: (k: string, f?: string) => string, key: ColumnKey): stri
 
 /** Display value for one export field of a record — mirrors what export shows, localized. */
 function detailValue(key: string, c: Company, defs: CustomFieldDef[] = [], categories: Category[] = [], t: (key: string, fallback?: string) => string = (_key, fallback) => fallback ?? ''): string {
+  if (key.startsWith('custom:')) {
+    const field = defs.find((item) => item.key === key.slice('custom:'.length))
+    if (!field || field.hidden || field.private) return ''
+    return formatFieldValue(field, readField(c, field) as never, t, 'en-GB')
+  }
   const def = EXPORT_FIELDS.find((f) => f.key === key)
   if (!def) return ''
   if (key === 'password') return c.password ? '••••••••' : ''
@@ -222,10 +230,18 @@ export function Companies() {
     const definition = fieldDefs.find((item) => item.key === field.key)
     return Boolean(definition && !definition.hidden && (!definition.private || field.key === 'password'))
   }), [fieldDefs])
+  const configuredCustomFields = useMemo(() => fieldDefs.filter((field) =>
+    field.target === 'custom' && !field.hidden && !field.private && field.key !== 'photos',
+  ), [fieldDefs])
   const configuredKeys = useMemo(() => new Set(configuredFields.map((field) => field.key)), [configuredFields])
-  const availableColumns = useMemo(() => ALL_COLUMNS.filter((key) =>
-    key === 'location' ? configuredKeys.has('city') : configuredKeys.has(key),
-  ), [configuredKeys])
+  const availableColumns = useMemo(() => [
+    ...ALL_COLUMNS.filter((key) => key === 'location' ? configuredKeys.has('city') : configuredKeys.has(key)),
+    ...configuredCustomFields.map((field) => `custom:${field.key}`),
+  ], [configuredKeys, configuredCustomFields])
+  const columnGroups = useMemo(() => [
+    ...COLUMN_GROUPS.map((group) => ({ ...group, keys: group.keys.filter((key) => availableColumns.includes(key)) })).filter((group) => group.keys.length),
+    ...(configuredCustomFields.length ? [{ name: 'Custom', keys: configuredCustomFields.map((field) => `custom:${field.key}`) }] : []),
+  ], [availableColumns, configuredCustomFields])
   const visibleSet = useMemo(() => new Set(visibleColumns), [visibleColumns])
   /* Render only fields currently added to the form; keep the user's choices
      while preventing hidden/unconfigured data from leaking into the registry. */
@@ -244,7 +260,7 @@ export function Companies() {
       return availableColumns.filter((k) => next.has(k))
     })
   const columnOn = (key: ColumnKey) => visibleSet.has(key)
-  const colLabel = (key: ColumnKey) => columnLabel(t as (k: string, f?: string) => string, key)
+  const colLabel = (key: ColumnKey) => columnLabel(t as (k: string, f?: string) => string, key, fieldDefs)
   /** One body cell per column — the seven originals keep their rich rendering;
       every other catalogue field renders its export value, truncated, with the
       password masked. */
@@ -497,9 +513,8 @@ export function Companies() {
                   </span>
                 </div>
                 <div className="columns-menu">
-                  {COLUMN_GROUPS.map((group) => {
-                    const keys = group.keys.filter((key) => availableColumns.includes(key))
-                    if (!keys.length) return null
+                  {columnGroups.map((group) => {
+                    const keys = group.keys
                     const allOn = keys.every((k) => columnOn(k))
                     return (
                       <div key={group.name} className="export-fields__group">
@@ -691,6 +706,15 @@ export function Companies() {
                                 return (
                                   <div key={f.key} className="registry-detail__item">
                                     <dt>{t(`export.col.${f.key}`, f.label)}</dt>
+                                    <dd title={value}>{value}</dd>
+                                  </div>
+                                )
+                              })}
+                              {configuredCustomFields.map((field) => {
+                                const value = detailValue(`custom:${field.key}`, c, fieldDefs, categories, t)
+                                return (
+                                  <div key={`custom:${field.key}`} className="registry-detail__item">
+                                    <dt>{t(`field.${field.key}`, field.label)}</dt>
                                     <dd title={value}>{value}</dd>
                                   </div>
                                 )

@@ -743,6 +743,8 @@ export interface ParsedImport {
   bundles?: Record<string, RecordBundle>
   /** Every file in the archive by its relative path (Attachments / logo cells). */
   files?: Record<string, AttachedFile>
+  /** Explicit paths repeated by multiple imported rows; never auto-link these. */
+  ambiguousAttachmentPaths?: string[]
   /** Raw email messages extracted from ZIPs for evidence-based association. */
   emails?: { path: string; data: Uint8Array }[]
   /** Non-fatal parse/import problems that must be shown rather than discarded. */
@@ -855,11 +857,16 @@ function parseEmailMessage(source: string): ParsedEmail {
 }
 
 /** Files of one row: archive bundle by id → by name+city → by Attachments/logo cell paths. */
-export function bundleForRow(source: Pick<ParsedImport, 'bundles' | 'files' | 'photos'> | null | undefined, record: Record<string, string>): RecordBundle {
+export function bundleForRow(source: Pick<ParsedImport, 'bundles' | 'files' | 'photos' | 'ambiguousAttachmentPaths'> | null | undefined, record: Record<string, string>, sourceRowIndex?: number): RecordBundle {
   const out = emptyBundle()
   if (!source) return out
   const refId = (record.id ?? '').trim()
-  const found = (refId && source.bundles?.[`id:${refId}`]) || source.bundles?.[recordMatchKey(record.name, record.city)]
+  /* The import screen knows the source row. Never fall back to a shared ID or
+     name/city bundle in that mode: duplicate identities would merge companies'
+     attachments. Legacy callers without a row index retain the older lookup. */
+  const found = sourceRowIndex !== undefined
+    ? source.bundles?.[`row:${sourceRowIndex}`]
+    : ((refId && source.bundles?.[`id:${refId}`]) || source.bundles?.[recordMatchKey(record.name, record.city)])
   if (found) {
     out.photos = [...found.photos]
     out.logo = found.logo
@@ -871,10 +878,12 @@ export function bundleForRow(source: Pick<ParsedImport, 'bundles' | 'files' | 'p
   }
   /* Attachments column (relative paths, " | " separated) — e.g. a re-saved
      spreadsheet inside the original archive. */
+  const ambiguousPaths = new Set(source.ambiguousAttachmentPaths ?? [])
   const byPath = (cell: string | undefined) => (cell ?? '').split(/\s*\|\s*/).map((p) => p.trim().replace(/^\.\//, '')).filter(Boolean)
     .flatMap((p) => {
       let decoded = p
       try { decoded = decodeURIComponent(p) } catch { /* keep the literal path */ }
+      if (sourceRowIndex !== undefined && (ambiguousPaths.has(p) || ambiguousPaths.has(decoded))) return []
       const exact = source.files?.[p] ?? source.files?.[decoded]
       if (exact) return [exact]
       const basename = p.split('/').pop()?.toLowerCase()
@@ -1219,14 +1228,16 @@ export async function parseImportFiles(
   })
 
   const mapping = mappingOverride ?? autoMapColumns(parsed.columns, defs)
-  type ImportRowIdentity = { id: string; name: string; city: string; row: Record<string, string> }
+  type ImportRowIdentity = { id: string; name: string; city: string; row: Record<string, string>; sourceIndex: number }
   const index = new Map<string, ImportRowIdentity[]>()
-  const rowsById = new Map<string, ImportRowIdentity>()
-  const rowsByNameCity = new Map<string, ImportRowIdentity>()
+  const rowsById = new Map<string, ImportRowIdentity[]>()
+  const rowsByNameCity = new Map<string, ImportRowIdentity[]>()
+  const identityByKey = new Map<string, ImportRowIdentity>()
   const identities: ImportRowIdentity[] = []
   const selectedFields = [...new Set([...matchFields, ...(naming?.fields ?? [])])]
   const selectedAliasIndex = new Map<string, Map<string, { identity: ImportRowIdentity; fields: Set<string> }>>()
-  const identityKey = (identity: ImportRowIdentity) => `${identity.id}|${normKey(identity.name)}|${normKey(identity.city)}`
+  const explicitPathOwners = new Map<string, Set<string>>()
+  const identityKey = (identity: ImportRowIdentity) => `row:${identity.sourceIndex}`
   const aliasesFor = (row: Record<string, string>) => {
     const values = new Set<string>()
     const add = (raw: string) => {
@@ -1258,16 +1269,32 @@ export async function parseImportFiles(
     }
     return [...values].filter(Boolean)
   }
-  for (const row of parsed.rows) {
+  for (const [sourceIndex, row] of parsed.rows.entries()) {
     const mapped: Record<string, string> = {}
     for (const [column, target] of Object.entries(mapping)) if (target) mapped[target] = row[column] ?? ''
     const id = mapped.id?.trim() ?? ''
     const name = mapped.name?.trim() ?? ''
     const city = mapped.city?.trim() ?? ''
-    const identity = { id, name, city, row: mapped }
+    const identity = { id, name, city, row: mapped, sourceIndex }
     identities.push(identity)
-    if (id) rowsById.set(id, identity)
-    rowsByNameCity.set(recordMatchKey(name, city), identity)
+    identityByKey.set(identityKey(identity), identity)
+    for (const cell of [mapped.attachments, mapped.logo]) {
+      for (const rawPath of String(cell ?? '').split(/\s*\|\s*/)) {
+        const path = rawPath.trim().replace(/^\.\//, '')
+        if (!path) continue
+        let decoded = path
+        try { decoded = decodeURIComponent(path) } catch { /* retain literal */ }
+        const ownerKey = identityKey(identity)
+        for (const candidate of new Set([path, decoded])) {
+          const owners = explicitPathOwners.get(candidate) ?? new Set<string>()
+          owners.add(ownerKey)
+          explicitPathOwners.set(candidate, owners)
+        }
+      }
+    }
+    if (id) rowsById.set(id, [...(rowsById.get(id) ?? []), identity])
+    const nameCityKey = recordMatchKey(name, city)
+    rowsByNameCity.set(nameCityKey, [...(rowsByNameCity.get(nameCityKey) ?? []), identity])
     for (const alias of aliasesFor(mapped)) {
       const matches = index.get(alias) ?? []
       matches.push(identity)
@@ -1284,31 +1311,81 @@ export async function parseImportFiles(
     }
   }
 
+  /* ZIP imports are parsed before the source-row identity index exists. Seed
+     row-scoped bundles only from aliases proven unique in this import; never
+     copy a shared ID/name bundle to multiple duplicate rows. */
+  for (const identity of identities) {
+    const idRows = identity.id ? rowsById.get(identity.id) ?? [] : []
+    const nameKey = recordMatchKey(identity.name, identity.city)
+    const nameRows = rowsByNameCity.get(nameKey) ?? []
+    const idIdentity = idRows.length === 1 ? idRows[0] : undefined
+    const nameIdentity = nameRows.length === 1 ? nameRows[0] : undefined
+    if (idIdentity && nameIdentity && identityKey(idIdentity) !== identityKey(nameIdentity)) {
+      parsed.warnings = [...(parsed.warnings ?? []), `ZIP attachment ID and name/city metadata disagree for “${identity.name}”; attachments were left unlinked.`]
+      continue
+    }
+    const aliases: RecordBundle[] = []
+    if (idIdentity && identityKey(idIdentity) === identityKey(identity)) {
+      const bundle = parsed.bundles?.[`id:${identity.id}`]
+      if (bundle) aliases.push(bundle)
+    }
+    if (nameIdentity && identityKey(nameIdentity) === identityKey(identity)) {
+      const bundle = parsed.bundles?.[nameKey]
+      if (bundle) aliases.push(bundle)
+    }
+    if (!aliases.length) continue
+    const rowBundle = emptyBundle()
+    for (const bundle of aliases) {
+      rowBundle.photos = [...new Map([...rowBundle.photos, ...bundle.photos].map((file) => [file.src, file])).values()]
+      rowBundle.documents = [...new Map([...rowBundle.documents, ...bundle.documents].map((file) => [file.src, file])).values()]
+      rowBundle.logo ??= bundle.logo
+      for (const [field, fieldFiles] of Object.entries(bundle.fields)) {
+        rowBundle.fields[field] = [...new Map([...(rowBundle.fields[field] ?? []), ...fieldFiles].map((file) => [file.src, file])).values()]
+      }
+    }
+    ;(parsed.bundles ??= {})[identityKey(identity)] = rowBundle
+  }
+
   /* Match a folder/file component both as a whole (email/ID paths) and as
      contiguous delimiter-separated segments. That recognizes a selected IP in
      names such as 192.168.1.101_80_admin_12345_01.jpg without requiring a fixed
      number/order of trailing filename parts. Ambiguity is checked by callers. */
   const rowsForPathPart = (part: string): ImportRowIdentity[] => {
     const tokens = part.split(/[\s_\/-]+/).filter(Boolean)
-    const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
+    const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string>; uniqueFields: Set<string> }>()
+    const addSelectedAlias = (alias: string) => {
+      const owners = selectedAliasIndex.get(normKey(alias))
+      if (!owners) return
+      for (const [key, match] of owners) {
+        const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>(), uniqueFields: new Set<string>() }
+        for (const field of match.fields) {
+          entry.fields.add(field)
+          if (owners.size === 1) entry.uniqueFields.add(field)
+        }
+        fieldHits.set(key, entry)
+      }
+    }
 
-    /* Selected fields are scored together, not treated as unrelated OR
-       matches. A shared port/username must not make a unique IP folder
-       ambiguous when the full folder identifies one company. */
+    /* Match contiguous filename/folder tokens across every path component.
+       The IP pass also catches identifiers embedded next to arbitrary prefixes
+       or suffixes (for example capture192.168.1.101screen.png). */
     for (let start = 0; start < tokens.length; start++) {
       let candidate = ''
       for (let end = start; end < tokens.length; end++) {
         candidate = candidate ? `${candidate}_${tokens[end]}` : tokens[end]
-        for (const [key, match] of selectedAliasIndex.get(normKey(candidate)) ?? []) {
-          const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>() }
-          for (const field of match.fields) entry.fields.add(field)
-          fieldHits.set(key, entry)
-        }
+        addSelectedAlias(candidate)
       }
     }
+    const ipv4 = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g
+    for (const match of part.matchAll(ipv4)) addSelectedAlias(match[0])
+
     if (fieldHits.size) {
-      const best = Math.max(...[...fieldHits.values()].map((entry) => entry.fields.size))
-      return [...fieldHits.values()].filter((entry) => entry.fields.size === best).map((entry) => entry.identity)
+      /* A unique identifier (typically the selected IP) outranks common values
+         like port 80 or username admin. Remaining common matches refine ties. */
+      const multiplier = selectedFields.length + 1
+      const score = (entry: { fields: Set<string>; uniqueFields: Set<string> }) => entry.uniqueFields.size * multiplier + entry.fields.size
+      const best = Math.max(...[...fieldHits.values()].map(score))
+      return [...fieldHits.values()].filter((entry) => score(entry) === best).map((entry) => entry.identity)
     }
 
     /* Compatibility fallback for record ID, name/city, and legacy file names. */
@@ -1330,7 +1407,7 @@ export async function parseImportFiles(
     const stem = basenameWithoutExtension(name)
     const candidates = new Map<string, ImportRowIdentity>()
     for (const part of [stem, primaryStem(stem)]) {
-      for (const identity of rowsForPathPart(part)) candidates.set(`${identity.id}|${normKey(identity.name)}|${normKey(identity.city)}`, identity)
+      for (const identity of rowsForPathPart(part)) candidates.set(identityKey(identity), identity)
     }
     return [...candidates.values()]
   }
@@ -1341,6 +1418,11 @@ export async function parseImportFiles(
   const unmatchedDocumentPaths = new Set<string>()
   const pathsByAlias = new Map<string, string>()
   const warnings: string[] = [...(parsed.warnings ?? [])]
+  const ambiguousAttachmentPaths = [...explicitPathOwners].filter(([, owners]) => owners.size > 1).map(([path]) => path)
+  if (ambiguousAttachmentPaths.length) {
+    const examples = ambiguousAttachmentPaths.slice(0, 3).join(', ')
+    warnings.push(`${ambiguousAttachmentPaths.length} attachment path(s) are referenced by multiple imported rows and were left unlinked (${examples}${ambiguousAttachmentPaths.length > 3 ? ', …' : ''}).`)
+  }
   const basenameWithoutExtension = (name: string) => name.replace(/\.[a-z0-9]{1,10}$/i, '')
   const primaryStem = (name: string) => normKey(basenameWithoutExtension(name).replace(/[_-](?:0*[1-9]\d*|\d+)$/, ''))
   const unmatchedPaths = new Set<string>()
@@ -1353,12 +1435,12 @@ export async function parseImportFiles(
     const tail = rootIndex >= 0 ? parts.slice(rootIndex + 1) : (parts.length > 1 ? parts.slice(-2) : parts)
     if (!tail.length || tail.some((part) => /^manifest\.json$/i.test(part))) continue
     const isFull = root === 'all_images' || root === 'photos'
-    const inCompanyFolder = tail.length > 1 ? tail[0] : ''
     const stem = basenameWithoutExtension(tail[tail.length - 1])
-    let matches = inCompanyFolder ? rowsForPathPart(inCompanyFolder) : []
-    if (!matches.length && inCompanyFolder) matches = rowsForPathPart(inCompanyFolder.replace(/[-_]\d+$/, ''))
+    /* Evaluate the full directory chain and filename together so an IP in a
+       nested folder can disambiguate shared company folders/credentials. */
+    let matches = rowsForPathPart([...tail.slice(0, -1), stem].join('_'))
     if (!matches.length) matches = rowsForFileName(stem)
-    const uniqueRows = [...new Map(matches.map((match) => [`${match.id}|${normKey(match.name)}|${normKey(match.city)}`, match])).values()]
+    const uniqueRows = [...new Map(matches.map((match) => [identityKey(match), match])).values()]
     const path = tail.join('/')
     const fullPath = relative
     const bytes = new Uint8Array(await file.arrayBuffer())
@@ -1384,7 +1466,7 @@ export async function parseImportFiles(
       continue
     }
     const match = uniqueRows[0]
-    const companyKey = match.id || recordMatchKey(match.name, match.city)
+    const companyKey = identityKey(match)
     const bucket = assets.get(companyKey) ?? { main: [], full: [] }
     ;(isFull ? bucket.full : bucket.main).push(attached)
     assets.set(companyKey, bucket)
@@ -1401,14 +1483,10 @@ export async function parseImportFiles(
     const rootName = rootIndex >= 0 ? parts[rootIndex] : ''
     const tail = rootIndex >= 0 ? parts.slice(rootIndex + 1) : parts
     const parentFolders = rootIndex >= 0 ? tail.slice(0, -1) : (parts.length > 2 ? parts.slice(1, -1) : [])
-    let matches: ImportRowIdentity[] = []
-    for (const folder of parentFolders) {
-      const found = rowsForPathPart(folder).length ? rowsForPathPart(folder) : rowsForPathPart(folder.replace(/[-_]\d+$/, ''))
-      if (found.length) matches.push(...found)
-    }
     const stem = file.name.replace(/\.[a-z0-9]{1,10}$/i, '')
+    let matches = rowsForPathPart([...parentFolders, stem].join('_'))
     if (!matches.length) matches = rowsForFileName(stem)
-    const uniqueRows = [...new Map(matches.map((match) => [`${match.id}|${normKey(match.name)}|${normKey(match.city)}`, match])).values()]
+    const uniqueRows = [...new Map(matches.map((match) => [identityKey(match), match])).values()]
     const bytes = new Uint8Array(await file.arrayBuffer())
     const attached: AttachedFile = {
       id: `folder-document-${relative}`,
@@ -1446,7 +1524,7 @@ export async function parseImportFiles(
     const headerEmails = new Set((headerText.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(normKey))
     const candidateSet = new Map<string, ImportRowIdentity>()
     for (const identity of identities) {
-      const key = identity.id ? `id:${identity.id}` : recordMatchKey(identity.name, identity.city)
+      const key = identityKey(identity)
       const emailSource = matchFields.includes('email') ? String(identity.row.email ?? '') : ''
       const rowEmails = new Set((emailSource.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(normKey))
       const emailHit = [...headerEmails].some((email) => rowEmails.has(email))
@@ -1457,12 +1535,7 @@ export async function parseImportFiles(
       if (emailHit || bodyHit) candidateSet.set(key, identity)
     }
     const segments = relative.split('/').filter(Boolean).slice(0, -1)
-    for (const segment of segments) {
-      for (const identity of rowsForPathPart(segment)) {
-        const key = identity.id ? `id:${identity.id}` : recordMatchKey(identity.name, identity.city)
-        candidateSet.set(key, identity)
-      }
-    }
+    for (const identity of rowsForPathPart(segments.join('_'))) candidateSet.set(identityKey(identity), identity)
     const matched = candidateSet.size === 1 ? [...candidateSet.values()][0] : undefined
     const emailDocument: AttachedFile = {
       id: `email-${normKey(relative)}`,
@@ -1479,7 +1552,7 @@ export async function parseImportFiles(
       continue
     }
     documentAssets.push({ identity: matched, file: emailDocument })
-    const ownerKey = matched.id || recordMatchKey(matched.name, matched.city)
+    const ownerKey = identityKey(matched)
     for (const attachment of message.attachments) {
       const path = `${relative}#attachment=${encodeURIComponent(attachment.name)}`
       const isImage = /^image\//i.test(attachment.contentType) || /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(attachment.name)
@@ -1526,9 +1599,15 @@ export async function parseImportFiles(
           if (path) warnings.push(`Image listed in ${manifestPath} is missing: ${path}`)
           continue
         }
-        const identity = rowsById.get(companyId)
-          ?? (item.company ? rowsByNameCity.get(recordMatchKey(item.company, item.city)) : undefined)
-          ?? (!item.company ? undefined : (index.get(normKey(item.company)) ?? []).find((row) => !item.city || normKey(row.city) === normKey(item.city)))
+        const idRows = rowsById.get(companyId) ?? []
+        const nameRows = item.company ? rowsByNameCity.get(recordMatchKey(item.company, item.city)) ?? [] : []
+        const idIdentity = idRows.length === 1 ? idRows[0] : undefined
+        const nameIdentity = nameRows.length === 1 ? nameRows[0] : undefined
+        const looseRows = item.company ? (index.get(normKey(item.company)) ?? []).filter((row) => !item.city || normKey(row.city) === normKey(item.city)) : []
+        const looseIdentity = looseRows.length === 1 ? looseRows[0] : undefined
+        const identity = idIdentity && nameIdentity && identityKey(idIdentity) !== identityKey(nameIdentity)
+          ? undefined
+          : idIdentity ?? nameIdentity ?? looseIdentity
         if (!identity) {
           warnings.push(`Images for “${item.company || companyId}” in ${manifestPath} do not match an imported company row.`)
           continue
@@ -1544,7 +1623,7 @@ export async function parseImportFiles(
         }
         const idKey = identity.id ? `id:${identity.id}` : ''
         const nameKey = recordMatchKey(identity.name, identity.city)
-        const targets = [idKey, nameKey].filter(Boolean)
+        const targets = [...new Set([`row:${identity.sourceIndex}`, idKey, nameKey].filter(Boolean))]
         for (const key of targets) {
           const bundle = bundles[key] ?? emptyBundle()
           if (item.field) bundle.fields[item.field] = [...(bundle.fields[item.field] ?? []), attached]
@@ -1572,13 +1651,10 @@ export async function parseImportFiles(
     const parts = (file.path || archivePath).split('/').filter(Boolean)
     const rootIndex = parts.findIndex((part) => /^(all_images|images|photos|documents|all_documents|attachments|all_attachments|files)$/i.test(part))
     const tail = rootIndex >= 0 ? parts.slice(rootIndex + 1) : parts
-    let matches: ImportRowIdentity[] = []
-    for (const folder of tail.slice(0, -1)) {
-      matches.push(...rowsForPathPart(folder))
-    }
     const stem = file.name.replace(/\.[a-z0-9]{1,10}$/i, '')
+    let matches = rowsForPathPart([...tail.slice(0, -1), stem].join('_'))
     if (!matches.length) matches = rowsForFileName(stem)
-    const uniqueRows = [...new Map(matches.map((row) => [`${row.id}|${normKey(row.name)}|${normKey(row.city)}`, row])).values()]
+    const uniqueRows = [...new Map(matches.map((row) => [identityKey(row), row])).values()]
     if (uniqueRows.length !== 1) {
       if (rootIndex >= 0 && file.kind === 'photo') unmatchedPaths.add(file.path || archivePath)
       else if (rootIndex >= 0 && file.kind === 'document') unmatchedDocumentPaths.add(file.path || archivePath)
@@ -1586,7 +1662,7 @@ export async function parseImportFiles(
     }
     const identity = uniqueRows[0]
     if (file.kind === 'photo') {
-      const key = identity.id || recordMatchKey(identity.name, identity.city)
+      const key = identityKey(identity)
       const bucket = assets.get(key) ?? { main: [], full: [] }
       const root = parts[rootIndex]?.toLowerCase()
       ;(root === 'all_images' || root === 'photos' ? bucket.full : bucket.main).push(file)
@@ -1605,7 +1681,7 @@ export async function parseImportFiles(
     warnings.push(`${unmatchedDocumentPaths.size} document file(s) were not matched to a company${examples ? ` (${examples}${unmatchedDocumentPaths.size > 3 ? ', …' : ''})` : ''}; check folder names and the name/city/email column mapping.`)
   }
   for (const { identity, file } of documentAssets) {
-    const keys = [identity.id ? `id:${identity.id}` : '', recordMatchKey(identity.name, identity.city)].filter(Boolean)
+    const keys = [...new Set([`row:${identity.sourceIndex}`, identity.id ? `id:${identity.id}` : '', recordMatchKey(identity.name, identity.city)].filter(Boolean))]
     for (const key of keys) {
       const bundle = bundles[key] ?? emptyBundle()
       if (!bundle.documents.some((existing) => existing.src === file.src)) bundle.documents.push(file)
@@ -1630,8 +1706,7 @@ export async function parseImportFiles(
       seen.add(photo.src)
       return true
     })
-    const matched = rowsById.get(companyKey)
-      ?? (companyKey.startsWith('nk:') ? rowsByNameCity.get(companyKey) : undefined)
+    const matched = identityByKey.get(companyKey)
     if (!matched) continue
     const mergeGallery = (key: string) => {
       const bundle = bundles[key] ?? emptyBundle()
@@ -1643,13 +1718,16 @@ export async function parseImportFiles(
       bundle.photos = [...unique.values()]
       bundles[key] = bundle
     }
+    mergeGallery(`row:${matched.sourceIndex}`)
     if (matched.id) mergeGallery(`id:${matched.id}`)
     mergeGallery(recordMatchKey(matched.name, matched.city))
-    photos[companyKey] = [...new Map([...gallery, ...(photos[companyKey] ?? [])].map((photo) => [photo.src, photo])).values()]
+    const photoOwnerKey = matched.id || recordMatchKey(matched.name, matched.city)
+    photos[photoOwnerKey] = [...new Map([...gallery, ...(photos[photoOwnerKey] ?? [])].map((photo) => [photo.src, photo])).values()]
   }
   parsed.files = filesByPath
   parsed.bundles = bundles
   parsed.photos = photos
+  parsed.ambiguousAttachmentPaths = ambiguousAttachmentPaths
   parsed.warnings = warnings
   if (assets.size) parsed.note = [parsed.note, `${assets.size} company image set(s) linked from images/ and All_images/`].filter(Boolean).join(' · ')
   return parsed

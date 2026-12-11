@@ -566,7 +566,7 @@ export function ImportExport() {
       }
       /* Files of this record from the archive: matched by Record ID, else by
          name + city, else by the Attachments / logo cell paths. */
-      const bundle = bundleForRow(source, record)
+      const bundle = bundleForRow(source, record, index)
       let photos = bundle.photos
       const logoFromArchive = bundle.logo
       const documents = bundle.documents.map((d) => ({ ...d, kind: 'document' as const }))

@@ -271,7 +271,35 @@ console.log('\n6. Automatic IP-folder and email attachment discovery')
   })
 }
 
-console.log('\n6a. Selected-field matching scores full identity without dropping shared credentials')
+console.log('\n6a. Duplicate imported identities retain row-specific attachment bundles')
+{
+  const csv = 'Name,City,IP address,Record ID,Attachments\nSame Company,New York,203.0.113.10,duplicate-id,documents/shared.pdf\nSame Company,New York,203.0.113.20,duplicate-id,documents/shared.pdf\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(211).split(',')[1], 'base64')], 'capture-203.0.113.10-scan.png', { type: 'image/png' }), 'images/capture-203.0.113.10-scan.png'),
+    withPath(new File([Buffer.from(png(212).split(',')[1], 'base64')], 'capture-203.0.113.20-scan.png', { type: 'image/png' }), 'images/capture-203.0.113.20-scan.png'),
+    withPath(new File([Buffer.from('%PDF shared attachment')], 'shared.pdf', { type: 'application/pdf' }), 'documents/shared.pdf'),
+  ]
+  const parsed = await parseImportFiles(files, defs, undefined, ['ipAddress'], {
+    Name: 'name', City: 'city', 'IP address': 'ipAddress', 'Record ID': 'id', Attachments: 'attachments',
+  })
+  const rowRecords = parsed.rows.map((row) => ({ id: row['Record ID'], name: row.Name, city: row.City, attachments: row.Attachments }))
+  const first = bundleForRow(parsed, rowRecords[0], 0)
+  const second = bundleForRow(parsed, rowRecords[1], 1)
+  await ok('identical ID and name/city rows remain distinct when matching unique IP folder paths', () => {
+    assert.equal(first.logo?.path, 'Dataset/images/capture-203.0.113.10-scan.png')
+    assert.equal(second.logo?.path, 'Dataset/images/capture-203.0.113.20-scan.png')
+    assert.equal(first.documents.length, 0)
+    assert.equal(second.documents.length, 0)
+    assert.ok(parsed.warnings?.some((warning) => warning.includes('documents/shared.pdf')))
+  })
+}
+
+console.log('\n6b. Selected-field matching scores full identity without dropping shared credentials')
 {
   const sheet = toXlsx([
     ['Company name', 'City', 'IP address', 'Port', 'Username', 'Password'],
@@ -348,12 +376,18 @@ console.log('\n7. Extracted GeoCorp XLSX ZIP folders use the manifest without lo
   const mapping = autoMapColumns(parsed.columns, defs)
   const record: Record<string, string> = {}
   for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
-  const bundle = bundleForRow(parsed, record)
+  const bundle = bundleForRow(parsed, record, 0)
+  const packed = await parseImportFiles([new File([await blob.arrayBuffer()], filename)], defs)
+  const packedMapping = autoMapColumns(packed.columns, defs)
+  const packedRecord = Object.fromEntries(Object.entries(packedMapping).filter(([, target]) => target).map(([column, target]) => [target, packed.rows[0][column] ?? '']))
+  const packedBundle = bundleForRow(packed, packedRecord, 0)
   await ok(`folder picker imports extracted ${filename} XLSX + both image folders`, () => {
     assert.equal(bundle.photos.length, 2)
     assert.ok(bundle.photos.some((photo) => photo.primary))
     assert.ok(bundle.logo?.src.startsWith('data:image/png'))
     assert.equal(parsed.warnings?.length ?? 0, 0)
+    assert.equal(packedBundle.photos.length, 2, 'single-ZIP import keeps row-scoped manifest gallery')
+    assert.ok(packedBundle.logo?.src.startsWith('data:image/png'), 'single-ZIP import keeps row-scoped logo')
   })
 }
 
