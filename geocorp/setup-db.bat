@@ -88,7 +88,7 @@ if exist "node_modules\@prisma\client" (
     echo     Prisma client found in node_modules
 ) else (
     echo     [INFO] Prisma client not found, generating...
-    call npx prisma7 generate
+    call npx @prisma/prisma7 generate
     if %errorLevel% neq 0 (
         echo     [ERROR] Failed to generate Prisma client
         goto :end
@@ -101,8 +101,8 @@ echo.
 REM Run migrations
 echo [4/4] Running database migrations...
 
-echo     Running: npx prisma7 migrate dev
-call npx prisma7 migrate dev
+echo     Running: npx @prisma/prisma7 migrate dev
+call npx @prisma/prisma7 migrate dev
 
 if %errorLevel% equ 0 (
     echo.

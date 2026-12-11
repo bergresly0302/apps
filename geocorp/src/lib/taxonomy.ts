@@ -85,10 +85,8 @@ export const DEFAULT_TYPE_OPTIONS: string[] = ['Customer', 'Partner', 'Supplier'
 export const IMPORT_STATUS_MAP: Record<string, string> = {
   // Open → Active  (spec §4.5)
   open:     'active',
-  'open':   'active',
   // Closed → Inactive  (spec §4.5)
   closed:   'inactive',
-  'closed': 'inactive',
   // Direct status labels → ids
   active:   'active',
   'under review': 'pending',

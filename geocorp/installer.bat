@@ -9,6 +9,10 @@ echo   GeoCorp GIS - Installer
 echo ============================================
 echo.
 
+REM Get the directory where this script is located
+set "SCRIPT_DIR=%~dp0"
+cd /d "%SCRIPT_DIR%"
+
 REM Check if running as administrator
 net session >nul 2>&1
 if %errorLevel% == 0 (
@@ -33,19 +37,20 @@ if %errorLevel% neq 0 (
     set NODE_URL=https://nodejs.org/dist/v20.18.1/node-v20.18.1-x64.msi
     set NODE_INSTALLER=node-installer.msi
     
-    powershell -Command "Invoke-WebRequest -Uri '%NODE_URL%' -OutFile '%NODE_INSTALLER%' -UseBasicParsing"
+    powershell -Command "Invoke-WebRequest -Uri '%NODE_URL%' -OutFile '%SCRIPT_DIR%%NODE_INSTALLER%' -UseBasicParsing"
     
-    if exist "%NODE_INSTALLER%" (
+    if exist "%SCRIPT_DIR%%NODE_INSTALLER%" (
         echo     Installing Node.js...
-        start /wait msiexec /i "%NODE_INSTALLER%" /quiet /log node-install.log
-        del "%NODE_INSTALLER%"
+        start /wait msiexec /i "%SCRIPT_DIR%%NODE_INSTALLER%" /quiet /log "%SCRIPT_DIR%node-install.log"
+        del "%SCRIPT_DIR%%NODE_INSTALLER%"
         echo     Node.js installed successfully
+        goto :reload
     ) else (
         echo     [ERROR] Failed to download Node.js installer
         goto :error
     )
 ) else (
-    echo     Node.js is already installed: %PROCESSOR_ARCHITECTURE%
+    echo     Node.js is already installed
     node --version
 )
 
@@ -61,7 +66,7 @@ if %errorLevel% neq 0 (
     echo     Git not found. This is optional but recommended.
     echo     Skipping Git installation...
 ) else (
-    echo     Git is installed: 
+    echo     Git is installed
     git --version
 )
 
@@ -72,12 +77,19 @@ REM Step 3: Install Frontend Dependencies
 REM ============================================================
 echo [3/6] Installing frontend dependencies...
 
-cd /d "%~dp0geocorp"
+set "FRONTEND_DIR=%SCRIPT_DIR%geocorp"
+
+if not exist "%FRONTEND_DIR%" (
+    echo     [ERROR] Frontend directory not found: %FRONTEND_DIR%
+    goto :error
+)
+
+cd /d "%FRONTEND_DIR%"
 
 if exist "node_modules" (
     echo     Frontend node_modules already exists, skipping...
 ) else (
-    echo     Running: npm install
+    echo     Running: npm install --legacy-peer-deps
     call npm install --legacy-peer-deps
     
     if %errorLevel% neq 0 (
@@ -94,7 +106,14 @@ REM Step 4: Install Backend Dependencies
 REM ============================================================
 echo [4/6] Installing backend dependencies...
 
-cd /d "%~dp0geocorp\backend"
+set "BACKEND_DIR=%SCRIPT_DIR%geocorp\backend"
+
+if not exist "%BACKEND_DIR%" (
+    echo     [ERROR] Backend directory not found: %BACKEND_DIR%
+    goto :error
+)
+
+cd /d "%BACKEND_DIR%"
 
 if exist "node_modules" (
     echo     Backend node_modules already exists, skipping...
@@ -104,7 +123,6 @@ if exist "node_modules" (
     
     if %errorLevel% neq 0 (
         echo     [WARNING] Backend npm install had errors
-        echo     You may need to run: npm install --legacy-peer-deps
     ) else (
         echo     Backend dependencies installed successfully
     )
@@ -117,10 +135,10 @@ REM Step 5: Generate Prisma Client
 REM ============================================================
 echo [5/6] Generating Prisma client...
 
-cd /d "%~dp0geocorp\backend"
+cd /d "%BACKEND_DIR%"
 
-echo     Running: npx prisma7 generate
-call npx prisma7 generate
+echo     Running: npx @prisma/prisma7 generate
+call npx @prisma/prisma7 generate
 
 if %errorLevel% neq 0 (
     echo     [INFO] Prisma generation may require DATABASE_URL in .env
@@ -145,7 +163,7 @@ REM Step 6: Create Run Scripts
 REM ============================================================
 echo [6/6] Creating run scripts...
 
-cd /d "%~dp0"
+cd /d "%SCRIPT_DIR%"
 
 if not exist "run.bat" (
     echo     Creating run.bat...
@@ -157,41 +175,70 @@ if not exist "run.bat" (
         echo.
         echo echo ============================================
         echo echo   GeoCorp GIS - Launcher
-        echo echo ============================================
-        echo echo.
+        echo ============================================"\
+        echo.
         echo echo Choose an option:
-        echo echo   [1] Start Frontend (Vite)
-        echo echo   [2] Start Backend (NestJS)
+        echo echo   [1] Start Frontend (Vite) only
+        echo echo   [2] Start Backend (NestJS) only
         echo echo   [3] Start Both (Frontend + Backend)
-        echo echo   [4] Exit
+        echo echo   [4] Open Frontend in Browser
+        echo echo   [5] Open Backend API Docs
+        echo echo   [6] Exit
         echo echo.
-        echo choice /C 1234 /M "Select option:"
-        echo if errorLevel 4 goto :end
+        echo choice /C 123456 /M "Select option (default: 3)"
+        echo if errorLevel 6 goto :end
+        echo if errorLevel 5 goto :apidocs
+        echo if errorLevel 4 goto :browser
         echo if errorLevel 3 goto :both
         echo if errorLevel 2 goto :backend
+        echo if errorLevel 1 goto :frontend
         echo.
         echo :frontend
-        echo 	cd /d "%%~dp0geocorp"
+        echo 	cd /d "%SCRIPT_DIR%geocorp"
         echo 	call npm run dev
         echo 	goto :end
         echo.
         echo :backend
-        echo 	cd /d "%%~dp0geocorp\backend"
+        echo 	cd /d "%SCRIPT_DIR%geocorp\backend"
         echo 	call npm run start:dev
         echo 	goto :end
         echo.
         echo :both
-        echo 	echo Starting both frontend and backend...
         echo 	echo.
-        echo 	echo Frontend will open at: http://localhost:5173
-        echo 	echo Backend will start at: http://localhost:4000
+        echo 	echo Starting BOTH Frontend and Backend...
         echo 	echo.
-        echo 	start "" cmd /k "cd /d \"%%~dp0geocorp\" && npm run dev"
-        echo 	cd /d "%%~dp0geocorp\backend"
+        echo 	echo Frontend: http://localhost:5173
+        echo 	echo Backend:  http://localhost:4000
+        echo 	echo API Docs: http://localhost:4000/api/docs
+        echo 	echo.
+        echo 	echo Press Ctrl+C to stop each server individually.
+        echo 	echo.
+        echo 	start "GeoCorp Frontend" cmd /k "cd /d "%SCRIPT_DIR%geocorp" && npm run dev"
+        echo 	cd /d "%SCRIPT_DIR%geocorp\backend"
         echo 	call npm run start:dev
         echo 	goto :end
         echo.
+        echo :browser
+        echo 	echo.
+        echo 	echo Opening Frontend in default browser...
+        echo 	start http://localhost:5173
+        echo 	echo.
+        echo 	echo If the frontend is not running, start it first with option [1]
+        echo 	pause
+        echo 	goto :end
+        echo.
+        echo :apidocs
+        echo 	echo.
+        echo 	echo Opening Backend API Documentation...
+        echo 	start http://localhost:4000/api/docs
+        echo 	echo.
+        echo 	echo If the backend is not running, start it first with option [2]
+        echo 	pause
+        echo 	goto :end
+        echo.
         echo :end
+        echo 	echo.
+        echo 	echo Thank you for using GeoCorp GIS!
         echo 	echo.
         echo 	pause
     ) > run.bat

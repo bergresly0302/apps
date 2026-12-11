@@ -622,7 +622,7 @@ export async function buildPptx(
     )
 
     // ---- Logo image (left side) ----
-    if (hasImage): {
+    if (hasImage) {
       slideIndex // already incremented
       const imgIndex = slideIndex
       const cx = 1800000
