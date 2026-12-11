@@ -9,8 +9,27 @@ echo   GeoCorp GIS - Database Setup
 echo ============================================
 echo.
 
-REM Check if we're in the right directory
-cd /d "%~dp0geocorp\backend"
+REM Detect project structure
+set "SCRIPT_DIR=%~dp0"
+cd /d "%SCRIPT_DIR%"
+
+if exist "%SCRIPT_DIR%geocorp" (
+    REM Script is in parent folder
+    set "BACKEND_DIR=%SCRIPT_DIR%geocorp\backend"
+) else if exist "%SCRIPT_DIR%package.json" (
+    REM Script is inside geocorp folder
+    set "BACKEND_DIR=%SCRIPT_DIR%backend"
+) else (
+    echo [ERROR] Could not find backend directory
+    echo Please run this script from the project root or geocorp folder
+    pause
+    exit /b 1
+)
+
+echo [*] Backend directory: %BACKEND_DIR%
+echo.
+
+cd /d "%BACKEND_DIR%"
 
 echo [1/4] Checking PostgreSQL connection...
 
@@ -86,6 +105,8 @@ echo [3/4] Checking Prisma client...
 
 if exist "node_modules\@prisma\client" (
     echo     Prisma client found in node_modules
+) else if exist "node_modules\.prisma\client" (
+    echo     Prisma client found in node_modules/.prisma
 ) else (
     echo     [INFO] Prisma client not found, generating...
     call npx @prisma/prisma7 generate
@@ -121,7 +142,7 @@ if %errorLevel% equ 0 (
     echo   1. Make sure PostgreSQL is running
     echo   2. Check DATABASE_URL in .env file
     echo   3. Ensure database user has proper permissions
-    echo   4. Try: npx prisma7 db push (for development)
+    echo   4. Try: npx @prisma/prisma7 db push (for development)
     echo.
 )
 

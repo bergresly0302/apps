@@ -9,6 +9,29 @@ echo   GeoCorp GIS - Launcher
 echo ============================================
 echo.
 
+REM Detect project structure
+set "SCRIPT_DIR=%~dp0"
+cd /d "%SCRIPT_DIR%"
+
+if exist "%SCRIPT_DIR%geocorp" (
+    REM Script is in parent folder
+    set "FRONTEND_DIR=%SCRIPT_DIR%geocorp"
+    set "BACKEND_DIR=%SCRIPT_DIR%geocorp\backend"
+) else if exist "%SCRIPT_DIR%package.json" (
+    REM Script is inside geocorp folder
+    set "FRONTEND_DIR=%SCRIPT_DIR%"
+    set "BACKEND_DIR=%SCRIPT_DIR%backend"
+) else (
+    echo [ERROR] Could not find project directories
+    echo Please run this script from the project root or geocorp folder
+    pause
+    exit /b 1
+)
+
+echo [*] Frontend directory: %FRONTEND_DIR%
+echo [*] Backend directory: %BACKEND_DIR%
+echo.
+
 echo Choose an option:
 echo   [1] Start Frontend (Vite) only
 echo   [2] Start Backend (NestJS) only
@@ -32,7 +55,7 @@ echo.
 echo Starting Frontend (Vite Development Server)...
 echo Frontend will be available at: http://localhost:5173
 echo.
-cd /d "%~dp0geocorp"
+cd /d "%FRONTEND_DIR%"
 call npm run dev
 goto :end
 
@@ -42,7 +65,7 @@ echo Starting Backend (NestJS Development Server)...
 echo Backend will be available at: http://localhost:4000
 echo API Docs at: http://localhost:4000/api/docs
 echo.
-cd /d "%~dp0geocorp\backend"
+cd /d "%BACKEND_DIR%"
 call npm run start:dev
 goto :end
 
@@ -58,10 +81,10 @@ echo Press Ctrl+C to stop each server individually.
 echo.
 
 REM Start frontend in a new window
-start "GeoCorp Frontend" cmd /k "cd /d \"%~dp0geocorp\" && npm run dev"
+start "GeoCorp Frontend" cmd /k "cd /d "%FRONTEND_DIR%" && npm run dev"
 
 REM Start backend in current window
-cd /d "%~dp0geocorp\backend"
+cd /d "%BACKEND_DIR%"
 call npm run start:dev
 goto :end
 

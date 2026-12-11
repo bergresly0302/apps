@@ -13,6 +13,31 @@ REM Get the directory where this script is located
 set "SCRIPT_DIR=%~dp0"
 cd /d "%SCRIPT_DIR%"
 
+REM Detect if we're inside geocorp folder or in parent
+if exist "%SCRIPT_DIR%geocorp" (
+    REM Script is in parent folder (e.g., C:\GeoCorp-GIS\installer.bat)
+    set "BASE_DIR=%SCRIPT_DIR%"
+    set "FRONTEND_DIR=%SCRIPT_DIR%geocorp"
+    set "BACKEND_DIR=%SCRIPT_DIR%geocorp\backend"
+) else if exist "%SCRIPT_DIR%package.json" (
+    REM Script is inside geocorp folder (e.g., C:\GeoCorp-GIS\geocorp\installer.bat)
+    set "BASE_DIR=%SCRIPT_DIR%"
+    for %%i in ("%SCRIPT_DIR%\.") do set "FRONTEND_DIR=%%~fi"
+    set "BACKEND_DIR=%SCRIPT_DIR%backend"
+) else (
+    echo [ERROR] Could not determine project directory
+    echo Expected either:
+    echo   - installer.bat in project root (next to geocorp folder)
+    echo   - installer.bat inside geocorp folder
+    pause
+    exit /b 1
+)
+
+echo [*] Project directory: %BASE_DIR%
+echo [*] Frontend: %FRONTEND_DIR%
+echo [*] Backend: %BACKEND_DIR%
+echo.
+
 REM Check if running as administrator
 net session >nul 2>&1
 if %errorLevel% == 0 (
@@ -37,12 +62,12 @@ if %errorLevel% neq 0 (
     set NODE_URL=https://nodejs.org/dist/v20.18.1/node-v20.18.1-x64.msi
     set NODE_INSTALLER=node-installer.msi
     
-    powershell -Command "Invoke-WebRequest -Uri '%NODE_URL%' -OutFile '%SCRIPT_DIR%%NODE_INSTALLER%' -UseBasicParsing"
+    powershell -Command "Invoke-WebRequest -Uri '%NODE_URL%' -OutFile '%BASE_DIR%%NODE_INSTALLER%' -UseBasicParsing"
     
-    if exist "%SCRIPT_DIR%%NODE_INSTALLER%" (
+    if exist "%BASE_DIR%%NODE_INSTALLER%" (
         echo     Installing Node.js...
-        start /wait msiexec /i "%SCRIPT_DIR%%NODE_INSTALLER%" /quiet /log "%SCRIPT_DIR%node-install.log"
-        del "%SCRIPT_DIR%%NODE_INSTALLER%"
+        start /wait msiexec /i "%BASE_DIR%%NODE_INSTALLER%" /quiet /log "%BASE_DIR%node-install.log"
+        del "%BASE_DIR%%NODE_INSTALLER%"
         echo     Node.js installed successfully
         goto :reload
     ) else (
@@ -77,8 +102,6 @@ REM Step 3: Install Frontend Dependencies
 REM ============================================================
 echo [3/6] Installing frontend dependencies...
 
-set "FRONTEND_DIR=%SCRIPT_DIR%geocorp"
-
 if not exist "%FRONTEND_DIR%" (
     echo     [ERROR] Frontend directory not found: %FRONTEND_DIR%
     goto :error
@@ -105,8 +128,6 @@ REM ============================================================
 REM Step 4: Install Backend Dependencies
 REM ============================================================
 echo [4/6] Installing backend dependencies...
-
-set "BACKEND_DIR=%SCRIPT_DIR%geocorp\backend"
 
 if not exist "%BACKEND_DIR%" (
     echo     [ERROR] Backend directory not found: %BACKEND_DIR%
@@ -163,10 +184,10 @@ REM Step 6: Create Run Scripts
 REM ============================================================
 echo [6/6] Creating run scripts...
 
-cd /d "%SCRIPT_DIR%"
+cd /d "%BASE_DIR%"
 
 if not exist "run.bat" (
-    echo     Creating run.bat...
+    echo     Creating run.bat in %BASE_DIR%...
     (
         echo @echo off
         echo REM ============================================================
@@ -194,12 +215,12 @@ if not exist "run.bat" (
         echo if errorLevel 1 goto :frontend
         echo.
         echo :frontend
-        echo 	cd /d "%SCRIPT_DIR%geocorp"
+        echo 	cd /d "%FRONTEND_DIR%"
         echo 	call npm run dev
         echo 	goto :end
         echo.
         echo :backend
-        echo 	cd /d "%SCRIPT_DIR%geocorp\backend"
+        echo 	cd /d "%BACKEND_DIR%"
         echo 	call npm run start:dev
         echo 	goto :end
         echo.
@@ -213,8 +234,8 @@ if not exist "run.bat" (
         echo 	echo.
         echo 	echo Press Ctrl+C to stop each server individually.
         echo 	echo.
-        echo 	start "GeoCorp Frontend" cmd /k "cd /d "%SCRIPT_DIR%geocorp" && npm run dev"
-        echo 	cd /d "%SCRIPT_DIR%geocorp\backend"
+        echo 	start "GeoCorp Frontend" cmd /k "cd /d "%FRONTEND_DIR%" && npm run dev"
+        echo 	cd /d "%BACKEND_DIR%"
         echo 	call npm run start:dev
         echo 	goto :end
         echo.
