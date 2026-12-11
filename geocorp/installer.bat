@@ -109,6 +109,13 @@ if not exist "%FRONTEND_DIR%" (
 
 cd /d "%FRONTEND_DIR%"
 
+echo     Current directory: %CD%
+echo     Checking for package.json...
+if not exist "package.json" (
+    echo     [ERROR] package.json not found!
+    goto :error
+)
+
 if exist "node_modules" (
     echo     Frontend node_modules already exists, skipping...
 ) else (
@@ -117,6 +124,8 @@ if exist "node_modules" (
     
     if %errorLevel% neq 0 (
         echo     [WARNING] Frontend npm install had errors
+        echo     You may need to run this manually:
+        echo     cd geocorp && npm install --legacy-peer-deps
     ) else (
         echo     Frontend dependencies installed successfully
     )
@@ -136,6 +145,13 @@ if not exist "%BACKEND_DIR%" (
 
 cd /d "%BACKEND_DIR%"
 
+echo     Current directory: %CD%
+echo     Checking for package.json...
+if not exist "package.json" (
+    echo     [ERROR] package.json not found!
+    goto :error
+)
+
 if exist "node_modules" (
     echo     Backend node_modules already exists, skipping...
 ) else (
@@ -144,6 +160,8 @@ if exist "node_modules" (
     
     if %errorLevel% neq 0 (
         echo     [WARNING] Backend npm install had errors
+        echo     You may need to run this manually:
+        echo     cd geocorp\backend && npm install --legacy-peer-deps --ignore-scripts
     ) else (
         echo     Backend dependencies installed successfully
     )
@@ -285,7 +303,7 @@ echo   Installation Complete!
 echo ============================================
 echo.
 echo Next steps:
-echo   1. Edit backend\.env file with your DATABASE_URL
+echo   1. Edit backend\.env file with your DATABASE_URL (if needed)
 echo   2. Run: run.bat to start the application
 echo   3. Or run these commands manually:
 echo      - Frontend: cd geocorp && npm run dev

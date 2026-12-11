@@ -110,20 +110,22 @@ if exist "node_modules\@prisma\client" (
 ) else (
     echo     [INFO] Prisma client not found, generating...
     echo     Current directory: %CD%
-    echo     Checking for schema...
+    
     if exist "prisma\schema.prisma" (
         echo     Schema file found: prisma\schema.prisma
     ) else (
         echo     [ERROR] Schema file not found!
         goto :end
     )
+    
     echo     Running: npx @prisma/prisma7 generate --schema prisma/schema.prisma
     call npx @prisma/prisma7 generate --schema prisma/schema.prisma
     if %errorLevel% neq 0 (
-        echo     [ERROR] Failed to generate Prisma client
-        goto :end
+        echo     [WARNING] Prisma generate failed, continuing anyway...
+        echo     You can try: npx @prisma/prisma7 generate --schema prisma/schema.prisma
+    ) else (
+        echo     Prisma client generated
     )
-    echo     Prisma client generated
 )
 
 echo.
@@ -149,10 +151,13 @@ if %errorLevel% equ 0 (
     echo [ERROR] Migration failed
     echo.
     echo Possible solutions:
-    echo   1. Make sure PostgreSQL is running
+    echo   1. Make sure PostgreSQL is running on localhost:5432
     echo   2. Check DATABASE_URL in .env file
     echo   3. Ensure database user has proper permissions
     echo   4. Try: npx @prisma/prisma7 db push --schema prisma/schema.prisma (for development)
+    echo   5. Run setup manually:
+    echo      cd geocorp\backend
+    echo      npx @prisma/prisma7 migrate dev --schema prisma/schema.prisma
     echo.
 )
 

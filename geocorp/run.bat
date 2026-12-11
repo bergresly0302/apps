@@ -58,14 +58,24 @@ echo.
 
 REM Check if node_modules exists, install if not
 if not exist "%FRONTEND_DIR%\node_modules" (
-    echo     Installing frontend dependencies...
+    echo     [INFO] Installing frontend dependencies...
+    echo     Current directory: %FRONTEND_DIR%
     cd /d "%FRONTEND_DIR%"
-    call npm install --legacy-peer-deps
-    if %errorLevel% neq 0 (
-        echo     [ERROR] Failed to install frontend dependencies
+    
+    if not exist "package.json" (
+        echo     [ERROR] package.json not found!
         pause
         exit /b 1
     )
+    
+    call npm install --legacy-peer-deps
+    if %errorLevel% neq 0 (
+        echo     [ERROR] Failed to install frontend dependencies
+        echo     Try running: cd geocorp && npm install --legacy-peer-deps
+        pause
+        exit /b 1
+    )
+    echo     Frontend dependencies installed
 )
 
 cd /d "%FRONTEND_DIR%"
@@ -81,14 +91,24 @@ echo.
 
 REM Check if node_modules exists, install if not
 if not exist "%BACKEND_DIR%\node_modules" (
-    echo     Installing backend dependencies...
+    echo     [INFO] Installing backend dependencies...
+    echo     Current directory: %BACKEND_DIR%
     cd /d "%BACKEND_DIR%"
-    call npm install --legacy-peer-deps --ignore-scripts
-    if %errorLevel% neq 0 (
-        echo     [ERROR] Failed to install backend dependencies
+    
+    if not exist "package.json" (
+        echo     [ERROR] package.json not found!
         pause
         exit /b 1
     )
+    
+    call npm install --legacy-peer-deps --ignore-scripts
+    if %errorLevel% neq 0 (
+        echo     [ERROR] Failed to install backend dependencies
+        echo     Try running: cd geocorp\backend && npm install --legacy-peer-deps --ignore-scripts
+        pause
+        exit /b 1
+    )
+    echo     Backend dependencies installed
 )
 
 REM Check if package.json exists
