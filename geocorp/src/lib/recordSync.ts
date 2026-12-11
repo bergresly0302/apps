@@ -325,7 +325,7 @@ export function relabel(list: Company[]): Company[] {
 export type PushResultRow = { id: string; status: string; record: Company | null; deleted: boolean; writeRev: number; conflicts: SyncConflict[] }
 export type PushOutcome =
   | { ok: true; sent: number; results: PushResultRow[]; rev: number }
-  | { ok: false; error: string; status?: number; offline?: boolean }
+  | { ok: false; error: string; status?: number; offline?: boolean; sent?: number; results?: PushResultRow[]; rev?: number }
 
 const buildChanges = (companies: Company[]) => {
   const byId = new Map(companies.map((c) => [c.id, c]))
@@ -342,39 +342,77 @@ const buildChanges = (companies: Company[]) => {
   return { changes, snapshot }
 }
 
-/** Send every queued edit. Clears exactly what was sent (later edits stay queued). */
+/** Send queued edits in bounded requests to keep large imports and syncs responsive. */
 export async function pushQueued(companies: Company[], actor: string): Promise<PushOutcome> {
   const { changes, snapshot } = buildChanges(companies)
   if (!changes.length) return { ok: true, sent: 0, results: [], rev: getSyncRev() }
-  let res: Response
-  try {
-    res = await fetch('/api/sync', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...sessionHeaders() },
-      body: JSON.stringify({ device: deviceId(), actor, changes }),
-    })
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e), offline: true }
+  const allResults: PushResultRow[] = []
+  let rev = getSyncRev()
+  let sentCount = 0
+  const maxRecords = 50
+  const maxPayloadBytes = 4 * 1024 * 1024
+  const batches: Record<string, unknown>[][] = []
+  let batch: Record<string, unknown>[] = []
+  let batchBytes = 0
+  for (const change of changes) {
+    const bytes = new TextEncoder().encode(JSON.stringify(change)).byteLength
+    if (batch.length && (batch.length >= maxRecords || batchBytes + bytes > maxPayloadBytes)) {
+      batches.push(batch)
+      batch = []
+      batchBytes = 0
+    }
+    batch.push(change)
+    batchBytes += bytes
   }
-  const body = (await res.json().catch(() => null)) as { ok?: boolean; rev?: number; results?: PushResultRow[]; error?: string } | null
-  if (!res.ok || !body?.ok || !Array.isArray(body.results)) {
-    return { ok: false, status: res.status, error: body?.error ?? (res.status === 507 ? 'The server disk is full' : `HTTP ${res.status}`) }
+  if (batch.length) batches.push(batch)
+
+  const clearCommitted = (committed: Record<string, unknown>[]) => {
+    /* Clear only fields included in this confirmed batch; edits made in flight
+       keep their newer stamps and remain queued for the next request. */
+    for (const change of committed) {
+      const id = String(change.id)
+      const sent = snapshot[id]
+      const now = dirty[id]
+      if (!sent || !now) continue
+      if (sent.deleted) { if (now.deleted) delete dirty[id]; continue }
+      for (const [field, stamp] of Object.entries(sent.fields)) {
+        if ((change.changed as string[] | undefined)?.includes(field) && now.fields[field] === stamp) delete now.fields[field]
+      }
+      if (!Object.keys(now.fields).length && !now.deleted) delete dirty[id]
+      else now.created = false
+    }
+    saveDirty()
   }
-  /* Clear what was sent — but keep fields edited again while the request was in flight. */
-  for (const [id, sent] of Object.entries(snapshot)) {
-    const now = dirty[id]
-    if (!now) continue
-    if (sent.deleted) { if (now.deleted) delete dirty[id]; continue }
-    for (const [field, s] of Object.entries(sent.fields)) if (now.fields[field] === s) delete now.fields[field]
-    if (!Object.keys(now.fields).length && !now.deleted) delete dirty[id]
-    else now.created = false
+
+  for (const changesBatch of batches) {
+    let res: Response
+    try {
+      res = await fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...sessionHeaders() },
+        body: JSON.stringify({ device: deviceId(), actor, changes: changesBatch }),
+      })
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e)
+      return { ok: false, error, offline: true, sent: sentCount, results: allResults, rev }
+    }
+    const body = (await res.json().catch(() => null)) as { ok?: boolean; rev?: number; results?: PushResultRow[]; error?: string } | null
+    if (!res.ok || !body?.ok || !Array.isArray(body.results)) {
+      return {
+        ok: false, status: res.status, sent: sentCount, results: allResults, rev,
+        error: body?.error ?? (res.status === 507 ? 'The server disk is full' : `HTTP ${res.status}`),
+      }
+    }
+    clearCommitted(changesBatch)
+    sentCount += changesBatch.length
+    allResults.push(...body.results)
+    rev = body.rev ?? rev
+    const newConflicts = body.results.flatMap((r) => r.conflicts ?? [])
+    if (newConflicts.length) { applyServerConflicts(newConflicts); note({ kind: 'conflict', count: newConflicts.length }) }
+    note({ kind: 'sent', count: changesBatch.length })
+    setStatus({ lastSentAt: new Date().toISOString() })
   }
-  saveDirty()
-  const newConflicts = body.results.flatMap((r) => r.conflicts ?? [])
-  if (newConflicts.length) { applyServerConflicts(newConflicts); note({ kind: 'conflict', count: newConflicts.length }) }
-  note({ kind: 'sent', count: changes.length })
-  setStatus({ lastSentAt: new Date().toISOString() })
-  return { ok: true, sent: changes.length, results: body.results, rev: body.rev ?? getSyncRev() }
+  return { ok: true, sent: sentCount, results: allResults, rev }
 }
 
 /** Last-chance send while the page is closing (the queue stays; a repeat is harmless). */

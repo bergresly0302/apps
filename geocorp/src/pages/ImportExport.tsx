@@ -35,7 +35,7 @@ import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
 import { statusChoices, selectOptionsFor, readField, optionPairs, fieldOptionLabel } from '../lib/customFields'
 
-type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
+type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'committing' | 'done'
 
 const ZIP_PARTS_KEY = 'geocorp.zipParts.v1'
 
@@ -482,23 +482,49 @@ export function ImportExport() {
     return lat === null || lng === null || Math.abs(lat) > 90 || Math.abs(lng) > 180
   }).length
 
-  const runValidation = () => {
+  const runValidation = async () => {
     setStage('validating')
     setProgress(0)
-    const timer = window.setInterval(() => {
-      setProgress((p) => {
-        if (p >= 100) {
-          window.clearInterval(timer)
-          setStage('review')
-          return 100
+    /* Validation is already derived for the review table; walk the same
+       imported records in yielding batches so large imports don't monopolize
+       the main thread or use a cosmetic fixed-duration progress timer. */
+    const total = Math.max(1, mapped.length)
+    const batchSize = 250
+    let validCount = 0
+    let skippedCount = 0
+    let unlocatedCount = 0
+    for (let start = 0; start < mapped.length; start += batchSize) {
+      const end = Math.min(mapped.length, start + batchSize)
+      for (let index = start; index < end; index++) {
+        const { record, index: rowIndex } = mapped[index]
+        const blocked = blockedRows.has(rowIndex)
+        if (blocked) skippedCount++
+        else {
+          validCount++
+          const lat = toNumberLoose(record.lat)
+          const lng = toNumberLoose(record.lng)
+          if (lat === null || lng === null || Math.abs(lat) > 90 || Math.abs(lng) > 180) unlocatedCount++
         }
-        return p + 14
-      })
-    }, 80)
+      }
+      setProgress(Math.round((end / total) * 100))
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+    }
+    /* The review list is driven by the same rules. Keep this consistency check
+       so an import never proceeds on stale or incomplete validation results. */
+    if (validCount !== validRows.length || skippedCount !== skipped || unlocatedCount !== unlocated) {
+      toast(t('io.validationChanged', 'The import changed while validation was running. Please validate again.'), 'warning')
+      setProgress(0)
+      setStage('mapping')
+      return
+    }
+    setProgress(100)
+    setStage('review')
   }
 
   const [safetyBusy, setSafetyBusy] = useState(false)
   const commit = async () => {
+    setStage('committing')
+    setProgress(0)
     /* Snapshot first: a failure mid-loop must leave the registry exactly as it
        was, not half-applied. `restoreCompanies` reverts via a single state set. */
     const snapshot = companies
@@ -517,7 +543,8 @@ export function ImportExport() {
     })))
     const companyById = new Map(companies.map((company) => [company.id, company]))
     const companyByNameCity = new Map(companies.map((company) => [`${normKey(company.name)}|${normKey(company.city)}`, company]))
-    for (const { record, index } of validRows) {
+    for (let rowPosition = 0; rowPosition < validRows.length; rowPosition++) {
+      const { record, index } = validRows[rowPosition]
       const refId = (record.id ?? '').trim()
       const existing = (refId ? companyById.get(refId) : undefined)
         ?? companyByNameCity.get(`${normKey(record.name ?? '')}|${normKey(record.city ?? '')}`)
@@ -687,7 +714,12 @@ export function ImportExport() {
         newRecords.push({ ...payload, photos })
         created += 1
       }
+      if ((rowPosition + 1) % 100 === 0 || rowPosition + 1 === validRows.length) {
+        setProgress(Math.round(((rowPosition + 1) / Math.max(1, validRows.length)) * 100))
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+      }
     }
+    setProgress(100)
     updateCompanies(updates)
     createCompanies(newRecords)
     } catch {
@@ -934,11 +966,13 @@ export function ImportExport() {
               </Card>
             )}
 
-            {stage === 'validating' && (
-              <Card title={t('io.step3validate')}>
+            {(stage === 'validating' || stage === 'committing') && (
+              <Card title={stage === 'committing' ? t('io.committing', 'Saving imported companies…') : t('io.step3validate')}>
                 <div className="stack-3">
                   <div className="row-between">
-                    <span className="t-xs t-subtle">{t('io.checkingRows', 'Checking {n} rows against the form definition…').replace('{n}', String(mapped.length))}</span>
+                    <span className="t-xs t-subtle">{stage === 'committing'
+                      ? t('io.savingRows', 'Preparing {n} confirmed database updates…').replace('{n}', String(validRows.length))
+                      : t('io.checkingRows', 'Checking {n} rows against the form definition…').replace('{n}', String(mapped.length))}</span>
                     <span className="t-xs t-num">{progress}%</span>
                   </div>
                   <div className="form-progress"><span style={{ width: `${progress}%` }} /></div>

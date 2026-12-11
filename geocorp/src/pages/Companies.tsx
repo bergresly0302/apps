@@ -218,11 +218,20 @@ export function Companies() {
   useEffect(() => {
     try { localStorage.setItem(VIEW_KEY, view) } catch { /* private mode */ }
   }, [view])
+  const configuredFields = useMemo(() => EXPORT_FIELDS.filter((field) => {
+    const definition = fieldDefs.find((item) => item.key === field.key)
+    return Boolean(definition && !definition.hidden && (!definition.private || field.key === 'password'))
+  }), [fieldDefs])
+  const configuredKeys = useMemo(() => new Set(configuredFields.map((field) => field.key)), [configuredFields])
+  const availableColumns = useMemo(() => ALL_COLUMNS.filter((key) =>
+    key === 'location' ? configuredKeys.has('city') : configuredKeys.has(key),
+  ), [configuredKeys])
   const visibleSet = useMemo(() => new Set(visibleColumns), [visibleColumns])
-  /* Render in catalogue order regardless of the order the user toggled them in. */
-  const orderedColumns = useMemo(() => ALL_COLUMNS.filter((k) => visibleSet.has(k)), [visibleSet])
+  /* Render only fields currently added to the form; keep the user's choices
+     while preventing hidden/unconfigured data from leaking into the registry. */
+  const orderedColumns = useMemo(() => availableColumns.filter((k) => visibleSet.has(k)), [availableColumns, visibleSet])
   const toggleColumn = (key: ColumnKey) =>
-    setVisibleColumns((prev) => ALL_COLUMNS.filter((k) => {
+    setVisibleColumns((prev) => availableColumns.filter((k) => {
       const has = prev.includes(k)
       return k === key ? !has : has
     }))
@@ -232,7 +241,7 @@ export function Companies() {
       const next = new Set(prev)
       if (hasAll) keys.forEach((k) => next.delete(k))
       else keys.forEach((k) => next.add(k))
-      return ALL_COLUMNS.filter((k) => next.has(k))
+      return availableColumns.filter((k) => next.has(k))
     })
   const columnOn = (key: ColumnKey) => visibleSet.has(key)
   const colLabel = (key: ColumnKey) => columnLabel(t as (k: string, f?: string) => string, key)
@@ -474,7 +483,7 @@ export function Companies() {
               <button className="btn btn--secondary btn--sm" type="button" {...p} title={t('list.columns', 'Company columns')}>
                 <Icon name="list" size={14} />
                 {t('list.columns', 'Company columns')}
-                <span className="t-num t-2xs t-subtle">{orderedColumns.length}/{ALL_COLUMNS.length}</span>
+                <span className="t-num t-2xs t-subtle">{orderedColumns.length}/{availableColumns.length}</span>
               </button>
             )}
           >
@@ -483,22 +492,24 @@ export function Companies() {
                 <div className="menu__label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--sp-3)' }}>
                   <span>{t('list.columns', 'Company columns')}</span>
                   <span className="row gap-2">
-                    <button type="button" className="export-fields__all" onClick={() => setVisibleColumns([...ALL_COLUMNS])}>{t('io.groupAll', 'All')}</button>
+                    <button type="button" className="export-fields__all" onClick={() => setVisibleColumns([...availableColumns])}>{t('io.groupAll', 'All')}</button>
                     <button type="button" className="export-fields__all" onClick={() => setVisibleColumns([])}>{t('io.groupNone', 'None')}</button>
                   </span>
                 </div>
                 <div className="columns-menu">
                   {COLUMN_GROUPS.map((group) => {
-                    const allOn = group.keys.every((k) => columnOn(k))
+                    const keys = group.keys.filter((key) => availableColumns.includes(key))
+                    if (!keys.length) return null
+                    const allOn = keys.every((k) => columnOn(k))
                     return (
                       <div key={group.name} className="export-fields__group">
                         <div className="export-fields__head">
                           <span>{t(`export.group.${group.name.toLowerCase()}`, group.name)}</span>
-                          <button type="button" className="export-fields__all" onClick={() => toggleGroup(group.keys)}>
+                          <button type="button" className="export-fields__all" onClick={() => toggleGroup(keys)}>
                             {allOn ? t('io.groupNone', 'None') : t('io.groupAll', 'All')}
                           </button>
                         </div>
-                        {group.keys.map((key) => (
+                        {keys.map((key) => (
                           <label key={key} className="menu__item export-fields__row" data-on={columnOn(key)} style={{ cursor: 'pointer' }}>
                             <input type="checkbox" checked={columnOn(key)} onChange={() => toggleColumn(key)} />
                             <span>
@@ -623,7 +634,7 @@ export function Companies() {
                       <td className="cell-head">
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxWidth: 240 }}>
                           <span className="t-truncate" style={{ fontWeight: 550, color: 'var(--fg)' }}>{c.name}</span>
-                          <span className="t-xs t-subtle t-truncate">{c.tags.slice(0, 3).join(' · ') || c.email}</span>
+                          <span className="t-xs t-subtle t-truncate">{configuredKeys.has('tags') ? c.tags.slice(0, 3).join(' · ') : configuredKeys.has('email') ? c.email : ''}</span>
                         </div>
                       </td>
                       {orderedColumns.map((key) => renderCell(key, c))}
@@ -675,7 +686,7 @@ export function Companies() {
                               </button>
                             </div>
                             <dl className="registry-detail__grid">
-                              {EXPORT_FIELDS.map((f) => {
+                              {configuredFields.map((f) => {
                                 const value = detailValue(f.key, c, fieldDefs, categories, t)
                                 return (
                                   <div key={f.key} className="registry-detail__item">

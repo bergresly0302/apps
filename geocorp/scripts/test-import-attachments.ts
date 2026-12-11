@@ -271,6 +271,49 @@ console.log('\n6. Automatic IP-folder and email attachment discovery')
   })
 }
 
+console.log('\n6a. Selected-field matching scores full identity without dropping shared credentials')
+{
+  const sheet = toXlsx([
+    ['Company name', 'City', 'IP address', 'Port', 'Username', 'Password'],
+    ['Acme Corp', 'Boston', '192.168.1.101', '80', 'admin', '12345'],
+    ['Beta Corp', 'New York', '192.168.1.200', '80', 'admin', 'password123'],
+  ])
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const image = (name: string, path: string, seed: number) => withPath(
+    new File([Buffer.from(png(seed).split(',')[1], 'base64')], name, { type: 'image/png' }), path,
+  )
+  const files = [
+    withPath(new File([await sheet.arrayBuffer()], 'companies.xlsx'), 'companies.xlsx'),
+    image('192.168.1.101_80_admin_01.png', 'images/192.168.1.101_80_admin_01.png', 201),
+    image('192.168.1.101_80_admin_12lsdf345_01.png', 'All_images/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12lsdf345_01.png', 202),
+    image('192.168.1.101_80_admin_12345_02.png', 'All_images/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12345_02.png', 203),
+    image('192.168.1.200_80_admin_password123_01.png', 'images/192.168.1.200_80_admin_password123_01.png', 204),
+    image('192.168.1.200_admin_password123_02.png', 'All_images/192.168.1.200_admin_password123/192.168.1.200_80_admin_password123_02.png', 205),
+  ]
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const records = parsed.rows.map((row) => Object.fromEntries(Object.entries(mapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
+  const acme = bundleForRow(parsed, records[0])
+  const beta = bundleForRow(parsed, records[1])
+  await ok('shared port/username values do not hide full All_images sets or cross-link companies', () => {
+    assert.equal(acme.photos.length, 2, `Acme photos: ${acme.photos.map((photo) => photo.path).join(', ')}`)
+    assert.equal(beta.photos.length, 1, `Beta photos: ${beta.photos.map((photo) => photo.path).join(', ')}`)
+    assert.ok(acme.logo?.path?.includes('192.168.1.101_80_admin_01.png'))
+    assert.ok(beta.logo?.path?.includes('192.168.1.200_80_admin_password123_01.png'))
+    assert.equal(parsed.warnings?.length ?? 0, 0)
+  })
+  const ipOnly = await parseImportFiles(files, defs, undefined, ['ipAddress'])
+  const ipMapping = autoMapColumns(ipOnly.columns, defs)
+  const ipRows = ipOnly.rows.map((row) => Object.fromEntries(Object.entries(ipMapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
+  await ok('IP-only mode still finds every image when username/password filename tokens vary', () => {
+    assert.equal(bundleForRow(ipOnly, ipRows[0]).photos.length, 2)
+    assert.equal(bundleForRow(ipOnly, ipRows[1]).photos.length, 1)
+  })
+}
+
 console.log('\n7. Extracted GeoCorp XLSX ZIP folders use the manifest without losing links')
 {
   const { blob, filename } = await buildExport([companies[0]], {

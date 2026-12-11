@@ -55,7 +55,7 @@ export function DetailsPanel({
   /* The definition list is the source of truth: every visible field is shown,
      grouped by the same headings the create panel uses. */
   /* Same seven sections, same order, as the create panel. */
-  const fieldGroups = useMemo(() => groupFields(fieldDefs, (d) => !d.hidden && d.key !== 'photos', formSections), [fieldDefs, formSections])
+  const fieldGroups = useMemo(() => groupFields(fieldDefs, (d) => !d.hidden && d.key !== 'photos' && (!d.private || d.type === 'password'), formSections), [fieldDefs, formSections])
 
   /* Editing is only offered where the record can be changed — and never in
      the map viewer, which is a pure display surface. */

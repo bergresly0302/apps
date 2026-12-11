@@ -1311,6 +1311,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (queuedCount()) schedulePush(60)
         return !queuedCount()
       }
+      /* Earlier batches may already be confirmed by the database even if a
+         later request failed; reflect only those confirmed writes locally. */
+      if (out.results?.length) {
+        applyMerged(out.results.map((r) => ({ data: r.record ?? ({ id: r.id } as Company), deleted: r.deleted, writeRev: r.writeRev })))
+        markProfileOnline()
+        setLastSyncAt(new Date().toISOString())
+      }
       pushFailures.current += 1
       const delay = [2, 5, 15, 30, 60, 120, 300][Math.min(pushFailures.current - 1, 6)] * 1000
       setSyncState(out.offline || !navigator.onLine ? 'offline' : 'error', { error: out.error, nextRetryAt: Date.now() + delay })

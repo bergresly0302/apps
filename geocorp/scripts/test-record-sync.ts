@@ -48,10 +48,16 @@ const realFetch = globalThis.fetch
 let base = ''
 let serverUp = true
 let gate: Promise<void> | null = null
+let syncPostCount = 0
+let failOnSyncPost: number | null = null
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
   if (!serverUp) throw new TypeError('Failed to fetch')
   if (gate) await gate
+  if (url === '/api/sync' && init?.method === 'POST') {
+    syncPostCount++
+    if (syncPostCount === failOnSyncPost) return new Response(JSON.stringify({ ok: false, error: 'simulated batch interruption' }), { status: 503 })
+  }
   return realFetch(url.startsWith('/') ? base + url : url, init)
 }) as typeof fetch
 
@@ -191,6 +197,20 @@ async function main() {
   ok('whole records are queued', queueWhole([fresh]) === 1)
   await push()
   ok('they reach the server', (await serverRecord('c-local'))?.data.name === 'Only On This Device')
+
+  console.log('11. large dirty queues use bounded, retryable requests')
+  const bulk = Array.from({ length: 105 }, (_, index) => make(`bulk-${index}`, { name: `Bulk Company ${index}` }))
+  list = [...list, ...bulk]
+  queueWhole(bulk)
+  failOnSyncPost = syncPostCount + 2
+  out = await push()
+  ok('the first batch is database-confirmed before the simulated second-batch failure', !out.ok && out.sent === 50 && out.results?.length === 50 && pendingCount() === 55)
+  ok('confirmed first-batch data remains on the server', (await serverRecord('bulk-0'))?.data.name === 'Bulk Company 0' && (await serverRecord('bulk-49'))?.data.name === 'Bulk Company 49')
+  ok('unconfirmed next batch stays queued', !(await serverRecord('bulk-50')) && Boolean(dirtyEntry('bulk-50')))
+  failOnSyncPost = null
+  out = await push()
+  ok('retry sends remaining records and empties the queue in two smaller requests', out.ok && out.sent === 55 && pendingCount() === 0)
+  ok('last bulk record is persisted', (await serverRecord('bulk-104'))?.data.name === 'Bulk Company 104')
 
   await new Promise<void>((r) => server.close(() => r()))
   fs.rmSync(root, { recursive: true, force: true })

@@ -1224,6 +1224,9 @@ export async function parseImportFiles(
   const rowsById = new Map<string, ImportRowIdentity>()
   const rowsByNameCity = new Map<string, ImportRowIdentity>()
   const identities: ImportRowIdentity[] = []
+  const selectedFields = [...new Set([...matchFields, ...(naming?.fields ?? [])])]
+  const selectedAliasIndex = new Map<string, Map<string, { identity: ImportRowIdentity; fields: Set<string> }>>()
+  const identityKey = (identity: ImportRowIdentity) => `${identity.id}|${normKey(identity.name)}|${normKey(identity.city)}`
   const aliasesFor = (row: Record<string, string>) => {
     const values = new Set<string>()
     const add = (raw: string) => {
@@ -1243,7 +1246,6 @@ export async function parseImportFiles(
     /* File matching can use any fields selected in the import UI. ID/name/city
        remain compatibility fallbacks; selected fields add explicit identifiers
        such as IP, port, username, password, email, or custom fields. */
-    const selectedFields = [...new Set([...matchFields, ...(naming?.fields ?? [])])]
     for (const key of selectedFields) add(row[key] ?? '')
     /* Also index selected multi-field sequences for legacy names like
        IP_port_username_password; individual selected fields are indexed above. */
@@ -1271,6 +1273,15 @@ export async function parseImportFiles(
       matches.push(identity)
       index.set(alias, matches)
     }
+    for (const field of selectedFields) {
+      const alias = normKey(mapped[field] ?? '')
+      if (alias.length < 2) continue
+      const matches = selectedAliasIndex.get(alias) ?? new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
+      const entry = matches.get(identityKey(identity)) ?? { identity, fields: new Set<string>() }
+      entry.fields.add(field)
+      matches.set(identityKey(identity), entry)
+      selectedAliasIndex.set(alias, matches)
+    }
   }
 
   /* Match a folder/file component both as a whole (email/ID paths) and as
@@ -1278,14 +1289,34 @@ export async function parseImportFiles(
      names such as 192.168.1.101_80_admin_12345_01.jpg without requiring a fixed
      number/order of trailing filename parts. Ambiguity is checked by callers. */
   const rowsForPathPart = (part: string): ImportRowIdentity[] => {
-    const unique = new Map<string, ImportRowIdentity>()
-    const addMatches = (value: string) => {
-      for (const identity of index.get(normKey(value)) ?? []) {
-        unique.set(`${identity.id}|${normKey(identity.name)}|${normKey(identity.city)}`, identity)
+    const tokens = part.split(/[\s_\/-]+/).filter(Boolean)
+    const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
+
+    /* Selected fields are scored together, not treated as unrelated OR
+       matches. A shared port/username must not make a unique IP folder
+       ambiguous when the full folder identifies one company. */
+    for (let start = 0; start < tokens.length; start++) {
+      let candidate = ''
+      for (let end = start; end < tokens.length; end++) {
+        candidate = candidate ? `${candidate}_${tokens[end]}` : tokens[end]
+        for (const [key, match] of selectedAliasIndex.get(normKey(candidate)) ?? []) {
+          const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>() }
+          for (const field of match.fields) entry.fields.add(field)
+          fieldHits.set(key, entry)
+        }
       }
     }
+    if (fieldHits.size) {
+      const best = Math.max(...[...fieldHits.values()].map((entry) => entry.fields.size))
+      return [...fieldHits.values()].filter((entry) => entry.fields.size === best).map((entry) => entry.identity)
+    }
+
+    /* Compatibility fallback for record ID, name/city, and legacy file names. */
+    const unique = new Map<string, ImportRowIdentity>()
+    const addMatches = (value: string) => {
+      for (const identity of index.get(normKey(value)) ?? []) unique.set(identityKey(identity), identity)
+    }
     addMatches(part)
-    const tokens = part.split(/[\\s_-]+/).filter(Boolean)
     for (let start = 0; start < tokens.length; start++) {
       let candidate = ''
       for (let end = start; end < tokens.length; end++) {
