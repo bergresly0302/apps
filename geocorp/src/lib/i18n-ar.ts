@@ -1543,6 +1543,7 @@ const ar: Record<string, string> = {
   'export.excluded': 'مستبعدة',
   /* import / export workflow strings */
   'io.rowsParsed': '{file} — تم تحليل {n} صفًا على هذا الجهاز',
+  'io.parsingRows': 'جارٍ قراءة كل الصفوف وتجهيزها…',
   'io.fileReadError': 'تعذرت قراءة الملف',
   'io.noDataRows': 'يحتوي الملف على ترويسة دون صفوف بيانات',
   'io.validateRows': 'التحقق من {n} صفًا',

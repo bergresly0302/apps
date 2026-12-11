@@ -1559,6 +1559,7 @@ const en: Record<string, string> = {
   'export.excluded': 'excluded',
   /* import / export workflow strings */
   'io.rowsParsed': '{file} — {n} rows parsed on this device',
+  'io.parsingRows': 'Reading and preparing every row…',
   'io.fileReadError': 'The file could not be read',
   'io.noDataRows': 'The file has a header but no data rows',
   'io.validateRows': 'Validate {n} rows',

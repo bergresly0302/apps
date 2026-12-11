@@ -20,12 +20,12 @@ const store = new Map<string, string>()
 }
 
 const {
-  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, normKey, importStatusAlias,
+  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportExisting, normKey, importStatusAlias,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
 const { normalizeCompany } = await import('../src/lib/normalize')
 const { loadLanguage } = await import('../src/lib/i18n')
-const { toXlsx } = await import('../src/lib/spreadsheet')
+const { toXlsx, parseCsvAsync, parseCsv } = await import('../src/lib/spreadsheet')
 const { readZip } = await import('../src/lib/zip')
 /* The app loads the Arabic dictionary before importing (parseImportFile / Import page). */
 await loadLanguage('ar')
@@ -80,6 +80,24 @@ const company = (id: string, name: string, city: string, seed: number): Company 
 
 const companies = [company('c-1', 'Desert Labs', 'Amman', 1), company('c-2', 'شركة النخيل', 'Irbid', 50)]
 const ALL_FIELDS = ['id', 'name', 'city', 'country', 'lat', 'lng', 'importance', 'type', 'tags', 'employees', 'revenue', 'logo', 'categoryId', 'statusId']
+
+console.log('0. Import row identity and complete-row retention')
+{
+  const byId = new Map(companies.map((c) => [c.id, c]))
+  const byNameCity = new Map([['desertlabs|amman', [companies[0]]]])
+  const uniqueSource = new Map([['desertlabs|amman', 1]])
+  const duplicateSource = new Map([['desertlabs|amman', 2]])
+  await ok('a new explicit Record ID is not collapsed into a same-name existing company', () => {
+    assert.equal(resolveImportExisting({ id: 'source-new-id', name: 'Desert Labs', city: 'Amman' }, byId, byNameCity, uniqueSource), undefined)
+  })
+  await ok('duplicate source name/city rows are retained separately rather than merged into one existing row', () => {
+    assert.equal(resolveImportExisting({ name: 'Desert Labs', city: 'Amman' }, byId, byNameCity, duplicateSource), undefined)
+  })
+  await ok('unique name/city remains a fallback and an exact ID remains authoritative', () => {
+    assert.equal(resolveImportExisting({ name: 'Desert Labs', city: 'Amman' }, byId, byNameCity, uniqueSource)?.id, 'c-1')
+    assert.equal(resolveImportExisting({ id: 'c-1', name: 'Different label', city: 'Elsewhere' }, byId, byNameCity, uniqueSource)?.id, 'c-1')
+  })
+}
 
 /** What the import screen does per row (mapping → record → bundle + custom). */
 const importRows = async (blob: Blob, filename: string) => {
@@ -499,6 +517,16 @@ console.log('\n8. Export rules and no-picture / incomplete / large file parsing'
   const largeCsv = ['Company name,City', ...Array.from({ length: 10000 }, (_, i) => `Company ${i},City ${i}`)].join('\n')
   const large = await parseImportFile(new File([largeCsv], 'large.csv'))
   await ok('large CSV import retains every row', () => assert.equal(large.rows.length, 10000))
+  const quoted = 'Name,City,Note\r\n"A, Inc",Boston,"line one\r\nline two"\r\nB,Paris,"say ""hi"""'
+  const progress: number[] = []
+  const manyRows = ['Name,City', ...Array.from({ length: 30000 }, (_, i) => `Company ${i},New York`)].join('\n')
+  const asyncMatrix = await parseCsvAsync(manyRows, (ratio) => progress.push(ratio))
+  await ok('async CSV scanner preserves quoted cells and matches sync parser', async () => {
+    assert.deepEqual(parseCsv(quoted), await parseCsvAsync(quoted))
+    assert.equal(asyncMatrix.length, 30001)
+    assert.ok(progress.length >= 2, 'large parser reports intermediate progress and yields')
+    assert.ok(progress.every((ratio) => ratio > 0 && ratio < 1))
+  })
 }
 
 console.log('\n9. Imported blank and attachment-path preservation')

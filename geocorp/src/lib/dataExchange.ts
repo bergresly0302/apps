@@ -6,7 +6,7 @@
  * other change — the same principle the details panel uses for custom fields.
  */
 import type { AttachedFile, Category, Company } from './types'
-import { toCsv, parseCsv, toXlsx, parseXlsx, type XlsxLinks } from './spreadsheet'
+import { toCsv, parseCsvAsync, toXlsx, parseXlsx, type XlsxLinks } from './spreadsheet'
 import { createZip, readZip, entryToDataUrl } from './zip'
 import { formatFieldValue, optionPairs, readField, fieldOptionLabel, type CustomFieldDef } from './customFields'
 import { loadLanguage, currentLang, translate } from './i18n'
@@ -766,6 +766,26 @@ const emptyBundle = (): RecordBundle => ({ photos: [], logo: null, documents: []
 export const recordMatchKey = (name: unknown, city: unknown) =>
   `nk:${normKey(String(name ?? ''))}|${normKey(String(city ?? ''))}`
 
+/** Resolve an imported row without collapsing distinct source records together.
+ * Explicit IDs are authoritative: an unknown source ID must not fall through
+ * to a same-name company. Name/city is a fallback only when that key appears
+ * once in the import file and once in the existing registry. */
+export function resolveImportExisting(
+  record: Record<string, string>,
+  byId: Map<string, Company>,
+  byNameCity: Map<string, Company[]>,
+  sourceIdentityCounts: Map<string, number>,
+): Company | undefined {
+  const id = (record.id ?? '').trim()
+  if (id) return byId.get(id)
+  const name = (record.name ?? '').trim()
+  if (!name) return undefined
+  const key = `${normKey(name)}|${normKey(record.city ?? '')}`
+  if ((sourceIdentityCounts.get(key) ?? 0) !== 1) return undefined
+  const candidates = byNameCity.get(key) ?? []
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
 const MIME: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', avif: 'image/avif',
   pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', json: 'application/json',
@@ -1059,8 +1079,29 @@ export function autoMapColumns(columns: string[], defs: CustomFieldDef[] = []): 
   return out
 }
 
+const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+/** Convert a parsed matrix in yielding chunks; large files must not monopolise the UI thread. */
+async function parsedTable(format: string, matrix: string[][], onProgress?: (ratio: number) => void): Promise<ParsedImport> {
+  const columns = matrix[0] ?? []
+  const rows: Record<string, string>[] = []
+  const total = Math.max(0, matrix.length - 1)
+  const chunk = 1000
+  for (let start = 1; start < matrix.length; start += chunk) {
+    const end = Math.min(matrix.length, start + chunk)
+    for (let index = start; index < end; index += 1) {
+      const source = matrix[index]
+      rows.push(Object.fromEntries(columns.map((column, columnIndex) => [column, source[columnIndex] ?? ''])))
+    }
+    onProgress?.(total ? (end - 1) / total : 1)
+    if (end < matrix.length) await yieldToUi()
+  }
+  if (!total) onProgress?.(1)
+  return { format, columns, rows }
+}
+
 /** Reads any supported import file into columns + rows. */
-export async function parseImportFile(file: File): Promise<ParsedImport> {
+export async function parseImportFile(file: File, onProgress?: (ratio: number) => void): Promise<ParsedImport> {
   /* Column headers and option labels are matched in English AND Arabic —
      the Arabic dictionary is code-split, so make sure it is here. */
   await loadLanguage('ar').catch(() => undefined)
@@ -1077,11 +1118,11 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
 
     let parsed: ParsedImport
     if (/\.csv$/i.test(dataEntry.name)) {
-      const rows = parseCsv(new TextDecoder().decode(dataEntry.data).replace(/^\ufeff/, ''))
-      parsed = { format: 'ZIP · CSV', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries(rows[0].map((c, i) => [c, r[i] ?? '']))) }
+      const matrix = await parseCsvAsync(new TextDecoder().decode(dataEntry.data).replace(/^\ufeff/, ''), (ratio) => onProgress?.(ratio * 0.7))
+      parsed = await parsedTable('ZIP · CSV', matrix, (ratio) => onProgress?.(0.7 + ratio * 0.3))
     } else if (/\.xlsx$/i.test(dataEntry.name)) {
-      const rows = await parseXlsx(dataEntry.data.slice().buffer)
-      parsed = { format: 'ZIP · XLSX', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries(rows[0].map((c, i) => [c, r[i] ?? '']))) }
+      const rows = await parseXlsx(dataEntry.data.slice().buffer, (ratio) => onProgress?.(ratio))
+      parsed = await parsedTable('ZIP · XLSX', rows, (ratio) => onProgress?.(0.7 + ratio * 0.3))
     } else {
       const text = new TextDecoder().decode(dataEntry.data)
       const geo = /\.kml$/i.test(dataEntry.name) ? kmlToRows(text) : geoJsonToRows(text)
@@ -1174,8 +1215,8 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
   }
 
   if (name.endsWith('.xlsx')) {
-    const rows = await parseXlsx(await file.arrayBuffer())
-    return { format: 'XLSX', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries((rows[0] ?? []).map((c, i) => [c, r[i] ?? '']))) }
+    const rows = await parseXlsx(await file.arrayBuffer(), (ratio) => onProgress?.(ratio))
+    return parsedTable('XLSX', rows, (ratio) => onProgress?.(0.7 + ratio * 0.3))
   }
   if (name.endsWith('.kml')) {
     return { format: 'KML', ...kmlToRows(await file.text()) }
@@ -1184,8 +1225,8 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
     return { format: name.endsWith('.geojson') ? 'GeoJSON' : 'JSON', ...geoJsonToRows(await file.text()) }
   }
   if (name.endsWith('.csv') || name.endsWith('.txt')) {
-    const rows = parseCsv(await file.text())
-    return { format: 'CSV', columns: rows[0] ?? [], rows: rows.slice(1).map((r) => Object.fromEntries((rows[0] ?? []).map((c, i) => [c, r[i] ?? '']))) }
+    const matrix = await parseCsvAsync(await file.text(), (ratio) => onProgress?.(ratio * 0.7))
+    return parsedTable('CSV', matrix, (ratio) => onProgress?.(0.7 + ratio * 0.3))
   }
   throw new Error(`${file.name}: unsupported format. Use CSV, XLSX, JSON, GeoJSON, KML, KMZ or ZIP.`)
 }
@@ -1202,6 +1243,7 @@ export async function parseImportFiles(
   naming?: ImageNaming,
   matchFields: string[] = ['id', 'name', 'city', 'ipAddress', 'port', 'username', 'password', 'email'],
   mappingOverride?: Record<string, string>,
+  onProgress?: (ratio: number) => void,
 ): Promise<ParsedImport> {
   const candidates = files.filter((file) => {
     const path = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name).replace(/\\/g, '/')
@@ -1213,7 +1255,7 @@ export async function parseImportFiles(
     ?? candidates.find((file) => /\.(csv|txt|json|geojson|kml)$/i.test(file.name))
     ?? candidates.find((file) => /\.(zip|kmz)$/i.test(file.name))
   if (!dataFile) throw new Error('Select a CSV/XLSX/JSON file together with its images/ and All_images/ folders, or choose a GeoCorp ZIP export.')
-  const parsed = await parseImportFile(dataFile)
+  const parsed = await parseImportFile(dataFile, onProgress)
   const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name))
   const documentExtensions = /\.(pdf|txt|csv|json|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i
   const emailFiles = files.filter((file) => /\.(eml|mime)$/i.test(file.name))

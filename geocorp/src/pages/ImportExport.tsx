@@ -18,6 +18,7 @@ import {
   normKey,
   importStatusAlias,
   parseImportFiles,
+  resolveImportExisting,
   toNumberLoose,
   type ExportFormat,
   type ExportOptions,
@@ -50,11 +51,6 @@ const indexCompaniesByNameCity = (companies: Company[]) => {
   }
   return index
 }
-const uniqueCompanyByNameCity = (index: Map<string, Company[]>, name: string, city: string) => {
-  const matches = index.get(`${normKey(name)}|${normKey(city)}`) ?? []
-  return matches.length === 1 ? matches[0] : undefined
-}
-
 const BASE_TARGET_FIELDS = [
   { key: 'name', label: 'Company name', required: true },
   { key: 'city', label: 'City', required: true },
@@ -221,6 +217,8 @@ export function ImportExport() {
   const [progress, setProgress] = useState(0)
   const [mappingOpen, setMappingOpen] = useState(false)
   const [parseError, setParseError] = useState<string | null>(null)
+  const [parsing, setParsing] = useState(false)
+  const [parseProgress, setParseProgress] = useState(0)
   const fileRef = useRef<HTMLInputElement>(null)
   const folderRef = useRef<HTMLInputElement>(null)
   useEffect(() => { folderRef.current?.setAttribute('webkitdirectory', '') }, [])
@@ -372,9 +370,12 @@ export function ImportExport() {
   const loadFiles = async (files: File[]) => {
     if (!files.length) return
     setParseError(null)
+    setStage('idle')
+    setParsing(true)
+    setParseProgress(0)
     try {
       sourceFilesRef.current = files
-      const parsed = await parseImportFiles(files, fieldDefs, naming, matchFields)
+      const parsed = await parseImportFiles(files, fieldDefs, naming, matchFields, undefined, (ratio) => setParseProgress(Math.round(ratio * 100)))
       if (!parsed.rows.length) throw new Error(t('io.noDataRows', 'The file has a header but no data rows'))
       setSource(parsed)
       const label = files.find((file) => /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name))?.name ?? files[0].name
@@ -389,6 +390,8 @@ export function ImportExport() {
     } catch (error) {
       setParseError(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'))
       setStage('idle')
+    } finally {
+      setParsing(false)
     }
   }
   const loadFile = async (file: File) => loadFiles([file])
@@ -429,6 +432,16 @@ export function ImportExport() {
       return { index: index + 2, sourceIndex: index, record }
     })
   }, [rows, mapping])
+
+  const sourceIdentityCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const { record } of mapped) {
+      if (!record.name?.trim()) continue
+      const key = `${normKey(record.name)}|${normKey(record.city ?? '')}`
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return counts
+  }, [mapped])
 
   const issues = useMemo<ValidationIssue[]>(() => {
     const out: ValidationIssue[] = []
@@ -481,9 +494,7 @@ export function ImportExport() {
       else if (Math.abs(latNum!) > 90 || Math.abs(lngNum!) > 180) {
         out.push({ row: index, field: 'lat', message: badCoords, tone: 'warning' })
       }
-      const refId = (record.id ?? '').trim()
-      const match = (refId ? companyById.get(refId) : undefined)
-        ?? uniqueCompanyByNameCity(companyByNameCity, record.name ?? '', record.city ?? '')
+      const match = resolveImportExisting(record, companyById, companyByNameCity, sourceIdentityCounts)
       if (match) {
         out.push({
           row: index,
@@ -499,7 +510,7 @@ export function ImportExport() {
       }
     }
     return out
-  }, [mapped, companies, dedupe, updateExisting, t, columns, mapping, source])
+  }, [mapped, companies, dedupe, updateExisting, t, columns, mapping, source, sourceIdentityCounts])
 
   const blockedRows = new Set(issues.filter((i) => i.tone === 'danger' && i.field !== 'lat').map((i) => i.row))
   const validRows = mapped.filter((m) => !blockedRows.has(m.index))
@@ -593,9 +604,7 @@ export function ImportExport() {
     const companyByNameCity = indexCompaniesByNameCity(companies)
     for (let rowPosition = 0; rowPosition < validRows.length; rowPosition++) {
       const { record, sourceIndex } = validRows[rowPosition]
-      const refId = (record.id ?? '').trim()
-      const existing = (refId ? companyById.get(refId) : undefined)
-        ?? uniqueCompanyByNameCity(companyByNameCity, record.name ?? '', record.city ?? '')
+      const existing = resolveImportExisting(record, companyById, companyByNameCity, sourceIdentityCounts)
       /* Values destined for user-defined fields are collected separately so
          they land in `customFields` rather than on an unknown column. The
          grouped "Custom fields" column (JSON object, or key=value | key=value
@@ -641,7 +650,7 @@ export function ImportExport() {
       const renaming = naming
       if (renaming.enabled && renaming.fields.length && photos.length) {
         const pseudo = {
-          id: refId || 'import',
+          id: record.id?.trim() || existing?.id || 'import',
           name: record.name ?? '',
           city: record.city ?? '',
           country: record.country ?? '',
@@ -896,13 +905,13 @@ export function ImportExport() {
                   onDrop={(e) => {
                     e.preventDefault()
                     const files = Array.from(e.dataTransfer.files ?? [])
-                    if (files.length) void loadFiles(files)
+                    if (files.length && !parsing) void loadFiles(files)
                   }}
                 >
                   <Icon name="upload" size={22} />
                   <div className="t-sm" style={{ fontWeight: 550, color: 'var(--fg)' }}>{t('io.dropHere')}</div>
                   <div className="t-xs t-subtle">{t('io.parseOnDevice')}</div>
-                  <Button size="sm" variant="secondary" onClick={() => fileRef.current?.click()}>
+                  <Button size="sm" variant="secondary" disabled={parsing} onClick={() => fileRef.current?.click()}>
                     {t('io.browse')}
                   </Button>
                   <input
@@ -917,7 +926,7 @@ export function ImportExport() {
                       e.target.value = ''
                     }}
                   />
-                  <Button size="sm" variant="ghost" icon="file" onClick={() => folderRef.current?.click()}>
+                  <Button size="sm" variant="ghost" icon="file" disabled={parsing} onClick={() => folderRef.current?.click()}>
                     {t('io.browseFolder', 'Import a folder with Excel and images')}
                   </Button>
                   <input
@@ -933,6 +942,15 @@ export function ImportExport() {
                     }}
                   />
                 </div>
+                {parsing && (
+                  <div className="stack-2" role="status" aria-live="polite">
+                    <div className="row-between">
+                      <span className="t-xs t-subtle">{t('io.parsingRows', 'Reading and preparing every row…')}</span>
+                      <span className="t-xs t-num">{parseProgress}%</span>
+                    </div>
+                    <div className="form-progress"><span style={{ width: `${parseProgress}%` }} /></div>
+                  </div>
+                )}
                 {parseError && (
                   <p className="banner" data-tone="danger">
                     <Icon name="warning" size={14} /> {parseError}

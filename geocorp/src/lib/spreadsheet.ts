@@ -23,48 +23,90 @@ export function toCsv(rows: (string | number | null | undefined)[][], delimiter 
   return rows.map((row) => row.map(cell).join(delimiter)).join('\r\n')
 }
 
-export function parseCsv(text: string): string[][] {
-  const clean = text.replace(/^\ufeff/, '')
-  const firstLine = clean.slice(0, clean.indexOf('\n') === -1 ? clean.length : clean.indexOf('\n'))
-  const delimiter = (firstLine.match(/;/g) ?? []).length > (firstLine.match(/,/g) ?? []).length ? ';' : ','
+const CSV_YIELD_CHARS = 256 * 1024
 
+/** Slice-based CSV scanner. It avoids appending one character at a time (which
+ * makes large registries disproportionately expensive) and yields a progress
+ * marker every 256 KiB so browser callers can keep rendering controls. */
+function* scanCsv(text: string): Generator<number, string[][]> {
+  const clean = text.replace(/^\ufeff/, '')
+  const newline = clean.indexOf('\n')
+  const firstLine = clean.slice(0, newline < 0 ? clean.length : newline)
+  const delimiter = (firstLine.match(/;/g) ?? []).length > (firstLine.match(/,/g) ?? []).length ? ';' : ','
   const rows: string[][] = []
   let row: string[] = []
-  let value = ''
   let quoted = false
+  let fieldStart = 0
+  let chunkStart = 0
+  let chunks: string[] | null = null
+  let nextYield = CSV_YIELD_CHARS
+
+  const valueUntil = (end: number) => {
+    if (!chunks) return clean.slice(fieldStart, end).replace(/\r/g, '')
+    chunks.push(clean.slice(chunkStart, end).replace(/\r/g, ''))
+    const value = chunks.join('')
+    chunks = null
+    return value
+  }
 
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]
     if (quoted) {
       if (ch === '"' && clean[i + 1] === '"') {
-        value += '"'
+        chunks ??= []
+        chunks.push(clean.slice(chunkStart, i), '"')
         i += 1
+        chunkStart = i + 1
       } else if (ch === '"') {
+        chunks ??= []
+        chunks.push(clean.slice(chunkStart, i))
         quoted = false
-      } else {
-        value += ch
+        chunkStart = i + 1
       }
-      continue
-    }
-    if (ch === '"') {
+    } else if (ch === '"') {
+      chunks ??= []
+      chunks.push(clean.slice(fieldStart, i).replace(/\r/g, ''))
       quoted = true
+      chunkStart = i + 1
     } else if (ch === delimiter) {
-      row.push(value)
-      value = ''
+      row.push(valueUntil(i))
+      fieldStart = i + 1
+      chunkStart = fieldStart
     } else if (ch === '\n') {
-      row.push(value)
+      row.push(valueUntil(i))
       rows.push(row)
       row = []
-      value = ''
-    } else if (ch !== '\r') {
-      value += ch
+      fieldStart = i + 1
+      chunkStart = fieldStart
+    }
+    if (i >= nextYield) {
+      yield i
+      nextYield = i + CSV_YIELD_CHARS
     }
   }
-  if (value.length || row.length) {
-    row.push(value)
+  if (fieldStart < clean.length || row.length || chunks) {
+    row.push(valueUntil(clean.length))
     rows.push(row)
   }
   return rows.filter((r) => r.some((c) => c.trim() !== ''))
+}
+
+export function parseCsv(text: string): string[][] {
+  const scanner = scanCsv(text)
+  let step = scanner.next()
+  while (!step.done) step = scanner.next()
+  return step.value
+}
+
+/** Async variant used by the import UI to yield to paint/input on very large files. */
+export async function parseCsvAsync(text: string, onProgress?: (ratio: number) => void): Promise<string[][]> {
+  const scanner = scanCsv(text)
+  while (true) {
+    const step = scanner.next()
+    if (step.done) return step.value
+    onProgress?.(text.length ? Math.min(1, step.value / text.length) : 1)
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  }
 }
 
 /* --------------------------------- XLSX ----------------------------------- */
@@ -266,7 +308,7 @@ const firstSheetPath = (entries: Map<string, { data: Uint8Array }>, decoder: Tex
 }
 
 /** Reads the first worksheet of an .xlsx file into rows of strings. */
-export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
+export async function parseXlsx(buffer: ArrayBuffer, onProgress?: (ratio: number) => void): Promise<string[][]> {
   const entries = await readZip(buffer)
   const decoder = new TextDecoder()
 
@@ -274,7 +316,14 @@ export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
   const shared: string[] = []
   if (sharedEntry) {
     const xml = decoder.decode(sharedEntry.data)
-    for (const match of xml.matchAll(/<si>([\s\S]*?)<\/si>|<si\/>/g)) shared.push(match[1] ? runText(match[1]) : '')
+    let count = 0
+    for (const match of xml.matchAll(/<si>([\s\S]*?)<\/si>|<si\/>/g)) {
+      shared.push(match[1] ? runText(match[1]) : '')
+      if (++count % 1000 === 0) {
+        onProgress?.(xml.length ? 0.3 * ((match.index ?? 0) / xml.length) : 0.3)
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      }
+    }
   }
 
   const sheetEntry = entries.get(firstSheetPath(entries, decoder))
@@ -282,6 +331,7 @@ export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
   const sheet = decoder.decode(sheetEntry.data)
 
   const rows: string[][] = []
+  let rowCount = 0
   for (const rowMatch of sheet.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)) {
     const cells: string[] = []
     /* Cells are either <c …>…</c> or self-closing <c …/> (styled but empty —
@@ -305,6 +355,11 @@ export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
       else cells.push(value !== undefined ? decodeXml(value) : '')
     }
     if (cells.some((c) => c !== '')) rows.push(cells)
+    if (++rowCount % 500 === 0) {
+      onProgress?.(0.3 + (sheet.length ? 0.4 * ((rowMatch.index ?? 0) / sheet.length) : 0.4))
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
   }
+  onProgress?.(0.7)
   return rows
 }
