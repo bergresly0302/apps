@@ -158,8 +158,15 @@ echo [5/6] Generating Prisma client...
 
 cd /d "%BACKEND_DIR%"
 
-echo     Running: npx @prisma/prisma7 generate
-call npx @prisma/prisma7 generate
+echo     Current directory: %CD%
+if exist "prisma\schema.prisma" (
+    echo     Schema file found: prisma\schema.prisma
+    echo     Running: npx @prisma/prisma7 generate --schema prisma/schema.prisma
+    call npx @prisma/prisma7 generate --schema prisma/schema.prisma
+) else (
+    echo     [ERROR] Schema file not found: prisma\schema.prisma
+    goto :error
+)
 
 if %errorLevel% neq 0 (
     echo     [INFO] Prisma generation may require DATABASE_URL in .env
