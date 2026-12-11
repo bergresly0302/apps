@@ -55,6 +55,19 @@ echo.
 echo Starting Frontend (Vite Development Server)...
 echo Frontend will be available at: http://localhost:5173
 echo.
+
+REM Check if node_modules exists, install if not
+if not exist "%FRONTEND_DIR%\node_modules" (
+    echo     Installing frontend dependencies...
+    cd /d "%FRONTEND_DIR%"
+    call npm install --legacy-peer-deps
+    if %errorLevel% neq 0 (
+        echo     [ERROR] Failed to install frontend dependencies
+        pause
+        exit /b 1
+    )
+)
+
 cd /d "%FRONTEND_DIR%"
 call npm run dev
 goto :end
@@ -65,7 +78,34 @@ echo Starting Backend (NestJS Development Server)...
 echo Backend will be available at: http://localhost:4000
 echo API Docs at: http://localhost:4000/api/docs
 echo.
+
+REM Check if node_modules exists, install if not
+if not exist "%BACKEND_DIR%\node_modules" (
+    echo     Installing backend dependencies...
+    cd /d "%BACKEND_DIR%"
+    call npm install --legacy-peer-deps --ignore-scripts
+    if %errorLevel% neq 0 (
+        echo     [ERROR] Failed to install backend dependencies
+        pause
+        exit /b 1
+    )
+)
+
+REM Check if package.json exists
+if not exist "%BACKEND_DIR%\package.json" (
+    echo     [ERROR] package.json not found in backend directory
+    pause
+    exit /b 1
+)
+
 cd /d "%BACKEND_DIR%"
+
+REM List available scripts for debugging
+echo     Available scripts in package.json:
+for /f "tokens=1,2 delims=:" %%a in ('findstr /i "start:" package.json') do (
+    echo       %%a: %%b
+)
+
 call npm run start:dev
 goto :end
 
