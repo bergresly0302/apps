@@ -40,6 +40,21 @@ type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'committing' | 'done
 const ZIP_PARTS_KEY = 'geocorp.zipParts.v1'
 
 /** Built-in import targets; user-defined fields are appended at runtime. */
+const indexCompaniesByNameCity = (companies: Company[]) => {
+  const index = new Map<string, Company[]>()
+  for (const company of companies) {
+    const key = `${normKey(company.name)}|${normKey(company.city)}`
+    const matches = index.get(key)
+    if (matches) matches.push(company)
+    else index.set(key, [company])
+  }
+  return index
+}
+const uniqueCompanyByNameCity = (index: Map<string, Company[]>, name: string, city: string) => {
+  const matches = index.get(`${normKey(name)}|${normKey(city)}`) ?? []
+  return matches.length === 1 ? matches[0] : undefined
+}
+
 const BASE_TARGET_FIELDS = [
   { key: 'name', label: 'Company name', required: true },
   { key: 'city', label: 'City', required: true },
@@ -233,6 +248,18 @@ export function ImportExport() {
     try { localStorage.setItem(ZIP_PARTS_KEY, JSON.stringify(zipParts)) } catch { /* private mode */ }
   }, [zipParts])
   const [naming, setNaming] = useImageNaming()
+  const attachmentScanKey = (activeMapping: Record<string, string> = mapping) => JSON.stringify({
+    mapping: activeMapping,
+    matchFields: [...matchFields].sort(),
+    naming: { enabled: naming.enabled, fields: naming.fields },
+  })
+  const completedAttachmentScan = useRef('')
+  const scanAttachments = async (activeMapping: Record<string, string> = mapping) => {
+    const parsed = await parseImportFiles(sourceFilesRef.current, fieldDefs, naming, matchFields, activeMapping)
+    setSource(parsed)
+    completedAttachmentScan.current = attachmentScanKey(activeMapping)
+    return parsed
+  }
   const [exporting, setExporting] = useState(false)
   const [recent, setRecent] = useState<{ name: string; format: string; records: number; at: string; size: string }[]>([])
 
@@ -353,7 +380,9 @@ export function ImportExport() {
       const label = files.find((file) => /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name))?.name ?? files[0].name
       setFileName(label)
       /* Auto-map by header name across both interface languages. */
-      setMapping(autoMapColumns(parsed.columns, fieldDefs))
+      const inferredMapping = autoMapColumns(parsed.columns, fieldDefs)
+      setMapping(inferredMapping)
+      completedAttachmentScan.current = attachmentScanKey(inferredMapping)
       setStage('mapping')
       const mediaSummary = parsed.note ? ` · ${parsed.note}` : ''
       toast(`${t('io.rowsParsed', '{file} — {n} rows parsed on this device').replace('{file}', label).replace('{n}', String(parsed.rows.length))}${mediaSummary}`, parsed.warnings?.length ? 'warning' : 'info')
@@ -369,8 +398,7 @@ export function ImportExport() {
     if (!files.length) return
     setMatchingAttachments(true)
     try {
-      const parsed = await parseImportFiles(files, fieldDefs, naming, matchFields, mapping)
-      setSource(parsed)
+      const parsed = await scanAttachments(mapping)
       toast(t('io.attachmentsRescanned', 'Attachment matching updated'), parsed.warnings?.length ? 'warning' : 'success')
     } catch (error) {
       toast(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'), 'error')
@@ -398,7 +426,7 @@ export function ImportExport() {
           if (value) record[target] = [record[target], value].filter(Boolean).join(' | ')
         } else record[target] = value
       }
-      return { index: index + 2, record }
+      return { index: index + 2, sourceIndex: index, record }
     })
   }, [rows, mapping])
 
@@ -416,7 +444,7 @@ export function ImportExport() {
        both be created — flag them too, even though neither matches the database. */
     const fileSeen = new Map<string, number>()
     const companyById = new Map(companies.map((company) => [company.id, company]))
-    const companyByNameCity = new Map(companies.map((company) => [`${normKey(company.name)}|${normKey(company.city)}`, company]))
+    const companyByNameCity = indexCompaniesByNameCity(companies)
     const categoryResolver = makeCategoryResolver(categories.length ? categories : seedCategories)
     const statusField = fieldDefs.find((def) => def.key === 'statusId')
     const statusResolver = makeStatusResolver(statusChoices(fieldDefs, seedStatuses, t).map((item) => ({
@@ -455,7 +483,7 @@ export function ImportExport() {
       }
       const refId = (record.id ?? '').trim()
       const match = (refId ? companyById.get(refId) : undefined)
-        ?? companyByNameCity.get(`${normKey(record.name ?? '')}|${normKey(record.city ?? '')}`)
+        ?? uniqueCompanyByNameCity(companyByNameCity, record.name ?? '', record.city ?? '')
       if (match) {
         out.push({
           row: index,
@@ -485,6 +513,16 @@ export function ImportExport() {
   const runValidation = async () => {
     setStage('validating')
     setProgress(0)
+    if (sourceFilesRef.current.length && completedAttachmentScan.current !== attachmentScanKey()) {
+      try {
+        await scanAttachments(mapping)
+      } catch (error) {
+        setParseError(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'))
+        setStage('mapping')
+        toast(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'), 'error')
+        return
+      }
+    }
     /* Validation is already derived for the review table; walk the same
        imported records in yielding batches so large imports don't monopolize
        the main thread or use a cosmetic fixed-duration progress timer. */
@@ -525,6 +563,16 @@ export function ImportExport() {
   const commit = async () => {
     setStage('committing')
     setProgress(0)
+    let importSource = source
+    if (sourceFilesRef.current.length && completedAttachmentScan.current !== attachmentScanKey()) {
+      try {
+        importSource = await scanAttachments(mapping)
+      } catch (error) {
+        setStage('review')
+        toast(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'), 'error')
+        return
+      }
+    }
     /* Snapshot first: a failure mid-loop must leave the registry exactly as it
        was, not half-applied. `restoreCompanies` reverts via a single state set. */
     const snapshot = companies
@@ -532,7 +580,7 @@ export function ImportExport() {
     let created = 0
     let updated = 0
     const newRecords: Partial<Company>[] = []
-    const updates: { id: string; patch: Partial<Company> }[] = []
+    const updatesById = new Map<string, Partial<Company>>()
     try {
     const resolveCategory = makeCategoryResolver(categories.length ? categories : seedCategories)
     const statusField = fieldDefs.find((def) => def.key === 'statusId')
@@ -542,12 +590,12 @@ export function ImportExport() {
       labels: statusField?.optionLabels?.[status.id],
     })))
     const companyById = new Map(companies.map((company) => [company.id, company]))
-    const companyByNameCity = new Map(companies.map((company) => [`${normKey(company.name)}|${normKey(company.city)}`, company]))
+    const companyByNameCity = indexCompaniesByNameCity(companies)
     for (let rowPosition = 0; rowPosition < validRows.length; rowPosition++) {
-      const { record, index } = validRows[rowPosition]
+      const { record, sourceIndex } = validRows[rowPosition]
       const refId = (record.id ?? '').trim()
       const existing = (refId ? companyById.get(refId) : undefined)
-        ?? companyByNameCity.get(`${normKey(record.name ?? '')}|${normKey(record.city ?? '')}`)
+        ?? uniqueCompanyByNameCity(companyByNameCity, record.name ?? '', record.city ?? '')
       /* Values destined for user-defined fields are collected separately so
          they land in `customFields` rather than on an unknown column. The
          grouped "Custom fields" column (JSON object, or key=value | key=value
@@ -566,7 +614,7 @@ export function ImportExport() {
       }
       /* Files of this record from the archive: matched by Record ID, else by
          name + city, else by the Attachments / logo cell paths. */
-      const bundle = bundleForRow(source, record, index)
+      const bundle = bundleForRow(importSource, record, sourceIndex)
       let photos = bundle.photos
       const logoFromArchive = bundle.logo
       const documents = bundle.documents.map((d) => ({ ...d, kind: 'document' as const }))
@@ -680,7 +728,7 @@ export function ImportExport() {
         /* Update only what the file actually carries: a column that was not
            mapped must never blank the existing value. Files merge without
            duplicates; custom fields merge key by key. */
-        const sourceRow = rows[index - 2] ?? {}
+        const sourceRow = rows[sourceIndex] ?? {}
         const unresolved = new Set<string>([
           ...(record.categoryId?.trim() && !importedCategory ? ['categoryId'] : []),
           ...(record.statusId?.trim() && !importedStatus ? ['statusId'] : []),
@@ -708,7 +756,19 @@ export function ImportExport() {
         } else {
           delete partial.primaryPhotoId
         }
-        updates.push({ id: existing.id, patch: newPhotos.length ? { ...partial, photos: [...existing.photos, ...newPhotos] } : partial })
+        const incomingPatch = newPhotos.length ? { ...partial, photos: [...existing.photos, ...newPhotos] } : partial
+        const previousPatch = updatesById.get(existing.id)
+        const mergedPatch: Partial<Company> = { ...previousPatch, ...incomingPatch }
+        if (previousPatch?.customFields || incomingPatch.customFields) {
+          mergedPatch.customFields = { ...existing.customFields, ...previousPatch?.customFields, ...incomingPatch.customFields }
+        }
+        if (previousPatch?.photos || incomingPatch.photos) {
+          mergedPatch.photos = [...new Map([...(previousPatch?.photos ?? existing.photos), ...(incomingPatch.photos ?? [])].map((photo) => [photo.src, photo])).values()]
+        }
+        if (previousPatch?.documents || incomingPatch.documents) {
+          mergedPatch.documents = [...new Map([...(previousPatch?.documents ?? existing.documents), ...(incomingPatch.documents ?? [])].map((document) => [document.src, document])).values()]
+        }
+        updatesById.set(existing.id, mergedPatch)
         updated += 1
       } else {
         newRecords.push({ ...payload, photos })
@@ -720,7 +780,7 @@ export function ImportExport() {
       }
     }
     setProgress(100)
-    updateCompanies(updates)
+    updateCompanies([...updatesById].map(([id, patch]) => ({ id, patch })))
     createCompanies(newRecords)
     } catch {
       restoreCompanies(snapshot)

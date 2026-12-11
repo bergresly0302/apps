@@ -290,11 +290,14 @@ console.log('\n6a. Duplicate imported identities retain row-specific attachment 
   const rowRecords = parsed.rows.map((row) => ({ id: row['Record ID'], name: row.Name, city: row.City, attachments: row.Attachments }))
   const first = bundleForRow(parsed, rowRecords[0], 0)
   const second = bundleForRow(parsed, rowRecords[1], 1)
+  const missingRow = bundleForRow(parsed, rowRecords[0], 99)
   await ok('identical ID and name/city rows remain distinct when matching unique IP folder paths', () => {
     assert.equal(first.logo?.path, 'Dataset/images/capture-203.0.113.10-scan.png')
     assert.equal(second.logo?.path, 'Dataset/images/capture-203.0.113.20-scan.png')
     assert.equal(first.documents.length, 0)
     assert.equal(second.documents.length, 0)
+    assert.equal(missingRow.logo, null, 'missing row identity must not fall back to shared ID photos')
+    assert.equal(missingRow.photos.length, 0, 'missing row identity must not inherit another row gallery')
     assert.ok(parsed.warnings?.some((warning) => warning.includes('documents/shared.pdf')))
   })
 }

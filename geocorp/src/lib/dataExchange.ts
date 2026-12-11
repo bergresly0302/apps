@@ -872,7 +872,7 @@ export function bundleForRow(source: Pick<ParsedImport, 'bundles' | 'files' | 'p
     out.logo = found.logo
     out.documents = [...found.documents]
     out.fields = { ...found.fields }
-  } else if (refId && source.photos?.[refId]) {
+  } else if (sourceRowIndex === undefined && refId && source.photos?.[refId]) {
     out.photos = source.photos[refId].filter((p) => !p.logo)
     out.logo = source.photos[refId].find((p) => p.logo) ?? null
   }
