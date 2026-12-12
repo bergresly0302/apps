@@ -21,6 +21,28 @@ First make saves and imports reliably durable and observable; test backup and re
 | Deployment | Node server; Docker Compose support | Retain and harden with health checks, durable volumes, configuration, and upgrade/rollback documentation. |
 | Backups | App backup workflow and persistent data directory | Automate database **and file** backups, monitor outcomes, set retention, and regularly test restores. |
 
+## 1.1 Fit against the supplied Option A plan
+
+Option A is the target contract, but its mechanisms must fit the existing implementation rather than be copied literally:
+
+- The current record API is field-level `POST /api/sync`, with conflict detection, server-assigned revisions, batching, and retry-safe upserts. Replacing it immediately with one `POST`/`PATCH` per record would discard working conflict/offline behavior. Add request-level idempotency keys where an operation is not already naturally idempotent; preserve the tested record-sync contract unless a migration proves equivalent.
+- The importer currently parses/validates in the browser, applies accepted records through the shared store, then waits for sync confirmation. It does **not** yet persist import runs or resume a multi-batch import after a browser/server restart. This is a known gap; durable import-run endpoints are a separate server/API phase, not claimed as complete by the offline snapshot work.
+- The browser's IndexedDB snapshot and pending queue are recovery/offline mechanisms. They do not turn an unconfirmed write into a server-confirmed save. Clearing browser storage must never remove data already confirmed by the server.
+- The Docker Compose deployment already bind-mounts `./data` to `/app/data`; deployment checks must still verify production persistent storage and ensure restore/backup includes both SQLite and uploaded files.
+- SSE now uses a bounded in-memory replay window and `Last-Event-ID`. If a cursor is stale or from a previous server process, the server emits `reset`; the client reconciles through the database-backed REST sync path. The event ring is an optimization, not durable history; database changes remain authoritative.
+
+### Implementation status (updated 2026-12-12)
+
+| Option A area | Status |
+|---|---|
+| Save confirmation and offline distinction | Existing server sync + queue semantics; offline state is explicitly distinguished. |
+| Offline import/edit survives refresh and syncs on reconnect | Implemented with IndexedDB snapshot plus app-boot regression coverage. |
+| Durable, resumable server-side import runs | **Open** — browser import is not yet a server job/run workflow. |
+| SSE reconnect replay and reset/resync | Implemented with bounded process-local replay; reconnect/reset integration tested. |
+| SQLite server persistence and Docker data volume | Existing implementation; verify production mount/backup configuration before release. |
+| Automated DB + file backup and restore exercise | Existing backup features/tests; operational schedule, off-host copy, alerting, and quarterly restore evidence remain deployment work. |
+| PostgreSQL migration | Deferred until operational requirements justify it. |
+
 ## 2. System-of-record and storage requirements
 
 1. The server database is authoritative whenever the server is available. Browser storage is a recovery/offline aid, not a substitute for a confirmed server write.

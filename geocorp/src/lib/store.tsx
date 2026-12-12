@@ -1474,7 +1474,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         case 'backups': window.dispatchEvent(new Event(BACKUP_EVENT)); return
         default: break
       }
-      if (msg.type !== 'records' && msg.type !== 'hello' && msg.type !== 'restored') return
+      if (msg.type !== 'records' && msg.type !== 'hello' && msg.type !== 'reset' && msg.type !== 'restored') return
       if (!readDevicePrefs().autoSync && msg.type !== 'restored') return
       if (msg.type === 'records' && typeof msg.rev === 'number' && msg.rev <= getSyncRev()) return
       window.clearTimeout(timer)
