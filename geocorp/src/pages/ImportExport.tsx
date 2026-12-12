@@ -39,6 +39,16 @@ import { statusChoices, selectOptionsFor, readField, optionPairs, fieldOptionLab
 type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'committing' | 'done'
 
 const ZIP_PARTS_KEY = 'geocorp.zipParts.v1'
+const ATTACHMENT_MATCH_FIELDS_KEY = 'geocorp.import.attachmentMatchFields.v1'
+const DEFAULT_MATCH_FIELDS = ['ipAddress', 'port', 'username', 'password', 'serialNumber', 'registerCode', 'email', 'name', 'city']
+function readAttachmentMatchFields(): string[] {
+  try {
+    const raw = localStorage.getItem(ATTACHMENT_MATCH_FIELDS_KEY)
+    const parsed = raw ? JSON.parse(raw) as unknown : null
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) return [...new Set(parsed)]
+  } catch { /* use the documented defaults in restricted storage */ }
+  return [...DEFAULT_MATCH_FIELDS]
+}
 
 /** Built-in import targets; user-defined fields are appended at runtime. */
 const indexCompaniesByNameCity = (companies: Company[]) => {
@@ -198,6 +208,10 @@ export function ImportExport() {
       .filter((d) => d.target === 'custom' && !d.private)
       .map((d) => ({ key: `custom:${d.key}`, label: `${d.label} (${t('export.customSuffix', 'custom')})`, required: false })),
   ]
+  const matchableTargets = TARGET_FIELDS.filter((field) =>
+    !['id', 'attachments', 'logo', 'customFields'].includes(field.key)
+      && (!field.key.startsWith('custom:') || fieldDefs.some((def) => `custom:${def.key}` === field.key && !def.hidden && !def.private)),
+  )
 
   const [tab, setTab] = useState<'import' | 'export'>('import')
 
@@ -208,7 +222,11 @@ export function ImportExport() {
   const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number; serverSaved: boolean; warnings: number } | null>(null)
   const [source, setSource] = useState<ParsedImport | null>(null)
   const [fileName, setFileName] = useState('')
-  const [matchFields, setMatchFields] = useState<string[]>(['id', 'name', 'city', 'ipAddress', 'port', 'username', 'password', 'email'])
+  const [matchFields, setMatchFields] = useState<string[]>(readAttachmentMatchFields)
+  useEffect(() => {
+    try { localStorage.setItem(ATTACHMENT_MATCH_FIELDS_KEY, JSON.stringify(matchFields)) } catch { /* matching still works for this session */ }
+  }, [matchFields])
+  const activeMatchFields = matchFields.filter((field) => matchableTargets.some((target) => target.key === field))
   const [matchingAttachments, setMatchingAttachments] = useState(false)
   const sourceFilesRef = useRef<File[]>([])
   const [mapping, setMapping] = useState<Record<string, string>>({})
@@ -248,12 +266,12 @@ export function ImportExport() {
   const [naming, setNaming] = useImageNaming()
   const attachmentScanKey = (activeMapping: Record<string, string> = mapping) => JSON.stringify({
     mapping: activeMapping,
-    matchFields: [...matchFields].sort(),
+    matchFields: [...activeMatchFields].sort(),
     naming: { enabled: naming.enabled, fields: naming.fields },
   })
   const completedAttachmentScan = useRef('')
   const scanAttachments = async (activeMapping: Record<string, string> = mapping) => {
-    const parsed = await parseImportFiles(sourceFilesRef.current, fieldDefs, naming, matchFields, activeMapping)
+    const parsed = await parseImportFiles(sourceFilesRef.current, fieldDefs, naming, activeMatchFields, activeMapping)
     setSource(parsed)
     completedAttachmentScan.current = attachmentScanKey(activeMapping)
     return parsed
@@ -375,7 +393,7 @@ export function ImportExport() {
     setParseProgress(0)
     try {
       sourceFilesRef.current = files
-      const parsed = await parseImportFiles(files, fieldDefs, naming, matchFields, undefined, (ratio) => setParseProgress(Math.round(ratio * 100)))
+      const parsed = await parseImportFiles(files, fieldDefs, naming, activeMatchFields, undefined, (ratio) => setParseProgress(Math.round(ratio * 100)))
       if (!parsed.rows.length) throw new Error(t('io.noDataRows', 'The file has a header but no data rows'))
       setSource(parsed)
       const label = files.find((file) => /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name))?.name ?? files[0].name
@@ -1007,10 +1025,10 @@ export function ImportExport() {
                 <div className="stack-3 p-4" style={{ borderTop: '1px solid var(--line-subtle)', background: 'var(--bg-inset)' }}>
                   <div>
                     <div className="t-sm fw-550">{t('io.matchFieldsTitle', 'Match attachments using these fields')}</div>
-                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'Choose one or more company fields. Their values are matched in folder names, file names and email content; files with conflicting or ambiguous evidence are left unattached and reported.')}</p>
+                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'All selected criteria must match the same company. Company ID, name and city are fallback matches only when no fields are selected; ambiguous files are left unattached and reported.')}</p>
                   </div>
                   <div className="row gap-2 flex-wrap">
-                    {TARGET_FIELDS.filter((field) => !['attachments', 'logo', 'customFields'].includes(field.key)).map((field) => (
+                    {matchableTargets.map((field) => (
                       <label key={field.key} className="chip" data-active={matchFields.includes(field.key) || undefined} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                         <input
                           type="checkbox"
@@ -1027,6 +1045,10 @@ export function ImportExport() {
                     <Button size="sm" variant="secondary" icon="search" loading={matchingAttachments} disabled={matchingAttachments} onClick={() => void rescanAttachments()}>
                       {t('io.rescanAttachments', 'Re-scan attachments')}
                     </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setMatchFields([...DEFAULT_MATCH_FIELDS])}>
+                      {t('action.reset', 'Reset')} {t('io.matchDefaults', 'to defaults')}
+                    </Button>
+                    <span className="t-xs t-subtle">{t('io.matchFieldCount', '{n} field(s) selected').replace('{n}', String(activeMatchFields.length))}</span>
                     <span className="t-xs t-subtle">{t('io.matchFilenameExample', 'Example: IP address matches 192.168.1.101_80_admin_12345_01.jpg')}</span>
                   </div>
                 </div>

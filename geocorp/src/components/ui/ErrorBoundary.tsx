@@ -107,7 +107,7 @@ export class ErrorBoundary extends Component<Props, State> {
         <div style={{ minWidth: 0 }}>
           <div className="t-sm fw-600">{scope}</div>
           <p className="t-xs t-muted" style={{ marginTop: 3 }}>
-            {tr('boundary.restUsable', 'The rest of the app is still usable. Nothing was lost — your records are stored locally.')}
+            {tr('boundary.restUsable', 'The rest of the app is still usable. The server database is the source of truth; retry any action that did not finish.')}
           </p>
           <code className="crash__message">{message}</code>
           <div className="row" style={{ gap: 'var(--sp-2)', marginTop: 'var(--sp-3)' }}>

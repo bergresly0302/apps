@@ -164,7 +164,30 @@ function startScheduler(root: string) {
 const FILE_URL_RE = /\/api\/files\/([a-f0-9]{64})/g
 export function verifyData(root: string, repair = false) {
   const db = openDb(root)
-  const integrity = (db.prepare('PRAGMA integrity_check').all() as { integrity_check: string }[]).map((r) => r.integrity_check)
+  let integrity = (db.prepare('PRAGMA integrity_check').all() as { integrity_check: string }[]).map((r) => r.integrity_check)
+  let databaseRepair: 'not-requested' | 'completed' | 'failed' | 'restore-required' = 'not-requested'
+  let maintenanceBackup: string | null = null
+  if (repair) {
+    if (integrity.length !== 1 || integrity[0] !== 'ok') {
+      /* SQLite cannot safely reconstruct corrupted pages in place. Preserve
+         the current file and require an explicit restore from a verified backup. */
+      databaseRepair = 'restore-required'
+    } else {
+      try {
+        const maintenanceDir = path.join(root, 'data', 'maintenance')
+        fs.mkdirSync(maintenanceDir, { recursive: true })
+        maintenanceBackup = `geocorp-pre-repair-${new Date().toISOString().replace(/[:.]/g, '-')}.sqlite`
+        const backupPath = path.join(maintenanceDir, maintenanceBackup)
+        db.exec(`VACUUM INTO '${backupPath.replace(/'/g, "''")}'`)
+        db.exec('PRAGMA optimize')
+        db.exec('VACUUM')
+        integrity = (db.prepare('PRAGMA integrity_check').all() as { integrity_check: string }[]).map((r) => r.integrity_check)
+        databaseRepair = integrity.length === 1 && integrity[0] === 'ok' ? 'completed' : 'failed'
+      } catch {
+        databaseRepair = 'failed'
+      }
+    }
+  }
   const companies = liveCompanies(root)
   const referenced = new Set<string>()
   const missing: { companyId: string; name: string; file: string }[] = []
@@ -196,6 +219,8 @@ export function verifyData(root: string, repair = false) {
   return {
     ok: integrity.length === 1 && integrity[0] === 'ok' && missing.length === 0,
     database: integrity.length === 1 && integrity[0] === 'ok' ? 'ok' : integrity.slice(0, 10),
+    databaseRepair,
+    maintenanceBackup,
     records: companies.length,
     files: { stored: stored.length, referenced: referenced.size, missing, unused: removable.length, removed: repair ? removable.length : 0, inline: inlineFiles },
     openConflicts,

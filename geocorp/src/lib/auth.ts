@@ -236,7 +236,7 @@ async function api(method: string, url: string, body?: unknown): Promise<ApiResu
   try {
     const session = getSession()
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 10_000) : null
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 5_000) : null
     const res = await fetch(url, {
       method,
       signal: ctrl?.signal,

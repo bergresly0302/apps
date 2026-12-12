@@ -1,27 +1,21 @@
 /**
  * Profile-file persistence (client side).
  *
- * Same mental model as localStorage — a key/value store that survives reloads
- * — but backed by a real file in the project directory (`data/profile.json`,
- * see `scripts/profile-store.ts`) whenever the dev/preview server is up:
+ * The server's SQLite database is authoritative. Profile endpoints exchange
+ * small configuration metadata only; company rows move through the bounded
+ * record-sync API and are never serialized into a browser persistence cache.
  *
- *  - **Boot:** `prepareProfileStorage()` runs before React renders. If the
- *    profile file exists it is applied over localStorage (the file is the
- *    source of truth), so every record comes back exactly as saved.
- *  - **Saves:** after every persistence tick the store calls
- *    `scheduleProfileSave()`; a debounced, serialized upload writes the whole
- *    record bundle (records/fields/categories) back to the file.
- *  - **Crash safety:** flushes also run on tab-hide, and a `sendBeacon`
- *    fires on unload, so "automatically saved" holds even on close.
- *  - **Fallback:** no server (static hosting) → mode stays `fallback`, the
- *    app keeps working from browser storage exactly as before.
- *
- * Device-local state (signed-in actor, notifications) stays in browser
- * storage on purpose — it is not company data. UI preferences travel with
- * the envelope (they are part of the experience, not the session).
+ *  - **Boot:** `prepareProfileStorage()` requests a metadata-only profile
+ *    summary before React renders. The registry is fetched from `/api/sync`
+ *    in bounded pages and retained only in runtime memory for display.
+ *  - **Saves:** `scheduleProfileSave()` sends small form/field/category
+ *    metadata. Company edits are committed record-by-record through sync.
+ *  - **Crash safety:** unsent sync metadata is queued separately; a successful
+ *    response from SQLite is the only confirmation that a company change saved.
+ *  - **No server:** the client cannot persist or sync company data; browser
+ *    storage is not treated as an alternate database.
  */
 import { PROFILE_FLUSHED_EVENT } from './events'
-import { readCached } from './browserStore'
 
 export const PROFILE_KEYS = {
   records: 'geocorp.records.v1',
@@ -115,28 +109,23 @@ const emit = () => { for (const fn of listeners) fn() }
 
 export const getProfileStatus = (): ProfileStatus => ({ mode, savedAt, saving, error })
 
+let profileForm: unknown = null
+export const setProfileForm = (form: unknown): void => { profileForm = form }
+export const getProfileForm = <T,>(fallback: T): T =>
+  profileForm && typeof profileForm === 'object' ? profileForm as T : fallback
+
 const bundleFromLocal = (): Record<string, unknown> => {
   const data: Record<string, unknown> = {}
   for (const key of Object.values(PROFILE_KEYS)) {
-    /* A very large registry may live only in IndexedDB (localStorage full);
-       readCached still has it, so the form definition keeps syncing. */
-    const raw = key === PROFILE_KEYS.records ? readCached(key) : localStorage.getItem(key)
+    /* Records are written only through the server's field-level sync API.
+       Never read or serialize the browser's legacy whole-registry cache. */
+    if (key === PROFILE_KEYS.records) continue
+    const raw = localStorage.getItem(key)
     if (!raw) continue
-    try {
-      const value = JSON.parse(raw)
-      if (key === PROFILE_KEYS.records && value && typeof value === 'object' && !Array.isArray(value)) {
-        /* Company records travel through the field-level sync (recordSync.ts)
-           — only the form definition rides the envelope. */
-        const { companies: _companies, ...rest } = value as { companies?: unknown; [k: string]: unknown }
-        data[key] = rest
-        continue
-      }
-      data[key] = value
-    } catch {
-      /* plain string preferences (layer ids, the display side) travel as strings */
-      data[key] = raw
-    }
+    try { data[key] = JSON.parse(raw) }
+    catch { data[key] = raw } /* plain string preferences */
   }
+  if (profileForm && typeof profileForm === 'object') data[PROFILE_KEYS.records] = { form: profileForm }
   return data
 }
 
@@ -145,10 +134,16 @@ const applyBundle = (data: Record<string, unknown>, when: string | null) => {
     const value = data[key]
     if (value === undefined) continue
     try {
-      localStorage.setItem(key, JSON.stringify(value))
-    } catch {
-      /* storage unavailable — boot continues with whatever is readable */
-    }
+      if (key === PROFILE_KEYS.records && value && typeof value === 'object' && !Array.isArray(value)) {
+        const { companies: _companies, form, ...rest } = value as { companies?: unknown; form?: unknown; [k: string]: unknown }
+        profileForm = form && typeof form === 'object' ? form : null
+        /* Keep other small record metadata only; never cache companies or form. */
+        if (Object.keys(rest).length) localStorage.setItem(key, JSON.stringify(rest))
+        else localStorage.removeItem(key)
+      } else {
+        localStorage.setItem(key, JSON.stringify(value))
+      }
+    } catch { /* storage unavailable — boot continues with whatever is readable */ }
   }
   savedAt = when
 }
@@ -169,8 +164,10 @@ const beaconFlush = () => {
 export async function prepareProfileStorage(opts?: { apply?: boolean }): Promise<void> {
   if (started) return
   started = true
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timeout = controller ? setTimeout(() => controller.abort(), 4_000) : null
   try {
-    const res = await fetch('/api/profile', { headers: { accept: 'application/json' } })
+    const res = await fetch('/api/profile?summary=1', { credentials: 'same-origin', headers: { accept: 'application/json' }, signal: controller?.signal, cache: 'no-store' })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const body = (await res.json()) as {
       ok?: boolean
@@ -192,6 +189,8 @@ export async function prepareProfileStorage(opts?: { apply?: boolean }): Promise
   } catch (e) {
     mode = 'fallback'
     error = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (timeout !== null) clearTimeout(timeout)
   }
   if (mode === 'file') {
     window.addEventListener('beforeunload', () => { if (dirty) beaconFlush() })
@@ -241,10 +240,15 @@ export async function flushProfile(opts?: { force?: boolean }): Promise<void> {
   emit()
   const data = bundleFromLocal()
   flushing = (async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timeout = controller ? setTimeout(() => controller.abort(), 15_000) : null
     try {
       const res = await fetch('/api/profile', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        signal: controller?.signal,
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        cache: 'no-store',
         /* `since` is the revision we have seen — the server only applies
            envelope (non-company) keys when it is not stale, so a late boot
            flush can never clobber meta another device already wrote. */
@@ -270,6 +274,7 @@ export async function flushProfile(opts?: { force?: boolean }): Promise<void> {
       dirty = true
       error = e instanceof Error ? e.message : String(e)
     } finally {
+      if (timeout !== null) clearTimeout(timeout)
       saving = false
       flushing = null
       emit()

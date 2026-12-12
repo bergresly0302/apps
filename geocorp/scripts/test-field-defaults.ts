@@ -9,6 +9,7 @@ import { SEED_FIELD_DEFS } from '../src/lib/customFields'
 import {
   defaultFromDef,
   defaultToStored,
+  hasDisplayValue,
   makeField,
   liveStatusDefinitions,
   statusChoices,
@@ -40,6 +41,17 @@ ok('boolean and multi defaults take their control shapes', () => {
   assert.equal(defaultFromDef({ type: 'boolean', defaultValue: 'true' }), true)
   assert.equal(defaultFromDef({ type: 'boolean', defaultValue: 'false' }), false)
   assert.deepEqual(defaultFromDef({ type: 'multiselect', defaultValue: 'a, b , c' }), ['a', 'b', 'c'])
+})
+
+ok('company data views show populated text and valid false/zero values but omit blanks', () => {
+  assert.equal(hasDisplayValue('  Acme Corporation  '), true)
+  assert.equal(hasDisplayValue('   '), false)
+  assert.equal(hasDisplayValue(null), false)
+  assert.equal(hasDisplayValue(''), false)
+  assert.equal(hasDisplayValue(0), true)
+  assert.equal(hasDisplayValue(false), true)
+  assert.equal(hasDisplayValue([]), false)
+  assert.equal(hasDisplayValue(['Region A']), true)
 })
 
 ok('control values coerce back to stored text', () => {

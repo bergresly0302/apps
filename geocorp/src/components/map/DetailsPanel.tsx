@@ -9,6 +9,7 @@ import {
   fieldTypeMeta,
   formatFieldValue,
   groupFields,
+  hasDisplayValue,
   readField,
   type CustomFieldDef,
 } from '../../lib/customFields'
@@ -52,10 +53,22 @@ export function DetailsPanel({
   const [tab, setTab] = useState<'overview' | 'media' | 'record'>('overview')
   const [confirmArchive, setConfirmArchive] = useState(false)
 
-  /* The definition list is the source of truth: every visible field is shown,
-     grouped by the same headings the create panel uses. */
-  /* Same seven sections, same order, as the create panel. */
-  const fieldGroups = useMemo(() => groupFields(fieldDefs, (d) => !d.hidden && d.key !== 'photos' && (!d.private || d.type === 'password'), formSections), [fieldDefs, formSections])
+  /* Only active company fields with actual values belong in a read view. This
+     keeps hidden, private, form-only, and empty fields out of both the registry
+     details and the map viewer while preserving text values verbatim. */
+  const locationKeys = new Set(['address', 'city', 'region', 'governorate', 'country', 'lat', 'lng'])
+  const activeLocationFields = fieldDefs.filter((def) =>
+    !def.hidden && !def.private && locationKeys.has(def.key) && hasDisplayValue(readField(company, def)),
+  )
+  const latitudeDef = fieldDefs.find((def) => def.key === 'lat' && !def.hidden && !def.private)
+  const longitudeDef = fieldDefs.find((def) => def.key === 'lng' && !def.hidden && !def.private)
+  const coordinatesVisible = Boolean(latitudeDef && longitudeDef && hasDisplayValue(readField(company, latitudeDef)) && hasDisplayValue(readField(company, longitudeDef)))
+  const descriptionVisible = fieldDefs.some((def) => def.key === 'description' && !def.hidden && !def.private) && hasDisplayValue(company.description)
+  const fieldGroups = useMemo(() => groupFields(
+    fieldDefs,
+    (d) => !d.hidden && !d.private && d.key !== 'photos' && d.key !== 'description' && !locationKeys.has(d.key) && hasDisplayValue(readField(company, d)),
+    formSections,
+  ), [fieldDefs, formSections, company])
 
   /* Editing is only offered where the record can be changed — and never in
      the map viewer, which is a pure display surface. */
@@ -134,35 +147,40 @@ export function DetailsPanel({
           <>
             <section className="dp-section">
               <h3 className="dp-section__title">{t('details.companyOverview')}</h3>
-              <p className="dp-text">{company.description || t('details.noDescription')}</p>
+              {descriptionVisible && <p className="dp-text">{company.description}</p>}
               <div className="dp-tags">
-                {company.tags.map((t) => <Badge key={t} tone="neutral">{t}</Badge>)}
+                {fieldDefs.some((def) => def.key === 'tags' && !def.hidden && !def.private) && company.tags.map((tag) => <Badge key={tag} tone="neutral">{tag}</Badge>)}
                 {status && <Badge tone={(status.tone as 'success')} dot>{status.name}</Badge>}
               </div>
             </section>
 
-            <section className="dp-section">
-              <h3 className="dp-section__title">{t('details.locationWgs')}</h3>
-              <p className="dp-text">
-                {[company.address, company.city, company.region, company.country].filter(Boolean).join(', ')}
-              </p>
-              <div className="dp-copy-row">
-                <code className="dp-coords">
-                  {formatCoord(company.lat)}, {formatCoord(company.lng)}
-                </code>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon="copy"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(`${company.lat}, ${company.lng}`)
-                    toast('Coordinates copied to clipboard')
-                  }}
-                >
-                  Copy
-                </Button>
-              </div>
-            </section>
+            {Boolean(activeLocationFields.some((def) => def.key !== 'lat' && def.key !== 'lng') || coordinatesVisible) && (
+              <section className="dp-section">
+                <h3 className="dp-section__title">{t('details.locationWgs')}</h3>
+                {activeLocationFields.filter((def) => def.key !== 'lat' && def.key !== 'lng').map((def) => (
+                  <div className="dp-field" key={def.id}>
+                    <span className="dp-field__label">{t(`field.${def.key}`, def.label)}</span>
+                    <span className="dp-field__value">{renderValue(def, readField(company, def))}</span>
+                  </div>
+                ))}
+                {coordinatesVisible && (
+                  <div className="dp-copy-row">
+                    <code className="dp-coords">{formatCoord(company.lat)}, {formatCoord(company.lng)}</code>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="copy"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(`${company.lat}, ${company.lng}`)
+                        toast('Coordinates copied to clipboard')
+                      }}
+                    >
+                      Copy
+                    </Button>
+                  </div>
+                )}
+              </section>
+            )}
 
             {fieldGroups.map((group) => (
               <section key={group.id} className="dp-section">

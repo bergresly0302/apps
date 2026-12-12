@@ -5,8 +5,10 @@ import { PhotoGallery } from './PhotoGallery'
 import type { Company, Category, StatusDef } from '../../lib/types'
 import { formatCoord } from '../../lib/normalize'
 import { ErrorBoundary } from '../ui/ErrorBoundary'
-import { useT } from '../../lib/i18n'
+import { currentLang, useT } from '../../lib/i18n'
 import { categoryLabel } from '../../lib/categoryLabels'
+import { formatFieldValue, hasDisplayValue, readField } from '../../lib/customFields'
+import { useStore } from '../../lib/store'
 
 /**
  * Persistent, marker-anchored popup.
@@ -41,6 +43,7 @@ export function MapPopup({
   onCenter: () => void
 }) {
   const t = useT()
+  const { fieldDefs } = useStore()
   const ref = useRef<HTMLDivElement>(null)
   const [size, setSize] = useState({ w: 302, h: 430 })
 
@@ -82,9 +85,26 @@ export function MapPopup({
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  const short = company.description.length > 80
-    ? `${company.description.slice(0, 77).trimEnd()}…`
-    : company.description
+  const summaryDef = fieldDefs.find((def) => def.key === 'summary' && !def.hidden && !def.private)
+  const descriptionDef = fieldDefs.find((def) => def.key === 'description' && !def.hidden && !def.private)
+  const popupText = summaryDef && hasDisplayValue(company.summary)
+    ? company.summary
+    : descriptionDef && hasDisplayValue(company.description) ? company.description : ''
+  const short = popupText.length > 80
+    ? `${popupText.slice(0, 77).trimEnd()}…`
+    : popupText
+  const facts = fieldDefs
+    .filter((def) => !def.hidden && !def.private && ![
+      'name', 'description', 'summary', 'photos', 'logo', 'lat', 'lng',
+      'categoryId', 'statusId',
+    ].includes(def.key))
+    .map((def) => ({ def, value: readField(company, def) }))
+    .filter(({ def, value }) => def.type !== 'password' && hasDisplayValue(value))
+  const coordinatesVisible = ['lat', 'lng'].every((key) => {
+    const def = fieldDefs.find((field) => field.key === key && !field.hidden && !field.private)
+    return Boolean(def && hasDisplayValue(readField(company, def)))
+  })
+  const locale = currentLang() === 'ar' ? 'ar-EG' : 'en-GB'
 
   return (
     <ErrorBoundary scope="This company's summary" compact onReset={onClose}>
@@ -119,28 +139,24 @@ export function MapPopup({
       <div className="map-popup__body">
         <PhotoGallery photos={company.photos} name={company.name} />
 
-        <p className="map-popup__desc">{short}</p>
+        {short && <p className="map-popup__desc">{short}</p>}
 
-        <dl className="map-popup__facts">
-          <div>
-            <dt><Icon name="pin" size={11} /> {t('common.address')}</dt>
-            <dd>{[company.address, company.city, company.country].filter(Boolean).join(', ')}</dd>
-          </div>
-          <div>
-            <dt><Icon name="phone" size={11} /> {t('common.phone')}</dt>
-            <dd>{company.phone || '—'}</dd>
-          </div>
-          <div>
-            <dt><Icon name="mail" size={11} /> {t('common.email')}</dt>
-            <dd><a href={`mailto:${company.email}`}>{company.email || '—'}</a></dd>
-          </div>
-          <div>
-            <dt><Icon name="compass" size={11} /> WGS84</dt>
-            <dd className="t-num">
-              {formatCoord(company.lat, 5)}, {formatCoord(company.lng, 5)}
-            </dd>
-          </div>
-        </dl>
+        {Boolean(facts.length || coordinatesVisible) && (
+          <dl className="map-popup__facts">
+            {facts.map(({ def, value }) => (
+              <div key={def.id}>
+                <dt>{t(`field.${def.key}`, def.label)}</dt>
+                <dd>{formatFieldValue(def, value as never, (key, fallback) => t(key, fallback), locale)}</dd>
+              </div>
+            ))}
+            {coordinatesVisible && (
+              <div>
+                <dt><Icon name="compass" size={11} /> WGS84</dt>
+                <dd className="t-num">{formatCoord(company.lat, 5)}, {formatCoord(company.lng, 5)}</dd>
+              </div>
+            )}
+          </dl>
+        )}
       </div>
 
       <footer className="map-popup__foot">

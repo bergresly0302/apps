@@ -8,6 +8,8 @@ import { sessionHeaders } from '../lib/auth'
 interface VerifyReport {
   ok: boolean
   database: 'ok' | string[]
+  databaseRepair?: 'not-requested' | 'completed' | 'failed' | 'restore-required'
+  maintenanceBackup?: string | null
   records: number
   files: { stored: number; referenced: number; missing: { companyId: string; name: string; file: string }[]; unused: number; removed: number; inline: number }
   openConflicts: number
@@ -39,7 +41,14 @@ export function VerifyDataButton() {
       if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`)
       setReport(body)
       setOpen(true)
-      if (repair) toast(t('verify.removed', '{n} unused file(s) removed').replace('{n}', String(body.files.removed)), 'success')
+      if (repair) {
+        const detail = body.databaseRepair === 'completed'
+          ? t('verify.repairDone', 'Database backed up, compacted, and integrity-checked')
+          : body.databaseRepair === 'restore-required'
+            ? t('verify.restoreHint', 'Database corruption was found; restore the latest verified backup before writing more data.')
+            : t('verify.repairFailed', 'Database maintenance could not be completed; the safety copy was retained.')
+        toast(`${detail}. ${t('verify.removed', '{n} unused file(s) removed').replace('{n}', String(body.files.removed))}`, body.databaseRepair === 'completed' ? 'success' : 'warning')
+      }
     } catch (e) {
       toast(e instanceof Error && e.message !== 'Failed to fetch' ? e.message : t('pwd.offline', 'The GeoCorp server is not reachable. Check the connection and try again.'), 'error')
     } finally {
@@ -64,9 +73,9 @@ export function VerifyDataButton() {
         description={t('verify.description', 'Checked on the GeoCorp server just now.')}
         footer={
           <>
-            {actor.roleId === 'admin' && (report?.files.unused ?? 0) > 0 && (
-              <Button variant="secondary" icon="trash" loading={busy} onClick={() => { void run(true) }}>
-                {t('verify.removeUnused', 'Remove {n} unused file(s)').replace('{n}', String(report?.files.unused ?? 0))}
+            {actor.roleId === 'admin' && (
+              <Button variant="secondary" icon="database" loading={busy} onClick={() => { void run(true) }}>
+                {t('verify.repairButton', 'Repair database')}
               </Button>
             )}
             <Button variant="primary" onClick={() => setOpen(false)}>{t('common.close', 'Close')}</Button>
@@ -80,6 +89,13 @@ export function VerifyDataButton() {
               <div className="flex-1"><strong>{report.ok ? t('verify.allGood', 'Everything checks out.') : t('verify.problems', 'Problems were found — see below.')}</strong></div>
             </div>
             {row(t('verify.database', 'Database integrity'), report.database === 'ok' ? t('verify.ok', 'OK') : t('verify.damaged', 'Damaged'), report.database === 'ok' ? 'success' : 'danger')}
+            {report.databaseRepair && report.databaseRepair !== 'not-requested' && row(
+              t('verify.repairStatus', 'Database repair'),
+              report.databaseRepair === 'completed' ? t('verify.repairDone', 'Backed up, compacted, and integrity-checked')
+                : report.databaseRepair === 'restore-required' ? t('verify.restoreHint', 'Restore from a verified backup')
+                  : t('verify.repairFailed', 'Could not complete maintenance'),
+              report.databaseRepair === 'completed' ? 'success' : 'danger',
+            )}
             {row(t('verify.records', 'Records'), report.records)}
             {row(t('verify.filesStored', 'Files on the server'), report.files.stored)}
             {row(t('verify.filesReferenced', 'Files used by records'), report.files.referenced)}

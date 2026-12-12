@@ -12,7 +12,7 @@ import { BasemapToggle } from '../components/map/BasemapToggle'
 import { useRasterLayers } from '../components/map/useRasterLayers'
 import { PhotoGallery } from '../components/map/PhotoGallery'
 import { useStore } from '../lib/store'
-import { coord, dateTime, money, num, relative } from '../lib/format'
+import { coord, dateTime, relative } from '../lib/format'
 import { statuses } from '../lib/seed'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { useT } from '../lib/i18n'
@@ -21,7 +21,7 @@ import { LazyCompanyForm as CompanyForm } from '../components/LazyCompanyForm'
 import { ContactDialog, LinkIcon, LocationEditor, RecordHistory, TagEditor } from '../components/company/RecordPanels'
 import { documentFromFile, downloadAttachment, mailHref, printHtml, recordPrintHtml, telHref, websiteHref } from '../lib/recordActions'
 import { fileToAttachment } from '../lib/photoStore'
-import { formatFieldValue, readField, liveStatusDefinitions, fieldOptionLabel } from '../lib/customFields'
+import { formatFieldValue, hasDisplayValue, readField, liveStatusDefinitions } from '../lib/customFields'
 import { currentLang } from '../lib/i18n'
 import type { AttachedFile, Contact } from '../lib/types'
 
@@ -70,6 +70,19 @@ export function CompanyDetail() {
 
   const cat = categories.find((c) => c.id === company.categoryId)
   const st = liveStatuses.find((s) => s.id === company.statusId)
+  const contactFieldKeys = new Set(['email', 'phone', 'website', 'address', 'city', 'region', 'governorate', 'country'])
+  const visibleCompanyFields = fieldDefs.filter((def) =>
+    !def.hidden && !def.private && !['name', 'categoryId', 'statusId', 'description', 'tags', 'photos', 'logo', 'lat', 'lng'].includes(def.key)
+      && hasDisplayValue(readField(company, def)),
+  )
+  const profileFields = visibleCompanyFields.filter((def) => !contactFieldKeys.has(def.key))
+  const contactFields = visibleCompanyFields.filter((def) => contactFieldKeys.has(def.key))
+  const displayField = (def: typeof fieldDefs[number]) => formatFieldValue(
+    def,
+    readField(company, def) as never,
+    (key, fallback) => t(key, fallback),
+    currentLang() === 'ar' ? 'ar-EG' : 'en-GB',
+  )
 
   const openEdit = () => setEditOpen(true)
   const requireEdit = (fn: () => void) => guard('companies.edit', fn)
@@ -175,10 +188,10 @@ export function CompanyDetail() {
   const mail = mailHref(company.email)
   const web = websiteHref(company.website)
 
-  const detailRow = (label: string, value: React.ReactNode) => {
+  const detailRow = (label: string, value: React.ReactNode, key?: string) => {
     if (value === null || value === undefined || value === '' || value === '—') return null
     return (
-      <div className="detail-row">
+      <div className="detail-row" key={key}>
         <span className="t-xs t-subtle">{label}</span>
         <span className="t-sm">{value}</span>
       </div>
@@ -262,36 +275,24 @@ export function CompanyDetail() {
             <div className="stack-5">
               <Card title={t('detail.profile')}>
                 <div className="detail-grid">
-                  {detailRow(t('detail.legalName'), company.name)}
                   {detailRow(t('detail.category'), cat ? categoryLabel(t, cat) : undefined)}
                   {detailRow(t('common.status'), st?.name)}
-                  {detailRow(t('field.type', 'Type'), fieldOptionLabel(fieldDefs, 'type', company.type, t))}
-                  {detailRow(t('field.importance', 'Importance'), fieldOptionLabel(fieldDefs, 'importance', company.importance, t))}
-                  {detailRow(t('detail.registrationNo'), company.registerCode)}
-                  {detailRow(t('field.serialNumber', 'Serial number'), company.serialNumber)}
-                  {detailRow(t('field.governorate', 'Governorate'), company.governorate)}
-                  {detailRow(t('field.ipAddress', 'IP address'), company.ipAddress)}
-                  {detailRow(t('field.port', 'Port'), company.port)}
-                  {detailRow(t('field.username', 'Username'), company.username)}
-                  {detailRow(t('detail.logoPath', 'Logo file path'), company.logo?.path)}
-                  {detailRow(t('field.note', 'Note'), company.note)}
-                  {detailRow(t('detail.employees'), company.employees === null ? null : num(company.employees))}
-                  {detailRow(t('detail.annualRevenue'), company.revenue === null ? null : money(company.revenue))}
-                  {detailRow(t('detail.revenuePerEmployee'), company.employees !== null && company.revenue !== null && company.employees > 0 ? money(company.revenue / company.employees) : null)}
+                  {profileFields.map((def) => detailRow(t(`field.${def.key}`, def.label), displayField(def), def.id))}
                 </div>
-                {(company.description || company.tags.length > 0) && <div className="divider" style={{ margin: 'var(--sp-4) 0' }} />}
-                {company.description && <p className="t-sm t-muted" style={{ lineHeight: 1.65 }}>{company.description}</p>}
-                {company.tags.length > 0 && <TagEditor tags={company.tags} editable={editable} onChange={(tags) => updateCompany(company.id, { tags })} />}
+                {company.description && fieldDefs.some((def) => def.key === 'description' && !def.hidden && !def.private) && (
+                  <>
+                    <div className="divider" style={{ margin: 'var(--sp-4) 0' }} />
+                    <p className="t-sm t-muted" style={{ lineHeight: 1.65 }}>{company.description}</p>
+                  </>
+                )}
+                {company.tags.length > 0 && fieldDefs.some((def) => def.key === 'tags' && !def.hidden && !def.private) && (
+                  <TagEditor tags={company.tags} editable={editable} onChange={(tags) => updateCompany(company.id, { tags })} />
+                )}
               </Card>
 
               <Card title={t('detail.contactInfo')}>
                 <div className="detail-grid">
-                  {detailRow(t('detail.email'), mail ? <a href={mail} dir="ltr" style={{ color: 'var(--accent)' }}>{company.email}</a> : company.email)}
-                  {detailRow(t('detail.phone'), tel ? <a href={tel} dir="ltr" style={{ color: 'var(--accent)' }}>{company.phone}</a> : company.phone)}
-                  {detailRow(t('detail.website'), web ? <a href={web} target="_blank" rel="noopener noreferrer" dir="ltr" style={{ color: 'var(--accent)' }}>{company.website.replace(/^https?:\/\//, '')}</a> : company.website)}
-                  {detailRow(t('detail.address'), company.address)}
-                  {detailRow(t('detail.city'), company.city)}
-                  {detailRow(t('detail.country'), company.country)}
+                  {contactFields.map((def) => detailRow(t(`field.${def.key}`, def.label), displayField(def), def.id))}
                 </div>
               </Card>
 
@@ -364,9 +365,11 @@ export function CompanyDetail() {
                     <BasemapToggle className="basemap-toggle--overlay" />
                   </div>
                   <div className="detail-grid p-5">
-                    {detailRow(t('detail.coordinates'), coord(company.lat, company.lng))}
-                    {detailRow(t('detail.datum'), 'WGS 84')}
-                    {detailRow(t('detail.streetAddress'), company.address)}
+                    {fieldDefs.some((def) => def.key === 'lat' && !def.hidden && !def.private)
+                      && fieldDefs.some((def) => def.key === 'lng' && !def.hidden && !def.private)
+                      ? detailRow(t('detail.coordinates'), coord(company.lat, company.lng)) : null}
+                    {fieldDefs.some((def) => def.key === 'address' && !def.hidden && !def.private)
+                      ? detailRow(t('detail.streetAddress'), company.address) : null}
                   </div>
                 </>
               ) : (

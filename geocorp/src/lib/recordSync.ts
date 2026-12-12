@@ -444,7 +444,7 @@ export async function pushQueued(companies: Company[], actor: string): Promise<P
   const allResults: PushResultRow[] = []
   let rev = getSyncRev()
   let sentCount = 0
-  const maxRecords = 50
+  const maxRecords = 100
   const maxPayloadBytes = 4 * 1024 * 1024
   const batches: Record<string, unknown>[][] = []
   let batch: Record<string, unknown>[] = []
@@ -481,17 +481,25 @@ export async function pushQueued(companies: Company[], actor: string): Promise<P
 
   for (const changesBatch of batches) {
     let res: Response
+    let body: { ok?: boolean; rev?: number; results?: PushResultRow[]; error?: string } | null
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timeout = controller ? setTimeout(() => controller.abort(), 30_000) : null
     try {
       res = await fetch('/api/sync', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', ...sessionHeaders() },
+        credentials: 'same-origin',
+        signal: controller?.signal,
+        headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
         body: JSON.stringify({ device: deviceId(), actor, changes: changesBatch }),
+        cache: 'no-store',
       })
+      body = await res.json().catch(() => null) as typeof body
     } catch (e) {
-      const error = e instanceof Error ? e.message : String(e)
+      const error = e instanceof Error && e.name === 'AbortError' ? 'Sync request timed out after 30 seconds' : e instanceof Error ? e.message : String(e)
       return { ok: false, error, offline: true, sent: sentCount, results: allResults, rev }
+    } finally {
+      if (timeout !== null) clearTimeout(timeout)
     }
-    const body = (await res.json().catch(() => null)) as { ok?: boolean; rev?: number; results?: PushResultRow[]; error?: string } | null
     if (!res.ok || !body?.ok || !Array.isArray(body.results)) {
       return {
         ok: false, status: res.status, sent: sentCount, results: allResults, rev,

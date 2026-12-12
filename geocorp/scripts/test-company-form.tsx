@@ -238,10 +238,12 @@ async function main() {
 
 /* 7 — duplicate warning: the same name + city as an existing record. */
 {
+  /* Start a fresh first-run store so its bundled sample record is present. */
+  localStorage.removeItem('geocorp.form.v1')
   const m = await mount(wrap(<Harness onCloseSpy={() => {}} />))
   const name = m.container.querySelector<HTMLInputElement>('#cf-name')
   const city = m.container.querySelector<HTMLInputElement>('#cf-city')
-  if (name) await typeInto(name, 'acme  holding')
+  if (name) await typeInto(name, 'helios  manufacturing')
   if (city) await typeInto(city, 'SOFIA')
   ok('duplicate: warning shown for the same name + city', (doc.body.textContent ?? '').includes('already exists'))
   ok('duplicate: offers to open the existing record', Boolean(byText(doc, 'Open it')))

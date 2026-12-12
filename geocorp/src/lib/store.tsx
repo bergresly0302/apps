@@ -62,7 +62,7 @@ import { readDevicePrefs, subscribeDevicePrefs } from './devicePrefs'
 import { mergeAudit, recordAudit, readAudit, subscribeAudit, type AuditEntry } from './audit'
 import { currentLang, translate } from './i18n'
 import { applyUiOverrides, pruneOverrides, type UiOverrides, type ElementStyleOverride } from './uiOverrides'
-import { PROFILE_KEYS, getProfileStatus, markProfileOnline, scheduleProfileSave } from './profileFile'
+import { PROFILE_KEYS, getProfileForm, getProfileStatus, markProfileOnline, scheduleProfileSave, setProfileForm } from './profileFile'
 import { listServerRecords, pullChanges, pushTombstones } from './serverSync'
 import { fetchServerInstance } from './browserReset'
 import { getSyncRev } from './profileFile'
@@ -95,7 +95,7 @@ import { DEVICE_VIEW_KEYS } from './deviceView'
 import { BACKUP_EVENT } from './backup'
 import { collectInline, offloadInline, replaceInline } from './fileStore'
 import { fetchReads, markReadOnServer, pullJournal, queueJournal, type JournalEntry } from './journal'
-import { browserStoreSet, readCached, keepOversized } from './browserStore'
+import { browserStoreSet } from './browserStore'
 import { DEFAULT_SECTIONS, type FormSectionDef } from './customFields'
 
 const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
@@ -215,7 +215,7 @@ function readActor(): Actor {
     return DEFAULT_ACTOR
   }
 }
-const DATA_KEY = PROFILE_KEYS.records
+
 const defaultPrefs: Prefs = {
   theme: 'dark',
   sidebarCollapsed: false,
@@ -247,11 +247,7 @@ function readPrefs(): Prefs {
   }
 }
 
-/**
- * Records live in localStorage so the registry survives a reload — the same
- * guarantee the specification gives for the desktop build's IndexedDB store.
- * Any failure (private mode, quota) degrades to in-memory state.
- */
+/** Persisted server-defined field configuration (company rows are server-only). */
 const FIELD_KEY = PROFILE_KEYS.fields
 
 /**
@@ -340,23 +336,6 @@ function readCategories(): Category[] {
     return clean
   } catch {
     return TAXONOMY_CATEGORIES
-  }
-}
-
-function readData(): { companies: Company[]; form: FormDef } | null {
-  try {
-    const raw = readCached(DATA_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as { companies?: Company[]; form?: FormDef }
-    if (!parsed.companies?.length || !parsed.form) return null
-    /* Older builds (and hand-edited storage) may hold rows the current model
-       cannot render — normalise before anything reads them. */
-    return {
-      companies: parsed.companies.map((c, i) => normalizeCompany(c, c?.id ?? `c-stored-${i}`)),
-      form: parsed.form,
-    }
-  } catch {
-    return null
   }
 }
 
@@ -626,11 +605,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
      and MUST run before the records are normalised below. */
   const [categoryList, setCategoryList] = useState<Category[]>(readCategories)
   const [fieldDefs, setFieldDefs] = useState<CustomFieldDef[]>(readFields)
-  const persisted = useRef(readData()).current
-  const [companies, setCompanies] = useState<Company[]>(
-    () => (persisted?.companies ?? seedCompanies).map((c, i) => normalizeCompany(c, c?.id ?? `c-seed-${i}`)),
-  )
-  const [form, setForm] = useState<FormDef>(persisted?.form ?? seedForm)
+  const [companies, setCompanies] = useState<Company[]>(() => {
+    /* A server-backed session starts blank and hydrates from paged sync. The
+       seed registry is only for an offline/browser-only demo. */
+    if (getProfileStatus().mode === 'file') return []
+    return seedCompanies.map((company, i) => normalizeCompany(company, company?.id ?? `c-seed-${i}`))
+  })
+  const [form, setForm] = useState<FormDef>(() => getProfileForm(seedForm))
   const companiesRef = useRef<Company[]>(companies)
   useEffect(() => { companiesRef.current = companies }, [companies])
   const schedulePushRef = useRef<(delay?: number) => void>(() => undefined)
@@ -787,17 +768,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [companies, online])
 
   useEffect(() => {
-    const json = JSON.stringify({ companies, form })
-    try {
-      localStorage.setItem(DATA_KEY, json)
-    } catch {
-      /* Quota exceeded (large registries): IndexedDB below keeps the data;
-         the older localStorage copy is removed so a reload never shows it. */
-      keepOversized(DATA_KEY, json)
-    }
-    void browserStoreSet(DATA_KEY, json)
+    /* Keep form metadata in runtime memory and send it to the server; do not
+       persist company or form data in browser storage. */
+    setProfileForm(form)
     scheduleProfileSave()
-  }, [companies, form])
+  }, [form])
 
   useEffect(() => {
     registerConfiguredStatusIds(fieldDefs)
@@ -1301,6 +1276,34 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     pushing.current = true
     setSyncState('saving')
     try {
+      /* Imported images/documents may otherwise balloon every record-sync
+         request. Offload pending inline media first with bounded parallelism,
+         then sync compact file URLs. Update the dirty snapshot before push so
+         these URL substitutions are included in the same request. */
+      if (getSession()?.token) {
+        const mediaCandidates = companiesRef.current.filter((company) => dirtyEntry(company.id) && collectInline(company).size > 0)
+        if (mediaCandidates.length) {
+          const uploadedFiles = await offloadInline(mediaCandidates, 2_000)
+          if (uploadedFiles.size) {
+            const next = companiesRef.current.map((company) => replaceInline(company, uploadedFiles))
+            if (next.some((company, index) => company !== companiesRef.current[index])) {
+              trackChanges(trackedRef.current, next)
+              trackedRef.current = next
+              companiesRef.current = next
+              setCompanies(next)
+            }
+          }
+          const stillInline = companiesRef.current.some((company) => dirtyEntry(company.id) && collectInline(company).size > 0)
+          if (stillInline) {
+            pushFailures.current += 1
+            const delay = [1, 2, 5, 10, 20, 30][Math.min(pushFailures.current - 1, 5)] * 1000
+            const error = 'Some attachments could not be uploaded; they remain saved locally and will be retried.'
+            setSyncState(navigator.onLine ? 'error' : 'offline', { error, nextRetryAt: navigator.onLine ? Date.now() + delay : null })
+            if (navigator.onLine) schedulePush(delay)
+            return false
+          }
+        }
+      }
       const out = await pushQueued(companiesRef.current, actorRef.current.name)
       if (out.ok) {
         pushFailures.current = 0
@@ -1319,10 +1322,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLastSyncAt(new Date().toISOString())
       }
       pushFailures.current += 1
-      const delay = [2, 5, 15, 30, 60, 120, 300][Math.min(pushFailures.current - 1, 6)] * 1000
-      setSyncState(out.offline || !navigator.onLine ? 'offline' : 'error', { error: out.error, nextRetryAt: Date.now() + delay })
+      const delay = [1, 2, 5, 10, 20, 30][Math.min(pushFailures.current - 1, 5)] * 1000
+      const offline = out.offline || !navigator.onLine
+      setSyncState(offline ? 'offline' : 'error', { error: out.error, nextRetryAt: offline && !navigator.onLine ? null : Date.now() + delay })
       if (!out.offline) noteSyncError(out.error)
-      schedulePush(delay)
+      /* Do not spin while the browser is offline. The queued work is retained;
+         the online/focus wake-up sends it immediately when connectivity returns. */
+      if (!(offline && !navigator.onLine)) schedulePush(delay)
       return false
     } finally {
       pushing.current = false
@@ -1346,7 +1352,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!listing) return
     const known = new Set(listing.records.map((r) => r.data?.id))
     applyMerged(listing.records)
-    const missing = companiesRef.current.filter((c) => !known.has(c.id))
+    /* The bundled sample registry is only a first-run fallback. Once the
+       server has records, remove unpersisted samples instead of re-uploading
+       them into the user's database. */
+    if (listing.records.length) {
+      const serverOnly = companiesRef.current.filter((company) => known.has(company.id) || !SAMPLE_IDS.has(company.id))
+      if (serverOnly.length !== companiesRef.current.length) {
+        companiesRef.current = relabel(serverOnly)
+        setCompanies(companiesRef.current)
+      }
+    }
+    const missing = companiesRef.current.filter((company) => !known.has(company.id)
+      && (!SAMPLE_IDS.has(company.id) || listing.records.length === 0))
     if (missing.length) {
       queueWhole(missing)
       setCompanies((list) => relabel(list))

@@ -1241,7 +1241,7 @@ export async function parseImportFiles(
   files: File[],
   defs: CustomFieldDef[] = [],
   naming?: ImageNaming,
-  matchFields: string[] = ['id', 'name', 'city', 'ipAddress', 'port', 'username', 'password', 'email'],
+  matchFields: string[] = ['ipAddress', 'port', 'username', 'password', 'serialNumber', 'registerCode', 'email', 'name', 'city'],
   mappingOverride?: Record<string, string>,
   onProgress?: (ratio: number) => void,
 ): Promise<ParsedImport> {
@@ -1356,10 +1356,10 @@ export async function parseImportFiles(
       fallbackAliases.add(normKey(value))
       fallbackAliases.add(normKey(slugNamePart(value)))
     }
-    if (selectedFields.includes('id')) addFallbackAlias(id)
-    if (selectedFields.includes('name')) addFallbackAlias(name)
-    if (selectedFields.includes('city')) addFallbackAlias(city)
-    if (selectedFields.includes('name') && selectedFields.includes('city') && name && city) {
+    addFallbackAlias(id)
+    addFallbackAlias(name)
+    addFallbackAlias(city)
+    if (name && city) {
       addFallbackAlias(`${name}_${city}`)
       addFallbackAlias(`${name} ${city}`)
     }
@@ -1370,7 +1370,7 @@ export async function parseImportFiles(
     }
     for (const field of selectedFields) {
       const alias = normKey(mapped[field] ?? '')
-      if (alias.length < 2) continue
+      if (!alias.length) continue
       const matches = selectedAliasIndex.get(alias) ?? new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
       const entry = matches.get(identityKey(identity)) ?? { identity, fields: new Set<string>() }
       entry.fields.add(field)
@@ -1420,16 +1420,13 @@ export async function parseImportFiles(
      number/order of trailing filename parts. Ambiguity is checked by callers. */
   const rowsForPathPart = (part: string): ImportRowIdentity[] => {
     const tokens = part.split(/[\s_\/-]+/).filter(Boolean)
-    const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string>; uniqueFields: Set<string> }>()
+    const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
     const addSelectedAlias = (alias: string) => {
       const owners = selectedAliasIndex.get(normKey(alias))
       if (!owners) return
       for (const [key, match] of owners) {
-        const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>(), uniqueFields: new Set<string>() }
-        for (const field of match.fields) {
-          entry.fields.add(field)
-          if (owners.size === 1) entry.uniqueFields.add(field)
-        }
+        const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>() }
+        for (const field of match.fields) entry.fields.add(field)
         fieldHits.set(key, entry)
       }
     }
@@ -1466,26 +1463,26 @@ export async function parseImportFiles(
       }
     }
 
-    /* A unique selected identifier (typically the IP) outranks common values
-       like port 80 or username admin. Common values alone do not identify an
-       owner; use the record/name fallback instead. */
-    let selectedMatches: ImportRowIdentity[] = []
-    if (fieldHits.size) {
-      const uniqueHits = [...fieldHits.values()].filter((entry) => entry.uniqueFields.size > 0)
-      if (uniqueHits.length) {
-        /* Distinct unique selected values pointing to different rows are
-           contradictory evidence, even if one row matched more fields. */
-        selectedMatches = uniqueHits.map((entry) => entry.identity)
-      }
+    /* The selected controls are conjunctive: every selected field that has a
+       value on this row must be evidenced in the same folder/file path. A
+       unique IP alone may not bypass a selected port or username. This avoids
+       accidental links when identifiers are reused across companies. */
+    const selectedMatches = [...fieldHits.values()].filter((entry) => {
+      const required = selectedFields.filter((field) => String(entry.identity.row[field] ?? '').trim().length > 0)
+      return required.length > 0 && required.every((field) => entry.fields.has(field))
+    }).map((entry) => entry.identity)
+    if (!selectedMatches.length) {
+      /* Company ID/name fallbacks are retained only when the user has not
+         selected any field criteria. Once criteria are enabled, partial hits
+         must remain unmatched instead of silently weakening AND matching. */
+      return selectedFields.length ? [] : [...fallbackHits.values()]
     }
-    if (!selectedMatches.length) return [...fallbackHits.values()]
 
     const selectedKeys = new Set(selectedMatches.map(identityKey))
     const fallbackKeys = new Set(uniqueFallbackHits.keys())
     if (fallbackKeys.size && [...fallbackKeys].some((key) => !selectedKeys.has(key))) {
-      /* An IP/credential says one company but a unique company-name/ID path
-         says another. Keep both candidates so the caller flags the file for
-         review rather than cross-linking it. */
+      /* Selected identifiers disagree with a unique company ID/name path.
+         Return both owners so the caller flags the attachment for review. */
       const candidates = new Map(uniqueFallbackHits)
       for (const identity of selectedMatches) candidates.set(identityKey(identity), identity)
       return [...candidates.values()]

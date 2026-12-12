@@ -452,6 +452,16 @@ export function readField(company: Partial<Company>, def: CustomFieldDef): Field
   return value as FieldValue
 }
 
+/** True only when a company has a meaningful value to show for this field. */
+export function hasDisplayValue(value: FieldValue): boolean {
+  if (value === null || value === undefined) return false
+  if (typeof value === 'string') return value.trim().length > 0
+  if (typeof value === 'number') return Number.isFinite(value)
+  if (typeof value === 'boolean') return true
+  if (Array.isArray(value)) return value.some((item) => String(item).trim().length > 0)
+  return Boolean(value.src || value.name || value.caption)
+}
+
 /** Display string used by the details panel, lists and exports.
  *  `t` localises Yes/No, option labels and units; `locale` formats numbers
  *  and dates (exports keep the stable English defaults). */
