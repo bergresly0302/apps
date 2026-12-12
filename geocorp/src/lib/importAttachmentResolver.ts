@@ -11,7 +11,8 @@
  * in images/, All_images/, document folders, and email sources.
  */
 
-import type { AttachedFile, Company, CustomFieldDef } from './types'
+import type { AttachedFile, Company } from './types'
+import type { CustomFieldDef } from './customFields'
 import {
   scanAndMatchAttachments,
   scanEmailAttachments,
@@ -19,7 +20,7 @@ import {
   type MatchCriteria,
   parseFolderIdentifiers,
 } from './attachmentScanner'
-import { normKey, resolveOptionValue, coerceImportValue } from './dataExchange'
+import { normKey } from './dataExchange'
 import { resolveImportType, resolveImportStatus, resolveImportImportance } from './taxonomy'
 
 // ---------------------------------------------------------------------------
@@ -58,10 +59,6 @@ export const DEFAULT_MATCH_CONFIG: AttachmentMatchConfig = {
   serialNumber: true,
   registerCode: true,
   email: true,
-  name: true,
-  city: true,
-  customFields: [],
-}
   name: true,
   city: true,
   customFields: [],
@@ -201,7 +198,7 @@ export function findCompanyForFile(
 
   // If multiple matches, try to find the best one using all criteria
   if (matchedCompanies.length > 1) {
-    const bestMatch = findBestMatch(fileName, folderIdentifiers, companies, config)
+    const bestMatch = findBestMatch(fileName, folderIdentifiers, companies, safeConfig)
     return bestMatch
   }
 

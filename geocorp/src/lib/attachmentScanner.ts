@@ -100,7 +100,7 @@ function matchByEmail(company: Company, name: string): boolean {
 // Combined matching — a file matches a company when ALL selected criteria match
 // ---------------------------------------------------------------------------
 
-type MatchCriteria = {
+export type MatchCriteria = {
   ipAddress?: boolean
   port?: boolean
   username?: boolean
@@ -242,7 +242,7 @@ export const ATTACHMENT_FOLDERS = {
 } as const
 
 /** Determine the folder type from a path. */
-export function detectFolderType(path: string): 'images' | 'allImages' | 'documents' | 'unknown' {
+export function detectFolderType(path: string): 'images' | 'allImages' | 'documents' | 'photos' | 'unknown' {
   const parts = path.replace(/\\/g, '/').split('/')
   const top = parts[0]?.toLowerCase()
   if (top === 'images') return 'images'

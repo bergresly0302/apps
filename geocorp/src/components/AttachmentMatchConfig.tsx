@@ -16,13 +16,12 @@
  * - Combinations of selected fields
  */
 
-import { useState } from 'react'
-import { Button, Card, Field, Toggle, useToast } from '../components/ui/primitives'
+import { Button, Card, useToast } from '../components/ui/primitives'
 import { Icon } from '../components/ui/Icon'
 import { useT } from '../lib/i18n'
 import type { AttachmentMatchConfig } from '../lib/importAttachmentResolver'
 import { DEFAULT_MATCH_CONFIG } from '../lib/importAttachmentResolver'
-import type { CustomFieldDef } from '../lib/types'
+import type { CustomFieldDef } from '../lib/customFields'
 
 interface AttachmentMatchConfigProps {
   config: AttachmentMatchConfig
@@ -55,7 +54,7 @@ export function AttachmentMatchConfig({
 
   // Get custom field options
   const customFieldOptions = customFields
-    .filter((f) => f.target === 'custom' && f.type !== 'logo' && f.type !== 'photos')
+    .filter((f) => f.target === 'custom' && f.type !== 'logo')
     .map((f) => ({
       key: f.key,
       label: f.label,
@@ -160,7 +159,7 @@ export function AttachmentMatchConfig({
         {/* Empty state */}
         {!hasSelection && (
           <div className="match-config__empty">
-            <Icon name="alertCircle" size={14} />
+            <Icon name="help" size={14} />
             <span className="t-xs t-subtle">{t('io.noFieldsSelected', 'No fields selected. Attachments will not be automatically matched.')}</span>
           </div>
         )}
@@ -168,7 +167,7 @@ export function AttachmentMatchConfig({
         {/* Actions */}
         <div className="match-config__actions">
           {onReset && (
-            <Button variant="secondary" size="sm" icon="rotateCcw" onClick={handleReset}>
+            <Button variant="secondary" size="sm" icon="sync" onClick={handleReset}>
               {t('io.resetDefaults', 'Reset to defaults')}
             </Button>
           )}
