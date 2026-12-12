@@ -3,6 +3,7 @@
 import { buildExport, parseImportFile, imageNameBase } from '../src/lib/dataExchange'
 import { readZip } from '../src/lib/zip'
 import type { Company } from '../src/lib/types'
+import { readNaming } from '../src/components/ImageNamingControl'
 
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 const jpg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q=='
@@ -49,6 +50,11 @@ const ok = (label: string, cond: boolean, extra = '') => {
 }
 
 async function main() {
+const namingDefaults = readNaming()
+ok('new attachment naming defaults to IP, port, username, and password',
+  JSON.stringify(namingDefaults.fields) === JSON.stringify(['ipAddress', 'port', 'username', 'password']))
+const accessName = imageNameBase({ ipAddress: '192.168.0.1', port: '8080', username: 'operator', password: 'test-secret' } as unknown as Company, namingDefaults.fields)
+ok('attachment basename includes the password after address, port, and username', accessName === '192.168.0.1_8080_operator_test-secret', accessName)
 const naming = { enabled: true, fields: ['name', 'city', 'username', 'ipAddress', 'password'] }
 
 /* — name built from chosen fields; dots kept for IP + password — */

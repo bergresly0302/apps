@@ -376,6 +376,17 @@ const serverReloaded = await waitFor(() => Boolean(resetStore?.companies.some((c
   && resetStore.companies.find((company) => company.id === target.id)?.phone === '+20 2 5555 0101'))
 check('fresh browser store reloads the latest committed rows from SQLite', serverReloaded, `count=${resetStore?.companies.length ?? 0}; imported=${Boolean(resetStore?.companies.find((company) => company.id === importedId))}; phone=${resetStore?.companies.find((company) => company.id === target.id)?.phone ?? 'missing'}; status=${resetStore?.syncStatus.state}/${resetStore?.syncStatus.error ?? 'no error'}; mode=${getProfileStatus().mode}; serverRows=${syncProbe.companies?.length ?? -1}; apiError=${syncProbe.error ?? 'none'}; syncResult=${resetSyncResult}; cursor=${getSyncRev()}`)
 
+/* Sample-company removal is account-wide and survives an app/browser update. */
+const { SAMPLE_IDS } = await import('../src/lib/store')
+const samplesBeforeDelete = resetStore!.companies.filter((company) => SAMPLE_IDS.has(company.id)).length
+let removedSamples = [] as Awaited<ReturnType<typeof resetStore.deleteSampleData>>
+await act(async () => { removedSamples = await resetStore!.deleteSampleData() })
+check('sample removal requires and records server confirmation', samplesBeforeDelete > 0 && removedSamples.length === samplesBeforeDelete)
+const deviceState = await nodeFetch(base + '/api/device-state', { headers: { 'x-geocorp-session': getSession()?.token ?? '' } }).then((response) => response.json()) as { state?: Record<string, string> }
+check('sample removal preference is stored in the account database', deviceState.state?.['geocorp.samples.dismissed.v1'] === '1')
+await act(async () => { await resetStore!.syncNow() })
+const afterSampleDelete = await nodeFetch(base + '/api/sync?since=0', { headers: { 'x-geocorp-session': getSession()?.token ?? '' } }).then((response) => response.json()) as { companies?: { id: string; deleted?: boolean }[] }
+check('sample companies are deleted from the shared server record set', !(afterSampleDelete.companies ?? []).some((company) => SAMPLE_IDS.has(company.id) && !company.deleted))
 /* A remote sign-out is observed through the server on focus. */
 const token = getSession()!.token!
 await nodeFetch(base + '/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json', 'x-geocorp-session': token }, body: '{}' })
