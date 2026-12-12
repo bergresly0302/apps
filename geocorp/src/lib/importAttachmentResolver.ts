@@ -69,7 +69,6 @@ export const DEFAULT_MATCH_CONFIG: AttachmentMatchConfig = {
 // ---------------------------------------------------------------------------
 
 function configToCriteria(config?: AttachmentMatchConfig): MatchCriteria {
-  // Defensive: use default config if undefined
   const safeConfig = config ?? DEFAULT_MATCH_CONFIG
   return {
     ipAddress: safeConfig.ipAddress,
@@ -94,7 +93,6 @@ export function findCompanyForFile(
   companies: Company[],
   config?: AttachmentMatchConfig,
 ): string | null {
-  // Defensive: use default config if undefined
   const safeConfig = config ?? DEFAULT_MATCH_CONFIG
   const active = companies.filter((c) => !c.archived)
   const fileName = filePath.split('/').pop() ?? filePath
