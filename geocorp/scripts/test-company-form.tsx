@@ -83,6 +83,11 @@ async function main() {
   let closed = 0
   const m = await mount(wrap(<Harness onCloseSpy={() => { closed++ }} />))
   ok('pristine: Add Company dialog open', dialogs().length === 1, `dialogs=${dialogs().length}`)
+  for (const id of ['cf-name', 'cf-governorate', 'cf-city', 'cf-address', 'cf-lat', 'cf-lng', 'cf-type', 'cf-status', 'cf-importance', 'cf-register', 'cf-email', 'cf-username', 'cf-password', 'cf-serial', 'cf-ipAddress', 'cf-port', 'cf-description', 'cf-note']) {
+    ok(`default Add Company field is active: ${id}`, Boolean(m.container.querySelector(`#${id}`)))
+  }
+  ok('default Add Company map picker is available', Boolean(m.container.querySelector('.coord-trigger')))
+  ok('default Add Company document attachment picker is available', Boolean(m.container.querySelector('input[aria-label="Add document attachments"]')))
   const firstDialog = dialogs()[0]
   ok('pristine: focus moved into the dialog', Boolean(firstDialog && doc.activeElement && firstDialog.contains(doc.activeElement)))
   await act(async () => {

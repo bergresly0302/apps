@@ -84,14 +84,14 @@ ok('import recovers all three images for Acme', restored.length === 3, `got ${re
 ok('import flags exactly one logo', restored.filter((p) => p.logo).length === 1)
 ok('import flags exactly one primary', restored.filter((p) => p.primary).length === 1)
 
-/* — default (non-naming) layout also carries the home slot — */
+/* — default layout also gives the main image a company-specific path — */
 const plain = await buildExport(
   [acme],
   { format: 'zip', fields: ['name'], includePhotos: true, includeDocuments: false, includeCustomFields: false, imageNaming: { enabled: false, fields: [] } },
   [],
 )
 const plainZip = await readZip(await plain.blob.arrayBuffer())
-ok('default layout writes images/home.png too', plainZip.has('images/home.png'))
+ok('default layout writes a company-specific main image path', plainZip.has('images/Acme_Holding.png') && !plainZip.has('images/home.png'))
 
 if (failed) {
   console.log(`\nFAIL roundtrip: ${failed} check(s)`)

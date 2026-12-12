@@ -11,7 +11,7 @@ import {
 import type { AttachedFile, Category, Company, FormDef } from './types'
 import { companies as seedCompanies, seedForm, categories as TAXONOMY_CATEGORIES, statuses as TAXONOMY_STATUSES } from './seed'
 import { useToast } from '../components/ui/primitives'
-import { normalizeCompany, registerCategoryId, unregisterCategoryId } from './normalize'
+import { normalizeCompany, registerCategoryId, unregisterCategoryId, registerStatusId } from './normalize'
 import { markCategoryCustomized, unmarkCategoryCustomized } from './categoryLabels'
 import {
   SEED_FIELD_DEFS,
@@ -22,6 +22,7 @@ import {
   makeField,
   withOption,
   withoutOption,
+  optionPairs,
 } from './customFields'
 import {
   DEFAULT_ACTOR,
@@ -283,15 +284,24 @@ function withExtraBuiltins(defs: CustomFieldDef[]): CustomFieldDef[] {
   return out
 }
 
+function registerConfiguredStatusIds(defs: CustomFieldDef[]) {
+  for (const def of defs) {
+    if (def.key !== 'statusId') continue
+    optionPairs(def).forEach((pair) => registerStatusId(pair.value))
+    Object.values(def.optionValues ?? {}).forEach(registerStatusId)
+  }
+  return defs
+}
+
 function readFields(): CustomFieldDef[] {
   try {
     const raw = localStorage.getItem(FIELD_KEY)
-    if (!raw) return SEED_FIELD_DEFS
+    if (!raw) return registerConfiguredStatusIds(SEED_FIELD_DEFS)
     const parsed = JSON.parse(raw) as CustomFieldDef[]
-    if (!Array.isArray(parsed) || !parsed.length) return SEED_FIELD_DEFS
-    return withExtraBuiltins(parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string'))
+    if (!Array.isArray(parsed) || !parsed.length) return registerConfiguredStatusIds(SEED_FIELD_DEFS)
+    return registerConfiguredStatusIds(withExtraBuiltins(parsed.filter((d) => d && typeof d.id === 'string' && typeof d.key === 'string')))
   } catch {
-    return SEED_FIELD_DEFS
+    return registerConfiguredStatusIds(SEED_FIELD_DEFS)
   }
 }
 
@@ -385,9 +395,13 @@ interface Store {
   /* data */
   companies: Company[]
   updateCompany: (id: string, patch: Partial<Company>) => void
+  /** Apply a batch of import updates in one registry write. */
+  updateCompanies: (updates: { id: string; patch: Partial<Company> }[]) => void
   addPhoto: (id: string, photo: AttachedFile) => void
   removePhoto: (id: string, photoId: string) => void
   createCompany: (input: Partial<Company>, opts?: { silent?: boolean }) => Company
+  /** Add a validated batch in a single state update, used for large imports. */
+  createCompanies: (inputs: Partial<Company>[]) => Company[]
   /** Revert the registry to a captured snapshot (used to roll back a failed import). */
   restoreCompanies: (snapshot: Company[]) => void
   archiveCompany: (id: string) => void
@@ -402,8 +416,8 @@ interface Store {
   /** Remove every shipped sample company (archived ones too). Returns what was removed, for Undo. */
   deleteSampleData: () => Company[]
   categories: Category[]
-  addCategory: (draft: { name: string; description?: string; color: string; icon: Category['icon'] }) => Category
-  updateCategory: (id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon'>>) => void
+  addCategory: (draft: { name: string; description?: string; color: string; icon: Category['icon']; labels?: Category['labels'] }) => Category
+  updateCategory: (id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon' | 'labels'>>) => void
   /** Returns false (and changes nothing) while any record references the category. */
   removeCategory: (id: string) => boolean
   pendingCount: number
@@ -427,6 +441,8 @@ interface Store {
   fieldDefs: CustomFieldDef[]
   addField: (draft: FieldDraft) => CustomFieldDef
   updateField: (id: string, patch: Partial<CustomFieldDef>) => void
+  /** Rename configured choice labels, preserving stable status IDs and migrating record values. */
+  updateFieldOptions: (id: string, options: string[], renames: Record<string, string>, localizedLabels: Record<string, Partial<Record<'en' | 'ar', string>>>) => void
   removeField: (id: string) => void
   reorderField: (id: string, delta: number) => void
   addOption: (fieldId: string, option: string) => void
@@ -472,7 +488,7 @@ interface Store {
   /* audit */
   audit: AuditEntry[]
 
-  syncNow: () => void
+  syncNow: () => Promise<boolean>
 
   /* notifications */
   notifications: NotificationItem[]
@@ -507,6 +523,56 @@ const syncEnabled = (): boolean => getProfileStatus().mode === 'file' || serverK
 
 /** New ids never collide across devices (two devices offline could pick the same 4-digit id before). */
 export const newCompanyId = (): string => `c-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+
+function buildCompanyRecord(input: Partial<Company>, actorName: string, options: { preserveImportedBlanks?: boolean } = {}): Company {
+  const id = newCompanyId()
+  const preserveImportedBlanks = options.preserveImportedBlanks === true
+  const now = new Date().toISOString()
+  return normalizeCompany({
+    id,
+    name: preserveImportedBlanks ? input.name ?? '' : input.name || 'Untitled company',
+    categoryId: preserveImportedBlanks ? input.categoryId ?? '' : input.categoryId || 'technology',
+    statusId: preserveImportedBlanks ? input.statusId ?? '' : input.statusId || 'active',
+    country: input.country || '',
+    region: input.region || '',
+    city: input.city || '',
+    address: input.address || '',
+    lat: input.lat ?? null,
+    lng: input.lng ?? null,
+    phone: input.phone || '',
+    email: input.email || '',
+    website: input.website || '',
+    employees: preserveImportedBlanks ? input.employees ?? null : input.employees ?? 0,
+    revenue: preserveImportedBlanks ? input.revenue ?? null : input.revenue ?? 0,
+    description: input.description || '',
+    tags: input.tags || [],
+    contacts: input.contacts || [],
+    formVersion: 3,
+    syncState: 'pending',
+    updatedAt: input.updatedAt || now,
+    createdAt: input.createdAt || now,
+    createdBy: input.createdBy || actorName,
+    healthScore: input.healthScore ?? 60,
+    photos: input.photos ?? [],
+    documents: input.documents ?? [],
+    primaryPhotoId: input.primaryPhotoId ?? null,
+    recordVersion: input.recordVersion ?? 1,
+    customFields: input.customFields ?? {},
+    summary: input.summary || '',
+    governorate: input.governorate || '',
+    port: input.port || '',
+    ipAddress: input.ipAddress || '',
+    username: input.username || '',
+    password: input.password || '',
+    importance: input.importance || '',
+    type: input.type || '',
+    note: input.note || '',
+    number: input.number || '',
+    serialNumber: input.serialNumber || '',
+    registerCode: input.registerCode || '',
+    logo: input.logo ?? null,
+  }, id, { preserveImportedBlanks })
+}
 
 export interface Organization { name: string; country: string; currency: string; timezone: string; units?: 'metric' | 'imperial'; dateFormat?: string }
 export const DEFAULT_ORGANIZATION: Organization = { name: '', country: '', currency: 'USD', timezone: '' }
@@ -559,12 +625,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* Categories register themselves with the normalize registry inside readCategories,
      and MUST run before the records are normalised below. */
   const [categoryList, setCategoryList] = useState<Category[]>(readCategories)
+  const [fieldDefs, setFieldDefs] = useState<CustomFieldDef[]>(readFields)
   const persisted = useRef(readData()).current
   const [companies, setCompanies] = useState<Company[]>(
     () => (persisted?.companies ?? seedCompanies).map((c, i) => normalizeCompany(c, c?.id ?? `c-seed-${i}`)),
   )
   const [form, setForm] = useState<FormDef>(persisted?.form ?? seedForm)
-  const [fieldDefs, setFieldDefs] = useState<CustomFieldDef[]>(readFields)
   const companiesRef = useRef<Company[]>(companies)
   useEffect(() => { companiesRef.current = companies }, [companies])
   const schedulePushRef = useRef<(delay?: number) => void>(() => undefined)
@@ -692,7 +758,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!syncEnabled()) return
     if (trackChanges(prev, companies)) {
       setCompanies((list) => relabel(list))
-      schedulePushRef.current(400)
+      schedulePushRef.current(0)
     }
   }, [companies])
 
@@ -734,6 +800,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [companies, form])
 
   useEffect(() => {
+    registerConfiguredStatusIds(fieldDefs)
     const json = JSON.stringify(fieldDefs)
     try {
       localStorage.setItem(FIELD_KEY, json)
@@ -823,7 +890,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const knownCategoryIds = useMemo(() => new Set(categoryList.map((c) => c.id)), [categoryList])
 
-  const addCategory = useCallback((draft: { name: string; description?: string; color: string; icon: Category['icon'] }): Category => {
+  const addCategory = useCallback((draft: { name: string; description?: string; color: string; icon: Category['icon']; labels?: Category['labels'] }): Category => {
     const name = draft.name.trim()
     const cat: Category = {
       id: `cat-${Date.now().toString(36)}`,
@@ -832,6 +899,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       color: draft.color,
       icon: draft.icon,
       count: 0,
+      ...(draft.labels ? { labels: { ...draft.labels } } : {}),
     }
     registerCategoryId(cat.id)
     markCategoryCustomized(cat.id)
@@ -839,8 +907,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return cat
   }, [])
 
-  const updateCategory = useCallback((id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon'>>) => {
-    if (patch.name !== undefined || patch.description !== undefined) markCategoryCustomized(id)
+  const updateCategory = useCallback((id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon' | 'labels'>>) => {
+    if (patch.name !== undefined || patch.description !== undefined || patch.labels !== undefined) markCategoryCustomized(id)
     setCategoryList((l) => l.map((c) => (c.id === id ? { ...c, ...patch, id: c.id } : c)))
   }, [])
 
@@ -853,16 +921,35 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const updateCompany = useCallback((id: string, patch: Partial<Company>) => {
+    const configuredStatus = fieldDefs.find((def) => def.key === 'statusId')
+    const allowedStatuses = new Set(STATUS_IDS)
+    if (configuredStatus) optionPairs(configuredStatus).forEach((pair) => allowedStatuses.add(pair.value))
     setCompanies((prev) =>
       prev.map((c) => {
         if (c.id !== id) return c
         const next = { ...c, ...patch }
         if (patch.categoryId !== undefined && !knownCategoryIds.has(patch.categoryId)) next.categoryId = c.categoryId
-        if (patch.statusId !== undefined && !STATUS_IDS.has(patch.statusId)) next.statusId = c.statusId
+        if (patch.statusId !== undefined && !allowedStatuses.has(patch.statusId)) next.statusId = c.statusId
         return { ...next, updatedAt: new Date().toISOString(), syncState: 'pending' }
       }),
     )
-  }, [knownCategoryIds])
+  }, [knownCategoryIds, fieldDefs])
+
+  const updateCompanies = useCallback((updates: { id: string; patch: Partial<Company> }[]) => {
+    if (!updates.length) return
+    const byId = new Map(updates.map(({ id, patch }) => [id, patch]))
+    const configuredStatus = fieldDefs.find((def) => def.key === 'statusId')
+    const allowedStatuses = new Set(STATUS_IDS)
+    if (configuredStatus) optionPairs(configuredStatus).forEach((pair) => allowedStatuses.add(pair.value))
+    setCompanies((prev) => prev.map((company) => {
+      const patch = byId.get(company.id)
+      if (!patch) return company
+      const next = { ...company, ...patch }
+      if (patch.categoryId !== undefined && !knownCategoryIds.has(patch.categoryId)) next.categoryId = company.categoryId
+      if (patch.statusId !== undefined && !allowedStatuses.has(patch.statusId)) next.statusId = company.statusId
+      return { ...next, updatedAt: new Date().toISOString(), syncState: 'pending' }
+    }))
+  }, [knownCategoryIds, fieldDefs])
 
   const pushNotification = useCallback((draft: { title: string; body: string; action?: NotificationAction; audience?: 'admin' }) => {
     const item: NotificationItem = { id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: new Date().toISOString(), read: false, ...draft }
@@ -916,53 +1003,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const createCompany = useCallback((input: Partial<Company>, opts?: { silent?: boolean }) => {
     const actorSnapshot = actorRef.current
-    const id = newCompanyId()
-    const company: Company = normalizeCompany({
-      id,
-      name: input.name || 'Untitled company',
-      categoryId: input.categoryId || 'technology',
-      statusId: input.statusId || 'active',
-      country: input.country || '',
-      region: input.region || '',
-      city: input.city || '',
-      address: input.address || '',
-      lat: input.lat ?? null,
-      lng: input.lng ?? null,
-      phone: input.phone || '',
-      email: input.email || '',
-      website: input.website || '',
-      employees: input.employees ?? 0,
-      revenue: input.revenue ?? 0,
-      description: input.description || '',
-      tags: input.tags || [],
-      contacts: input.contacts || [],
-      formVersion: 3,
-      syncState: 'pending',
-      updatedAt: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-      createdBy: actorSnapshot.name,
-      healthScore: 60,
-      photos: input.photos ?? [],
-      documents: input.documents ?? [],
-      recordVersion: 1,
-      customFields: input.customFields ?? {},
-      summary: input.summary || '',
-      governorate: input.governorate || '',
-      port: input.port || '',
-      ipAddress: input.ipAddress || '',
-      username: input.username || '',
-      password: input.password || '',
-      importance: input.importance || '',
-      type: input.type || '',
-      note: input.note || '',
-      number: input.number || '',
-      serialNumber: input.serialNumber || '',
-      registerCode: input.registerCode || '',
-      logo: input.logo ?? null,
-    }, id)
+    const company = buildCompanyRecord(input, actorSnapshot.name)
     setCompanies((prev) => [company, ...prev])
-    /* Alert administrators that a record was added — includes who and when.
-       Bulk imports pass { silent: true } so a 30-row import doesn't post 30 alerts. */
+    /* Bulk imports use createCompanies so large files only schedule one React update. */
     if (!opts?.silent) try {
       const lang = currentLang()
       const locale = lang === 'ar' ? 'ar' : 'en-GB'
@@ -971,7 +1014,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       pushNotification({
         title: translate(lang, 'notif.companyAddedTitle', { name: shortName }, `Company added — ${shortName}`),
         body: translate(lang, 'notif.companyAddedBody', { actor: actorSnapshot.name, name: shortName, date: stamp }, `${actorSnapshot.name} added ${shortName} on ${stamp}.`),
-        action: { kind: 'company-added', companyId: id, name: shortName },
+        action: { kind: 'company-added', companyId: company.id, name: shortName },
         audience: 'admin',
       })
     } catch {
@@ -979,6 +1022,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     return company
   }, [pushNotification])
+
+  const createCompanies = useCallback((inputs: Partial<Company>[]) => {
+    if (!inputs.length) return []
+    const actorName = actorRef.current.name
+    const records = inputs.map((input) => buildCompanyRecord(input, actorName, { preserveImportedBlanks: true }))
+    setCompanies((prev) => [...records, ...prev])
+    return records
+  }, [])
 
   const restoreCompanies = useCallback((snapshot: Company[]) => {
     setCompanies(() => snapshot)
@@ -1103,6 +1154,62 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setFieldDefs((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch, id: d.id, builtin: d.builtin } : d)))
   }, [])
 
+  const updateFieldOptions = useCallback((id: string, options: string[], renames: Record<string, string>, localizedLabels: Record<string, Partial<Record<'en' | 'ar', string>>>) => {
+    const currentDef = fieldDefs.find((def) => def.id === id)
+    if (!currentDef) return
+    const optionValues = { ...(currentDef.optionValues ?? {}) }
+    if (currentDef.key === 'statusId') {
+      for (const [previous, next] of Object.entries(renames)) {
+        const stableId = currentDef.optionValues?.[previous]
+        if (stableId) optionValues[next] = stableId
+      }
+      const used = new Set([...STATUS_IDS, ...Object.values(optionValues)])
+      for (const label of options) {
+        if (optionValues[label]) continue
+        const base = label.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-') || 'status'
+        let candidate = base
+        let suffix = 2
+        while (used.has(candidate)) candidate = `${base}-${suffix++}`
+        optionValues[label] = candidate
+        used.add(candidate)
+      }
+      Object.values(optionValues).forEach(registerStatusId)
+    }
+    const optionLabels: NonNullable<CustomFieldDef['optionLabels']> = {}
+    for (const label of options) {
+      const storedValue = currentDef.key === 'statusId' ? optionValues[label] ?? label : label
+      const translations = localizedLabels[label] ?? {}
+      if (translations.en?.trim() || translations.ar?.trim()) {
+        optionLabels[storedValue] = {
+          ...(translations.en?.trim() ? { en: translations.en.trim() } : {}),
+          ...(translations.ar?.trim() ? { ar: translations.ar.trim() } : {}),
+        }
+      }
+    }
+    setFieldDefs((prev) => prev.map((def) => def.id === id ? {
+      ...def,
+      options,
+      optionValues: Object.keys(optionValues).length ? optionValues : undefined,
+      optionLabels: Object.keys(optionLabels).length ? optionLabels : undefined,
+    } : def))
+    if (currentDef.key === 'statusId' || !Object.keys(renames).length) return
+    setCompanies((prev) => prev.map((company) => {
+      let value: unknown
+      if (currentDef.target === 'custom') {
+        value = company.customFields[currentDef.key]
+      } else {
+        value = company[currentDef.target]
+      }
+      const renameValue = (item: unknown) => typeof item === 'string' && renames[item] ? renames[item] : item
+      const nextValue = Array.isArray(value) ? value.map(renameValue) : renameValue(value)
+      if (JSON.stringify(nextValue) === JSON.stringify(value)) return company
+      const patch = currentDef.target === 'custom'
+        ? { customFields: { ...company.customFields, [currentDef.key]: nextValue as Company['customFields'][string] } }
+        : { [currentDef.target]: nextValue }
+      return { ...company, ...patch, updatedAt: new Date().toISOString(), syncState: 'pending' }
+    }))
+  }, [fieldDefs])
+
   /**
    * Removing a field drops its definition, so it stops appearing on company
    * forms — but values already saved on records are kept, so nothing a user
@@ -1136,6 +1243,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const replaceFieldDefs = useCallback((defs: CustomFieldDef[]) => {
     /* Preserve identity of untouched defs implicitly via JSON-serialized draft;
        wholesale replace is what makes "Discard to saved" deterministic. */
+    registerConfiguredStatusIds(defs)
     setFieldDefs(defs.map((d) => ({ ...d })))
   }, [])
 
@@ -1203,6 +1311,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (queuedCount()) schedulePush(60)
         return !queuedCount()
       }
+      /* Earlier batches may already be confirmed by the database even if a
+         later request failed; reflect only those confirmed writes locally. */
+      if (out.results?.length) {
+        applyMerged(out.results.map((r) => ({ data: r.record ?? ({ id: r.id } as Company), deleted: r.deleted, writeRev: r.writeRev })))
+        markProfileOnline()
+        setLastSyncAt(new Date().toISOString())
+      }
       pushFailures.current += 1
       const delay = [2, 5, 15, 30, 60, 120, 300][Math.min(pushFailures.current - 1, 6)] * 1000
       setSyncState(out.offline || !navigator.onLine ? 'offline' : 'error', { error: out.error, nextRetryAt: Date.now() + delay })
@@ -1245,6 +1360,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    */
   const syncInFlight = useRef(false)
   const syncAgain = useRef(false)
+  const syncWaiters = useRef<(() => void)[]>([])
   const runSync = useCallback(async (opts?: { push?: boolean }): Promise<{ ok: boolean }> => {
     if (syncInFlight.current) {
       syncAgain.current = true
@@ -1302,6 +1418,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return { ok: true }
     } finally {
       syncInFlight.current = false
+      for (const resolve of syncWaiters.current.splice(0)) resolve()
       if (syncAgain.current) {
         syncAgain.current = false
         window.setTimeout(() => { void runSyncRef.current?.({ push: false }) }, 0)
@@ -1346,27 +1463,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const syncNow = useCallback(() => {
-    if (!navigator.onLine) {
-      toast(tx('sync.toastOffline', 'You are offline — changes are kept on this device and sent automatically when the connection returns.'), 'warning')
-      return
-    }
+  const syncNow = useCallback(async (): Promise<boolean> => {
+    /* navigator.onLine reports internet reachability, not same-origin/local
+       backend reachability. Always try the project API first so a locally
+       hosted SQLite database continues saving changes without Internet. */
     setSyncing(true)
-    void runSync()
-      .then((result) => {
-        if (!result.ok) {
-          toast(syncEnabled()
-            ? tx('sync.toastUnreachable', 'The GeoCorp server is not reachable — your changes are safe on this device and will be sent automatically.')
-            : tx('sync.toastLocalOnly', 'This copy runs without a server — everything is saved in this browser.'), 'warning')
-          return
-        }
-        const left = queuedCount()
-        toast(left
-          ? tx('sync.toastPartial', '{n} changes are still waiting — they are retried automatically.', { n: left })
-          : tx('sync.toastDone', 'All changes are synchronized'), left ? 'warning' : 'success')
-      })
-      .catch(() => toast(tx('sync.toastFailed', 'Synchronization failed — changes stay on this device and are retried automatically.'), 'warning'))
-      .finally(() => setSyncing(false))
+    try {
+      if (syncInFlight.current) await new Promise<void>((resolve) => syncWaiters.current.push(resolve))
+      const result = await runSync()
+      if (!result.ok) {
+        toast(syncEnabled()
+          ? tx('sync.toastUnreachable', 'The GeoCorp server is not reachable — changes remain on this device and are not yet synchronized.')
+          : tx('sync.toastLocalOnly', 'This copy runs without a server — changes remain only in this browser.'), 'warning')
+        return false
+      }
+      const left = queuedCount()
+      toast(left
+        ? tx('sync.toastPartial', '{n} changes are still waiting — they remain on this device.', { n: left })
+        : tx('sync.toastDone', 'All changes are synchronized'), left ? 'warning' : 'success')
+      return left === 0
+    } catch {
+      toast(tx('sync.toastFailed', 'Synchronization failed — changes remain on this device and are not yet saved on the server.'), 'warning')
+      return false
+    } finally {
+      setSyncing(false)
+    }
   }, [toast, runSync])
 
   const discardPending = useCallback(async (): Promise<boolean> => {
@@ -1412,7 +1533,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   /* One silent pull shortly after mount (brings other devices' changes in). */
   useEffect(() => {
-    if (!navigator.onLine || !readDevicePrefs().autoSync) return
+    if (!readDevicePrefs().autoSync) return
     const id = window.setTimeout(() => {
       setSyncing(true)
       void runSync().finally(() => setSyncing(false))
@@ -1430,10 +1551,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (wake) { failures = 0; nextAllowedAt = 0; pushFailures.current = 0 }
       if (disposed || Date.now() < nextAllowedAt) return
       if (!readDevicePrefs().autoSync) return
-      if (document.visibilityState === 'hidden' || !navigator.onLine) {
-        if (!navigator.onLine && queuedCount()) setSyncState('offline')
-        return
-      }
+      if (document.visibilityState === 'hidden') return
       const result = await runSync({ push: wake })
       if (result.ok) { failures = 0; nextAllowedAt = 0 } else {
         failures += 1
@@ -1442,7 +1560,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     const interval = window.setInterval(() => void tick(), 30_000)
     const wake = () => { if (document.visibilityState === 'visible') void tick(true) }
-    const offline = () => { if (queuedCount()) setSyncState('offline') }
+    /* Even with no Internet, the same-origin local SQLite API may be reachable. */
+    const offline = () => { if (queuedCount()) void tick(true) }
     const closing = () => { if (readDevicePrefs().autoSync) beaconQueued(companiesRef.current, actorRef.current.name) }
     window.addEventListener('focus', wake)
     window.addEventListener('online', wake)
@@ -1671,9 +1790,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       lastSyncAt,
       companies,
       updateCompany,
+      updateCompanies,
       addPhoto,
       removePhoto,
       createCompany,
+      createCompanies,
       restoreCompanies,
       archiveCompany,
       restoreCompany,
@@ -1703,6 +1824,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       fieldDefs,
       addField,
       updateField,
+      updateFieldOptions,
       removeField,
       reorderField,
       addOption,
@@ -1734,9 +1856,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       can: (code: PermissionCode) => permissions.has(code),
       canAny: (codes: PermissionCode[]) => canAny(actor, codes, roles),
     }),
-    [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, addPhoto, removePhoto, createCompany, restoreCompanies,
+    [prefs, resolvedTheme, online, setOnline, syncing, lastSyncAt, companies, updateCompany, updateCompanies, addPhoto, removePhoto, createCompany, createCompanies, restoreCompanies,
       archiveCompany, restoreCompany, deleteCompany, duplicateCompany, reinstateCompanies, hasSampleData, deleteSampleData, pendingCount, conflictCount, syncStatus, conflicts, resolveConflict, retrySync, discardPending, organization, setOrganization, form, fieldDefs,
-      addField, updateField, removeField, reorderField, addOption, removeOption, setFieldHidden,
+      addField, updateField, updateFieldOptions, removeField, reorderField, addOption, removeOption, setFieldHidden,
       replaceFieldDefs, restoreDefaultFieldDefs,
       setTheme, toggleTheme, setSidebarCollapsed, setDensity, setFormLayout, setAppearance, setUiOverride, resetUiOverride, resetUiOverrides, setFormSections, resetFormSections, prefs.nav, setNav, resetNav, visibleNotifications, markAllRead, pushNotification, pendingUsers, reviewAccount, syncNow,
       actor, applyActor, signOut, switchRole, roles, setRolePermissions, permissions, canManageAccounts, viewAccount,

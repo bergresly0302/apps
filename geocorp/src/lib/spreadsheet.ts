@@ -23,48 +23,90 @@ export function toCsv(rows: (string | number | null | undefined)[][], delimiter 
   return rows.map((row) => row.map(cell).join(delimiter)).join('\r\n')
 }
 
-export function parseCsv(text: string): string[][] {
-  const clean = text.replace(/^\ufeff/, '')
-  const firstLine = clean.slice(0, clean.indexOf('\n') === -1 ? clean.length : clean.indexOf('\n'))
-  const delimiter = (firstLine.match(/;/g) ?? []).length > (firstLine.match(/,/g) ?? []).length ? ';' : ','
+const CSV_YIELD_CHARS = 256 * 1024
 
+/** Slice-based CSV scanner. It avoids appending one character at a time (which
+ * makes large registries disproportionately expensive) and yields a progress
+ * marker every 256 KiB so browser callers can keep rendering controls. */
+function* scanCsv(text: string): Generator<number, string[][]> {
+  const clean = text.replace(/^\ufeff/, '')
+  const newline = clean.indexOf('\n')
+  const firstLine = clean.slice(0, newline < 0 ? clean.length : newline)
+  const delimiter = (firstLine.match(/;/g) ?? []).length > (firstLine.match(/,/g) ?? []).length ? ';' : ','
   const rows: string[][] = []
   let row: string[] = []
-  let value = ''
   let quoted = false
+  let fieldStart = 0
+  let chunkStart = 0
+  let chunks: string[] | null = null
+  let nextYield = CSV_YIELD_CHARS
+
+  const valueUntil = (end: number) => {
+    if (!chunks) return clean.slice(fieldStart, end).replace(/\r/g, '')
+    chunks.push(clean.slice(chunkStart, end).replace(/\r/g, ''))
+    const value = chunks.join('')
+    chunks = null
+    return value
+  }
 
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]
     if (quoted) {
       if (ch === '"' && clean[i + 1] === '"') {
-        value += '"'
+        chunks ??= []
+        chunks.push(clean.slice(chunkStart, i), '"')
         i += 1
+        chunkStart = i + 1
       } else if (ch === '"') {
+        chunks ??= []
+        chunks.push(clean.slice(chunkStart, i))
         quoted = false
-      } else {
-        value += ch
+        chunkStart = i + 1
       }
-      continue
-    }
-    if (ch === '"') {
+    } else if (ch === '"') {
+      chunks ??= []
+      chunks.push(clean.slice(fieldStart, i).replace(/\r/g, ''))
       quoted = true
+      chunkStart = i + 1
     } else if (ch === delimiter) {
-      row.push(value)
-      value = ''
+      row.push(valueUntil(i))
+      fieldStart = i + 1
+      chunkStart = fieldStart
     } else if (ch === '\n') {
-      row.push(value)
+      row.push(valueUntil(i))
       rows.push(row)
       row = []
-      value = ''
-    } else if (ch !== '\r') {
-      value += ch
+      fieldStart = i + 1
+      chunkStart = fieldStart
+    }
+    if (i >= nextYield) {
+      yield i
+      nextYield = i + CSV_YIELD_CHARS
     }
   }
-  if (value.length || row.length) {
-    row.push(value)
+  if (fieldStart < clean.length || row.length || chunks) {
+    row.push(valueUntil(clean.length))
     rows.push(row)
   }
   return rows.filter((r) => r.some((c) => c.trim() !== ''))
+}
+
+export function parseCsv(text: string): string[][] {
+  const scanner = scanCsv(text)
+  let step = scanner.next()
+  while (!step.done) step = scanner.next()
+  return step.value
+}
+
+/** Async variant used by the import UI to yield to paint/input on very large files. */
+export async function parseCsvAsync(text: string, onProgress?: (ratio: number) => void): Promise<string[][]> {
+  const scanner = scanCsv(text)
+  while (true) {
+    const step = scanner.next()
+    if (step.done) return step.value
+    onProgress?.(text.length ? Math.min(1, step.value / text.length) : 1)
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  }
 }
 
 /* --------------------------------- XLSX ----------------------------------- */
@@ -87,16 +129,6 @@ const cellText = (value: string): string => {
   return clean.length <= XLSX_CELL_MAX ? clean : `${clean.slice(0, XLSX_CELL_MAX - 1)}…`
 }
 
-/** Hyperlink targets must be valid URIs: percent-encode each path segment
- *  (spaces, Arabic letters, #, %) but keep the separators. Absolute URLs pass
- *  through encodeURI so existing escapes survive. */
-const linkTarget = (target: string): string => {
-  if (/^[a-z][a-z0-9+.-]*:/i.test(target)) {
-    try { return encodeURI(decodeURI(target)) } catch { return encodeURI(target) }
-  }
-  return target.split('/').map((seg) => encodeURIComponent(seg)).join('/')
-}
-
 function columnName(index: number): string {
   let name = ''
   let n = index + 1
@@ -112,8 +144,8 @@ function columnName(index: number): string {
 const sheetNameSafe = (name: string) =>
   xmlSafe(name).replace(/[:\\/?*[\]]/g, ' ').replace(/^'+|'+$/g, '').trim().slice(0, 31) || 'Sheet1'
 
-/** Optional hyperlinks to embed: one column, one target per row (null = no link).
- *  Used for the Attachments column — each record's cell opens its primary image. */
+/** External hyperlinks: one column, one target per row (null = no link).
+ * Used by the Attachments column to open the exported relative file path. */
 export interface XlsxLinks {
   col: number
   cells: (string | null)[]
@@ -128,16 +160,22 @@ const XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
  * "We found a problem with some content" because cells reference style ids
  * that, from its point of view, don't exist.
  */
-export function toXlsx(rows: (string | number | null | undefined)[][], sheetName = 'Companies', links?: XlsxLinks): Blob {
-  const linkTargets = links?.cells ?? []
+const linkTarget = (target: string): string => {
+  /* OOXML external hyperlink targets are URIs. Preserve slashes so relative
+     links resolve beside the workbook; encode spaces, Unicode, and # safely. */
+  return target.split('/').map((segment) => encodeURIComponent(segment)).join('/')
+}
+
+export function toXlsx(rows: (string | number | null | undefined)[][], sheetName = 'Companies', links?: XlsxLinks | XlsxLinks[]): Blob {
   const width = rows.reduce((m, r) => Math.max(m, r.length), 0)
   const linkedRefs: { ref: string; target: string }[] = []
+  const linksByColumn = new Map((Array.isArray(links) ? links : links ? [links] : []).map((link) => [link.col, link.cells]))
   const sheetRows = rows
     .map((row, r) => {
       const cells = row
         .map((value, c) => {
           const ref = `${columnName(c)}${r + 1}`
-          const target = links && c === links.col ? linkTargets[r] : null
+          const target = linksByColumn.get(c)?.[r] ?? null
           /* Style ids: 0 normal, 1 hyperlink, 2 bold header. */
           const styleId = r === 0 ? 2 : target ? 1 : 0
           const style = styleId ? ` s="${styleId}"` : ''
@@ -164,11 +202,11 @@ export function toXlsx(rows: (string | number | null | undefined)[][], sheetName
   }).join('')
 
   const hyperlinksXml = linkedRefs.length
-    ? `<hyperlinks>${linkedRefs.map((l, i) => `<hyperlink ref="${l.ref}" r:id="rId${i + 1}"/>`).join('')}</hyperlinks>`
+    ? `<hyperlinks>${linkedRefs.map((link, index) => `<hyperlink ref="${link.ref}" r:id="rId${index + 1}"/>`).join('')}</hyperlinks>`
     : ''
   const sheetRels = linkedRefs.length
     ? `${XML_HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${linkedRefs
-        .map((l, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${esc(linkTarget(l.target))}" TargetMode="External"/>`)
+        .map((link, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${esc(linkTarget(link.target))}" TargetMode="External"/>`)
         .join('')}</Relationships>`
     : null
 
@@ -270,7 +308,7 @@ const firstSheetPath = (entries: Map<string, { data: Uint8Array }>, decoder: Tex
 }
 
 /** Reads the first worksheet of an .xlsx file into rows of strings. */
-export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
+export async function parseXlsx(buffer: ArrayBuffer, onProgress?: (ratio: number) => void): Promise<string[][]> {
   const entries = await readZip(buffer)
   const decoder = new TextDecoder()
 
@@ -278,7 +316,14 @@ export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
   const shared: string[] = []
   if (sharedEntry) {
     const xml = decoder.decode(sharedEntry.data)
-    for (const match of xml.matchAll(/<si>([\s\S]*?)<\/si>|<si\/>/g)) shared.push(match[1] ? runText(match[1]) : '')
+    let count = 0
+    for (const match of xml.matchAll(/<si>([\s\S]*?)<\/si>|<si\/>/g)) {
+      shared.push(match[1] ? runText(match[1]) : '')
+      if (++count % 1000 === 0) {
+        onProgress?.(xml.length ? 0.3 * ((match.index ?? 0) / xml.length) : 0.3)
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      }
+    }
   }
 
   const sheetEntry = entries.get(firstSheetPath(entries, decoder))
@@ -286,6 +331,7 @@ export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
   const sheet = decoder.decode(sheetEntry.data)
 
   const rows: string[][] = []
+  let rowCount = 0
   for (const rowMatch of sheet.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)) {
     const cells: string[] = []
     /* Cells are either <c …>…</c> or self-closing <c …/> (styled but empty —
@@ -309,6 +355,11 @@ export async function parseXlsx(buffer: ArrayBuffer): Promise<string[][]> {
       else cells.push(value !== undefined ? decodeXml(value) : '')
     }
     if (cells.some((c) => c !== '')) rows.push(cells)
+    if (++rowCount % 500 === 0) {
+      onProgress?.(0.3 + (sheet.length ? 0.4 * ((rowMatch.index ?? 0) / sheet.length) : 0.4))
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
   }
+  onProgress?.(0.7)
   return rows
 }

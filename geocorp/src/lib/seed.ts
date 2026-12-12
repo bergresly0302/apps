@@ -15,7 +15,7 @@ export const statuses: StatusDef[] = [
   { id: 'pending', name: 'Under Review', tone: 'warning' },
   { id: 'onboarding', name: 'In Preparation', tone: 'info' },
   { id: 'inactive', name: 'Inactive', tone: 'neutral' },
-  { id: 'flagged', name: 'Requires Review', tone: 'danger' },
+  { id: 'flagged', name: 'Needs Review', tone: 'danger' },
 ]
 
 /** Bundled imagery per category — see `samplePhotos.ts`. */
@@ -215,7 +215,7 @@ export const seedForm: FormDef = {
   fields: [
     { id: 'f1', key: 'company_name', label: 'Company name', type: 'short_text', required: true, sectionId: 'sec-general', help: 'Legal trading name' },
     { id: 'f2', key: 'category', label: 'Category', type: 'select', required: true, sectionId: 'sec-general', options: ['Manufacturing', 'Logistics', 'Retail', 'Technology', 'Energy', 'Healthcare'] },
-    { id: 'f3', key: 'status', label: 'Status', type: 'select', required: true, sectionId: 'sec-general', options: ['Active', 'Under Review', 'In Preparation', 'Inactive', 'Requires Review'] },
+    { id: 'f3', key: 'status', label: 'Status', type: 'select', required: true, sectionId: 'sec-general', options: ['Active', 'Under Review', 'In Preparation', 'Inactive', 'Needs Review'] },
     { id: 'f4', key: 'registration_number', label: 'Registration number', type: 'short_text', required: true, sectionId: 'sec-general' },
     { id: 'f5', key: 'establishment_date', label: 'Establishment date', type: 'date', required: false, sectionId: 'sec-general' },
     { id: 'f6', key: 'employees', label: 'Employees', type: 'integer', required: false, sectionId: 'sec-general' },

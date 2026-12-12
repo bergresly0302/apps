@@ -18,6 +18,7 @@ import type { Company, Category, StatusDef } from '../../lib/types'
 import { formatCoord } from '../../lib/normalize'
 import { PhotoManager } from '../PhotoManager'
 import { currentLang, useT } from '../../lib/i18n'
+import { categoryLabel } from '../../lib/categoryLabels'
 
 /**
  * Right-hand company details panel.
@@ -54,7 +55,7 @@ export function DetailsPanel({
   /* The definition list is the source of truth: every visible field is shown,
      grouped by the same headings the create panel uses. */
   /* Same seven sections, same order, as the create panel. */
-  const fieldGroups = useMemo(() => groupFields(fieldDefs, (d) => !d.hidden && d.key !== 'photos', formSections), [fieldDefs, formSections])
+  const fieldGroups = useMemo(() => groupFields(fieldDefs, (d) => !d.hidden && d.key !== 'photos' && (!d.private || d.type === 'password'), formSections), [fieldDefs, formSections])
 
   /* Editing is only offered where the record can be changed — and never in
      the map viewer, which is a pure display surface. */
@@ -78,7 +79,7 @@ export function DetailsPanel({
           {company.name.charAt(0).toUpperCase()}
         </span>
         <div className="grow">
-          <span className="badge badge--accent" style={{ fontSize: 10 }}>{category?.name}</span>
+          <span className="badge badge--accent" style={{ fontSize: 10 }}>{categoryLabel(t, category)}</span>
           <h2 className="details-panel__title">{company.name}</h2>
         </div>
         <IconButton name="x" label={t('details.close')} onClick={onClose} />
@@ -136,7 +137,7 @@ export function DetailsPanel({
               <p className="dp-text">{company.description || t('details.noDescription')}</p>
               <div className="dp-tags">
                 {company.tags.map((t) => <Badge key={t} tone="neutral">{t}</Badge>)}
-                {status && <Badge tone={(status.tone as 'success')} dot>{t('status.' + status.id, status.name)}</Badge>}
+                {status && <Badge tone={(status.tone as 'success')} dot>{status.name}</Badge>}
               </div>
             </section>
 
@@ -259,6 +260,7 @@ export function DetailsPanel({
                     <span className="doc-row__icon"><Icon name="file" size={14} /></span>
                     <div className="grow">
                       <div className="t-sm t-truncate fw-550">{d.name}</div>
+                      {d.path && <div className="t-2xs t-subtle t-truncate" title={d.path}>{d.path}</div>}
                       <div className="t-2xs t-subtle">{d.size ?? 'Document'}</div>
                     </div>
                     <IconButton
@@ -286,8 +288,8 @@ export function DetailsPanel({
                 [t('field.syncState'), company.syncState === 'synced' ? t('header.syncedAgo', { when: '' }).trim() || t('header.online') : company.syncState === 'conflict' ? t('dash.conflicts') : t('dash.pendingSync')],
                 [t('details.lastModified'), relative(company.updatedAt)],
                 [t('field.healthScore'), `${company.healthScore}/100`],
-                [t('field.employees'), num(company.employees)],
-                [t('field.revenue'), money(company.revenue)],
+                [t('field.employees'), company.employees === null ? '—' : num(company.employees)],
+                [t('field.revenue'), company.revenue === null ? '—' : money(company.revenue)],
               ].map(([k, v]) => (
                 <div key={k} className="dp-meta__row">
                   <span className="t-xs t-subtle">{k}</span>

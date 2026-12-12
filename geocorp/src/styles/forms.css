@@ -183,15 +183,26 @@
   background: var(--bg-inset);
   border-radius: 0 0 var(--r-lg) var(--r-lg);
 }
+.companies-registry-card { overflow: visible; }
+.companies-registry-card .table-foot {
+  position: sticky;
+  /* Keep the fixed Customize UI control clear of the paging actions. */
+  bottom: 76px;
+  z-index: var(--z-sticky);
+  flex-wrap: wrap;
+  box-shadow: 0 -8px 18px color-mix(in oklab, var(--bg-app) 65%, transparent);
+  backdrop-filter: blur(12px);
+}
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: var(--sp-4);
-  padding: var(--sp-5);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+  gap: var(--sp-3);
+  padding: var(--sp-4);
 }
 .company-card {
+  min-width: 0;
   text-align: left;
-  padding: var(--sp-4);
+  padding: var(--sp-3);
   border-radius: var(--r-md);
   border: 1px solid var(--line-subtle);
   background: var(--bg-raised);

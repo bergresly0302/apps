@@ -9,17 +9,15 @@
  *   .shp                          — shpjs (geometry only; bundle .dbf in a .zip for attributes)
  *   .zip                          — shpjs when it contains a shapefile (.shp [+ .dbf, .shx])
  *
- * Everything is normalised to a GeoJSON FeatureCollection. When the GeoCorp
- * server is reachable (npm run dev / preview) the layer is saved on the
- * server's disk (`data/shared/overlays/`), so every device on the same
- * network sees it and a reload never loses it; this browser keeps a copy in
- * IndexedDB (same database as the raster engine, `vectorLayers` store) so
- * the layer also works offline. See sharedLayers.ts for the reconciliation.
+ * Everything is normalised to a GeoJSON FeatureCollection and saved to the
+ * project server (`data/shared/overlays/`). The browser keeps only an
+ * in-memory rendering copy. Legacy IndexedDB entries are read once so they
+ * can be migrated to the project store; new imports require server confirmation.
  */
 import type { FeatureCollection, Geometry } from 'geojson'
 import { normalizeMapText } from './basemap'
-import { reconcile, uploadRecord, deleteRecord, patchRecord, type LocalCopy } from './sharedLayers'
-import { RASTER_IDB_NAME, RASTER_IDB_VERSION, VECTOR_LAYERS_STORE, storageInfo, requestPersistentStorage } from './rasterLayers'
+import { reconcile, uploadRecord, deleteRecord, patchRecord, listServer, type LocalCopy } from './sharedLayers'
+import { RASTER_IDB_NAME, RASTER_IDB_VERSION, VECTOR_LAYERS_STORE } from './rasterLayers'
 
 
 /* Parsers are loaded on demand — these libraries (shpjs pulls in jszip) are
@@ -64,29 +62,30 @@ const openDb = (): Promise<IDBDatabase | null> =>
     } catch { resolve(null) }
   })
 
+const runtimeLayers = new Map<string, VectorOverlayLayer>()
+
+/* Read the old browser store only as a one-time migration source. */
 const idbAll = async (): Promise<VectorOverlayLayer[]> => {
   const db = await openDb()
-  if (!db) return []
-  return new Promise((resolve) => {
-    const req = db.transaction(VECTOR_LAYERS_STORE, 'readonly').objectStore(VECTOR_LAYERS_STORE).getAll()
-    req.onsuccess = () => resolve((req.result as VectorOverlayLayer[]) ?? [])
-    req.onerror = () => resolve([])
-  })
+  let legacy: VectorOverlayLayer[] = []
+  if (db?.objectStoreNames.contains(VECTOR_LAYERS_STORE)) {
+    legacy = await new Promise((resolve) => {
+      const req = db.transaction(VECTOR_LAYERS_STORE, 'readonly').objectStore(VECTOR_LAYERS_STORE).getAll()
+      req.onsuccess = () => resolve((req.result as VectorOverlayLayer[]) ?? [])
+      req.onerror = () => resolve([])
+    })
+  }
+  const byId = new Map(legacy.map((layer) => [layer.id, layer]))
+  for (const [id, layer] of runtimeLayers) byId.set(id, layer)
+  return [...byId.values()]
 }
-const idbPut = async (record: VectorOverlayLayer): Promise<void> => {
-  const db = await openDb()
-  if (!db) throw new Error('Storage unavailable')
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(VECTOR_LAYERS_STORE, 'readwrite')
-    tx.objectStore(VECTOR_LAYERS_STORE).put(record)
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(new Error('Could not store the overlay'))
-    tx.onabort = () => reject(new Error('Could not store the overlay'))
-  })
-}
+
+/* New working copies are memory-only; server confirmation is the save. */
+const idbPut = async (record: VectorOverlayLayer): Promise<void> => { runtimeLayers.set(record.id, record) }
 const idbDelete = async (id: string): Promise<void> => {
+  runtimeLayers.delete(id)
   const db = await openDb()
-  if (!db) return
+  if (!db?.objectStoreNames.contains(VECTOR_LAYERS_STORE)) return
   await new Promise<void>((resolve) => {
     const tx = db.transaction(VECTOR_LAYERS_STORE, 'readwrite')
     tx.objectStore(VECTOR_LAYERS_STORE).delete(id)
@@ -96,33 +95,44 @@ const idbDelete = async (id: string): Promise<void> => {
   })
 }
 
+const purgeLegacyStore = async (): Promise<void> => {
+  const db = await openDb()
+  if (!db?.objectStoreNames.contains(VECTOR_LAYERS_STORE)) return
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(VECTOR_LAYERS_STORE, 'readwrite')
+    tx.objectStore(VECTOR_LAYERS_STORE).clear()
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => resolve()
+    tx.onabort = () => resolve()
+  })
+}
+
 const localCopy: LocalCopy<VectorOverlayLayer> = { all: idbAll, put: idbPut, remove: idbDelete }
 
 export const listVectorLayers = async (): Promise<VectorOverlayLayer[]> => {
-  const merged = await reconcile('overlays', localCopy).catch(() => idbAll())
-  return merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  if (!await listServer('overlays')) throw new Error('The project database could not be reached. Overlay data was not loaded.')
+  const merged = await reconcile('overlays', localCopy)
+  const confirmed = await listServer('overlays')
+  if (!confirmed) throw new Error('The project database could not confirm overlay data.')
+  const ids = new Set(confirmed.map((item) => String(item.id ?? '')))
+  const result = merged.filter((layer) => ids.has(layer.id))
+  if ((await idbAll()).every((layer) => ids.has(layer.id))) await purgeLegacyStore()
+  return result.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 }
 
 export const removeVectorLayer = async (id: string): Promise<void> => {
-  await idbDelete(id)
-  /* Removed for every device (queued if the server is unreachable right now). */
+  /* Commit deletion to SQLite first so a failed request never hides the layer. */
   await deleteRecord('overlays', id)
+  await idbDelete(id)
   window.dispatchEvent(new Event(VECTOR_LAYERS_EVENT))
 }
 
 export const setVectorLayerColor = async (id: string, color: string): Promise<void> => {
-  const db = await openDb()
-  if (!db) return
-  const record = await new Promise<VectorOverlayLayer | null>((resolve) => {
-    const req = db.transaction(VECTOR_LAYERS_STORE, 'readonly').objectStore(VECTOR_LAYERS_STORE).get(id)
-    req.onsuccess = () => resolve((req.result as VectorOverlayLayer) ?? null)
-    req.onerror = () => resolve(null)
-  })
-  if (record) {
-    /* every device gets the new colour (live, via /api/events) */
-    if (record.shared) await patchRecord('overlays', id, { color })
-    await idbPut({ ...record, color })
-  }
+  const record = (await listVectorLayers()).find((layer) => layer.id === id)
+  if (!record) throw new Error('Overlay not found')
+  /* The server commit must succeed before the runtime view is changed. */
+  await patchRecord('overlays', id, { color })
+  await idbPut({ ...record, color, updatedAt: new Date().toISOString() })
   window.dispatchEvent(new Event(VECTOR_LAYERS_EVENT))
 }
 
@@ -199,29 +209,11 @@ export const importVectorOverlayFile = async (file: File): Promise<VectorOverlay
     color: colorFor(existing.length),
     text,
   }
-  /* Server first (shared with every device, survives any reload); the
-     browser copy is written either way so the layer also works offline.
-     Without a reachable server it is uploaded automatically later. */
-  try {
-    await uploadRecord('overlays', record)
-    record.shared = true
-  } catch { /* no server right now — reconcile uploads it later */ }
-  if (!record.shared) {
-    /* No fixed size cap — only the device's real storage quota is enforced
-       for the browser copy (the server copy is limited by its disk only). */
-    let est = await storageInfo()
-    if (est.quota != null && est.usage != null && text.length > est.quota - est.usage) {
-      /* Request persistent storage (can raise/reserve the quota) and re-check. */
-      await requestPersistentStorage()
-      est = await storageInfo()
-    }
-    if (est.quota != null && est.usage != null && text.length > est.quota - est.usage) {
-      throw new Error('Not enough browser storage for this overlay. Free up space and try again.')
-    }
-  }
-  /* The browser copy is a cache when the server holds the layer — a full
-     browser quota then only costs offline access, never the layer. */
-  await idbPut(record).catch((e) => { if (!record.shared) throw e })
+  /* This is persistent project data: require a successful server/database
+     commit before reporting the layer as imported. */
+  await uploadRecord('overlays', record)
+  record.shared = true
+  await idbPut(record)
   window.dispatchEvent(new Event(VECTOR_LAYERS_EVENT))
   return record
 }

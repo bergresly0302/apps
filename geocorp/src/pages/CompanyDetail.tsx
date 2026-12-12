@@ -21,7 +21,7 @@ import { LazyCompanyForm as CompanyForm } from '../components/LazyCompanyForm'
 import { ContactDialog, LinkIcon, LocationEditor, RecordHistory, TagEditor } from '../components/company/RecordPanels'
 import { documentFromFile, downloadAttachment, mailHref, printHtml, recordPrintHtml, telHref, websiteHref } from '../lib/recordActions'
 import { fileToAttachment } from '../lib/photoStore'
-import { formatFieldValue, readField } from '../lib/customFields'
+import { formatFieldValue, readField, liveStatusDefinitions, fieldOptionLabel } from '../lib/customFields'
 import { currentLang } from '../lib/i18n'
 import type { AttachedFile, Contact } from '../lib/types'
 
@@ -35,6 +35,7 @@ export function CompanyDetail() {
   const toast = useToast()
   const guard = useGuardedAction()
   const { companies, categories, updateCompany, archiveCompany, restoreCompany, duplicateCompany, addPhoto, fieldDefs, organization, can } = useStore()
+  const liveStatuses = useMemo(() => liveStatusDefinitions(fieldDefs, statuses, t), [fieldDefs, t])
   const company = companies.find((c) => c.id === id)
   const [tab, setTab] = useState<Tab>('overview')
   const [confirmArchive, setConfirmArchive] = useState(false)
@@ -68,7 +69,7 @@ export function CompanyDetail() {
   }
 
   const cat = categories.find((c) => c.id === company.categoryId)
-  const st = statuses.find((s) => s.id === company.statusId)
+  const st = liveStatuses.find((s) => s.id === company.statusId)
 
   const openEdit = () => setEditOpen(true)
   const requireEdit = (fn: () => void) => guard('companies.edit', fn)
@@ -82,16 +83,17 @@ export function CompanyDetail() {
       .map((d) => {
         const v = readField(company, d)
         const text = formatFieldValue(d, v as never, (k, f) => t(k, f), locale)
-        return [t(`field.${d.key}`, d.label), text === '—' ? '' : text]
+        return [t(`field.${d.key}`, d.label), text === '—' ? '' : text] as [string, string]
       })
+      .filter(([, text]) => Boolean(text.trim()))
     const html = recordPrintHtml({
       title: company.name,
-      subtitle: [cat ? categoryLabel(t, cat) : '', st ? t('status.' + st.id, st.name) : '', [company.city, company.country].filter(Boolean).join(', ')].filter(Boolean).join(' · '),
+      subtitle: [cat ? categoryLabel(t, cat) : '', st?.name ?? '', [company.city, company.country].filter(Boolean).join(', ')].filter(Boolean).join(' · '),
       lang, dir: lang === 'ar' ? 'rtl' : 'ltr',
       image: company.logo?.src || company.photos[0]?.src || null,
       sections: [
         { title: t('detail.profile'), rows },
-        { title: t('detail.contactPersons'), rows: company.contacts.map((c) => [c.name, [c.role, c.email, c.phone].filter(Boolean).join(' · ')] as [string, string]) },
+        { title: t('detail.contactPersons'), rows: company.contacts.filter((c) => [c.name, c.role, c.email, c.phone].some((value) => value.trim())).map((c) => [c.name, [c.role, c.email, c.phone].filter(Boolean).join(' · ')] as [string, string]) },
         { title: t('details.documents'), rows: company.documents.map((d) => [d.name, d.size ?? ''] as [string, string]) },
       ],
       footer: `${organization.name ? organization.name + ' · ' : ''}${t('detail.recordId')}: ${company.id} · ${dateTime(new Date().toISOString())}`,
@@ -173,12 +175,15 @@ export function CompanyDetail() {
   const mail = mailHref(company.email)
   const web = websiteHref(company.website)
 
-  const detailRow = (label: string, value: React.ReactNode) => (
-    <div className="detail-row">
-      <span className="t-xs t-subtle">{label}</span>
-      <span className="t-sm">{value || <span className="t-subtle">—</span>}</span>
-    </div>
-  )
+  const detailRow = (label: string, value: React.ReactNode) => {
+    if (value === null || value === undefined || value === '' || value === '—') return null
+    return (
+      <div className="detail-row">
+        <span className="t-xs t-subtle">{label}</span>
+        <span className="t-sm">{value}</span>
+      </div>
+    )
+  }
 
   return (
     <main className="page">
@@ -199,7 +204,7 @@ export function CompanyDetail() {
           <div>
             <div className="row gap-3 flex-wrap">
               <h1 className="t-h1" style={{ margin: 0 }}>{company.name}</h1>
-              <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{t('status.' + (st?.id ?? ''), st?.name ?? '')}</Badge>
+              <Badge tone={(st?.tone ?? 'neutral') as 'success'} dot>{st?.name ?? ''}</Badge>
               {company.syncState !== 'synced' && (
                 <Badge tone={company.syncState === 'conflict' ? 'danger' : 'warning'}>
                   {t(company.syncState === 'conflict' ? 'detail.conflict' : 'detail.pendingSync', company.syncState === 'conflict' ? 'Conflict' : 'Pending sync')}
@@ -259,16 +264,24 @@ export function CompanyDetail() {
                 <div className="detail-grid">
                   {detailRow(t('detail.legalName'), company.name)}
                   {detailRow(t('detail.category'), cat ? categoryLabel(t, cat) : undefined)}
-                  {detailRow(t('common.status'), st ? t('status.' + st.id, st.name) : undefined)}
+                  {detailRow(t('common.status'), st?.name)}
+                  {detailRow(t('field.type', 'Type'), fieldOptionLabel(fieldDefs, 'type', company.type, t))}
+                  {detailRow(t('field.importance', 'Importance'), fieldOptionLabel(fieldDefs, 'importance', company.importance, t))}
                   {detailRow(t('detail.registrationNo'), company.registerCode)}
-                  {detailRow(t('detail.employees'), num(company.employees))}
-                  {detailRow(t('detail.annualRevenue'), money(company.revenue))}
-                  {detailRow(t('detail.revenuePerEmployee'), company.employees > 0 ? money(company.revenue / company.employees) : '')}
-                  {detailRow(t('detail.formVersion'), `v${company.formVersion}`)}
+                  {detailRow(t('field.serialNumber', 'Serial number'), company.serialNumber)}
+                  {detailRow(t('field.governorate', 'Governorate'), company.governorate)}
+                  {detailRow(t('field.ipAddress', 'IP address'), company.ipAddress)}
+                  {detailRow(t('field.port', 'Port'), company.port)}
+                  {detailRow(t('field.username', 'Username'), company.username)}
+                  {detailRow(t('detail.logoPath', 'Logo file path'), company.logo?.path)}
+                  {detailRow(t('field.note', 'Note'), company.note)}
+                  {detailRow(t('detail.employees'), company.employees === null ? null : num(company.employees))}
+                  {detailRow(t('detail.annualRevenue'), company.revenue === null ? null : money(company.revenue))}
+                  {detailRow(t('detail.revenuePerEmployee'), company.employees !== null && company.revenue !== null && company.employees > 0 ? money(company.revenue / company.employees) : null)}
                 </div>
-                <div className="divider" style={{ margin: 'var(--sp-4) 0' }} />
-                <p className="t-sm t-muted" style={{ lineHeight: 1.65 }}>{company.description}</p>
-                <TagEditor tags={company.tags} editable={editable} onChange={(tags) => updateCompany(company.id, { tags })} />
+                {(company.description || company.tags.length > 0) && <div className="divider" style={{ margin: 'var(--sp-4) 0' }} />}
+                {company.description && <p className="t-sm t-muted" style={{ lineHeight: 1.65 }}>{company.description}</p>}
+                {company.tags.length > 0 && <TagEditor tags={company.tags} editable={editable} onChange={(tags) => updateCompany(company.id, { tags })} />}
               </Card>
 
               <Card title={t('detail.contactInfo')}>
@@ -327,7 +340,7 @@ export function CompanyDetail() {
                         layer={activeLayer}
                         companies={[company]}
                         categories={categories}
-                        statuses={statuses}
+                        statuses={liveStatuses}
                         selectedId={company.id}
                         onSelect={() => {}}
                         labels
@@ -339,7 +352,7 @@ export function CompanyDetail() {
                       <WorldMap
                         companies={[company]}
                         categories={categories}
-                        statuses={statuses}
+                        statuses={liveStatuses}
                         selectedId={company.id}
                         onSelect={() => {}}
                         labels
@@ -374,16 +387,16 @@ export function CompanyDetail() {
               flush
             >
               <div className="stack-0">
-                {company.contacts.map((p, index) => (
+                {company.contacts.filter((p) => [p.name, p.role, p.email, p.phone].some((value) => value.trim())).map((p, index) => (
                   <div key={`${index}-${p.email}-${p.name}`} className="contact-row">
                     <span className="avatar avatar--md">{p.name.split(/\s+/).filter(Boolean).slice(0, 2).map((x) => x[0]).join('').toUpperCase()}</span>
                     <div className="grow">
-                      <div className="t-sm fw-550">{p.name}</div>
-                      <div className="t-xs t-subtle">{p.role}</div>
+                      {p.name && <div className="t-sm fw-550">{p.name}</div>}
+                      {p.role && <div className="t-xs t-subtle">{p.role}</div>}
                     </div>
-                    {mailHref(p.email) ? <a href={mailHref(p.email) ?? undefined} dir="ltr" className="t-xs c-accent">{p.email}</a> : <span className="t-xs t-muted">{p.email}</span>}
-                    <span className="t-xs t-muted hide-sm" dir="ltr">{p.phone}</span>
-                    <LinkIcon href={telHref(p.phone)} icon="phone" label={t('detail.callPerson', { name: p.name })} />
+                    {p.email && (mailHref(p.email) ? <a href={mailHref(p.email) ?? undefined} dir="ltr" className="t-xs c-accent">{p.email}</a> : <span className="t-xs t-muted">{p.email}</span>)}
+                    {p.phone && <span className="t-xs t-muted hide-sm" dir="ltr">{p.phone}</span>}
+                    {telHref(p.phone) && <LinkIcon href={telHref(p.phone)} icon="phone" label={t('detail.callPerson', { name: p.name })} />}
                     {editable && <IconButton name="edit" label={t('detail.editContact', 'Edit contact')} onClick={() => setContactEdit({ index })} />}
                   </div>
                 ))}
@@ -421,6 +434,7 @@ export function CompanyDetail() {
                       <span className="doc-row__icon"><Icon name="file" size={15} /></span>
                       <div className="grow">
                         <div className="t-sm t-truncate fw-550">{f.name}</div>
+                        {f.path && <div className="t-2xs t-subtle t-truncate" title={f.path}>{f.path}</div>}
                         <div className="t-xs t-subtle">{t('detail.documentKind')} · {f.size ?? '—'}</div>
                       </div>
                       <IconButton name="download" label={t('detail.downloadNamed', { name: f.name })} onClick={() => { if (!downloadAttachment(f)) toast(t('detail.fileMissing', '{name} has no stored file to download').replace('{name}', f.name), 'warning') }} />

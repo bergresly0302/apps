@@ -11,7 +11,7 @@
 import { feature } from 'topojson-client'
 import type { FeatureCollection, Geometry } from 'geojson'
 import { readStringPref, scheduleProfileSave } from './profileFile'
-import { reconcile, uploadRecord, deleteRecord, type LocalCopy } from './sharedLayers'
+import { reconcile, uploadRecord, deleteRecord, listServer, type LocalCopy } from './sharedLayers'
 
 export interface StoredBasemap {
   id: string
@@ -32,10 +32,10 @@ const DB_STORE = 'basemaps'
 const LS_FALLBACK = 'geocorp.basemap.custom.v1'
 export const ACTIVE_KEY = 'geocorp.basemap.active.v1'
 export const BASEMAP_EVENT = 'geocorp:basemap'
-/* No fixed size cap — the only limit is the device's real storage. JSON text
-   must still be parsed in memory, so absurdly large files may be slow, but the
-   app never refuses a basemap solely for being «too many bytes». */
-const LS_FALLBACK_BYTES = 3.5 * 1024 * 1024
+/* Server is authoritative; this map is a runtime-only view. */
+const volatileBasemaps = new Map<string, StoredBasemap>()
+let oldBrowserBasemaps: StoredBasemap[] | null = null
+let oldBrowserBasemapsPurged = false
 
 export const isIdbAvailable = () => {
   try { return typeof indexedDB !== 'undefined' } catch { return false }
@@ -127,22 +127,6 @@ const idbAll = (): Promise<StoredBasemap[]> =>
     req.onerror = () => reject(new Error('read failed'))
   }))
 
-const idbPut = (record: StoredBasemap): Promise<void> =>
-  idb((db) => new Promise((resolve, reject) => {
-    const store = db.transaction(DB_STORE, 'readwrite').objectStore(DB_STORE)
-    const req = store.put(record)
-    req.onsuccess = () => resolve()
-    req.onerror = () => reject(new Error('write failed'))
-  }))
-
-const idbDelete = (id: string): Promise<void> =>
-  idb((db) => new Promise((resolve, reject) => {
-    const store = db.transaction(DB_STORE, 'readwrite').objectStore(DB_STORE)
-    const req = store.delete(id)
-    req.onsuccess = () => resolve()
-    req.onerror = () => reject(new Error('delete failed'))
-  }))
-
 const lsRead = (): StoredBasemap[] => {
   try {
     const raw = localStorage.getItem(LS_FALLBACK)
@@ -151,39 +135,49 @@ const lsRead = (): StoredBasemap[] => {
     return []
   }
 }
-const lsWrite = (list: StoredBasemap[]) => {
-  localStorage.setItem(LS_FALLBACK, JSON.stringify(list))
-}
-
 const localAll = async (): Promise<StoredBasemap[]> => {
-  try {
-    return await idbAll()
-  } catch {
-    return lsRead()
+  if (oldBrowserBasemaps === null && !oldBrowserBasemapsPurged) {
+    try { oldBrowserBasemaps = await idbAll() } catch { oldBrowserBasemaps = [] }
+    const fallback = lsRead()
+    const byId = new Map(oldBrowserBasemaps.map((item) => [item.id, item]))
+    for (const item of fallback) if (!byId.has(item.id)) byId.set(item.id, item)
+    oldBrowserBasemaps = [...byId.values()]
   }
+  const byId = new Map((oldBrowserBasemaps ?? []).map((item) => [item.id, item]))
+  for (const [id, item] of volatileBasemaps) byId.set(id, item)
+  return [...byId.values()]
 }
-const localPut = async (record: StoredBasemap): Promise<void> => {
-  try {
-    await idbPut(record)
-  } catch {
-    /* localStorage fallback only for small maps */
-    if (record.text.length > LS_FALLBACK_BYTES) throw new Error('The map is too large for browser storage')
-    lsWrite([...lsRead().filter((r) => r.id !== record.id), record])
-  }
-}
+const localPut = async (record: StoredBasemap): Promise<void> => { volatileBasemaps.set(record.id, record) }
 const localRemove = async (id: string): Promise<void> => {
-  try {
-    await idbDelete(id)
-  } catch {
-    lsWrite(lsRead().filter((r) => r.id !== id))
-  }
+  volatileBasemaps.delete(id)
+  if (oldBrowserBasemaps) oldBrowserBasemaps = oldBrowserBasemaps.filter((item) => item.id !== id)
 }
 const localCopy: LocalCopy<StoredBasemap> = { all: localAll, put: localPut, remove: localRemove }
 
-/** Custom basemaps — the server's shared set merged with this browser's copy. */
+async function purgeLegacyBasemaps(): Promise<void> {
+  if (oldBrowserBasemapsPurged) return
+  await new Promise<void>((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(DB_NAME)
+      req.onsuccess = () => resolve()
+      req.onerror = () => resolve()
+      req.onblocked = () => resolve()
+    } catch { resolve() }
+  })
+  try { localStorage.removeItem(LS_FALLBACK) } catch { /* old fallback may already be disabled */ }
+  oldBrowserBasemaps = []
+  oldBrowserBasemapsPurged = true
+}
+
+/** Custom basemaps — server/SQLite-backed collection; browser is only a volatile working copy. */
 export async function loadBasemaps(): Promise<StoredBasemap[]> {
-  const list = await reconcile('basemaps', localCopy).catch(() => localAll())
-  return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  if (!await listServer('basemaps')) throw new Error('The project database could not be reached. Basemap data was not loaded.')
+  const list = await reconcile('basemaps', localCopy)
+  const server = await listServer('basemaps')
+  if (!server) throw new Error('The project database could not confirm basemap data.')
+  const serverIds = new Set(server.map((item) => String(item.id ?? '')))
+  if ((oldBrowserBasemaps ?? []).every((item) => serverIds.has(item.id))) await purgeLegacyBasemaps()
+  return list.filter((item) => serverIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
 }
 
 export async function saveBasemap(name: string, rawText: string): Promise<StoredBasemap> {
@@ -197,20 +191,17 @@ export async function saveBasemap(name: string, rawText: string): Promise<Stored
     size: text.length,
     createdAt: new Date().toISOString(),
   }
-  /* Saved on the server first — every device on the network gets it and a
-     reload never loses it; the browser copy keeps it usable offline. */
-  try {
-    await uploadRecord('basemaps', record)
-    record.shared = true
-  } catch { /* no server right now — uploaded automatically later */ }
-  await localPut(record).catch((e) => { if (!record.shared) throw e })
+  /* Disk/database commit first; the in-memory copy is only for this page's fast reads. */
+  await uploadRecord('basemaps', record)
+  record.shared = true
+  await localPut(record)
   window.dispatchEvent(new Event(BASEMAP_EVENT))
   return record
 }
 
 export async function removeBasemap(id: string): Promise<void> {
-  await localRemove(id)
   await deleteRecord('basemaps', id)
+  await localRemove(id)
   if (getActiveBasemapId() === id) setActiveBasemapId(null)
   window.dispatchEvent(new Event(BASEMAP_EVENT))
 }

@@ -40,6 +40,8 @@ const CATEGORY_IDS = new Set(TAXONOMY_CATEGORIES.map((c) => c.id))
 export const registerCategoryId = (id: string) => { CATEGORY_IDS.add(id) }
 export const unregisterCategoryId = (id: string) => { CATEGORY_IDS.delete(id) }
 const STATUS_IDS = new Set(TAXONOMY_STATUSES.map((s) => s.id))
+/** User-configured status options register their stable IDs before records normalize. */
+export const registerStatusId = (id: string) => { if (typeof id === 'string' && id) STATUS_IDS.add(id) }
 /** Category/status ids are closed taxonomies — anything else falls back safely. */
 const taxonomyId = (value: unknown, ids: Set<string>, fallback: string): string =>
   typeof value === 'string' && ids.has(value) ? value : fallback
@@ -58,12 +60,14 @@ function normalizeLogo(raw: unknown, fallbackId: string): Company['logo'] {
     kind: 'photo',
     caption: typeof logo.caption === 'string' ? logo.caption : undefined,
     size: typeof logo.size === 'string' ? logo.size : undefined,
+    path: typeof logo.path === 'string' ? logo.path : undefined,
     takenAt: typeof logo.takenAt === 'string' ? logo.takenAt : undefined,
   }
 }
 
-export function normalizeCompany(raw: unknown, fallbackId: string): Company {
+export function normalizeCompany(raw: unknown, fallbackId: string, options: { preserveImportedBlanks?: boolean } = {}): Company {
   const input = (raw && typeof raw === 'object' ? raw : {}) as UnknownRecord
+  const preserveImportedBlanks = options.preserveImportedBlanks === true
   const lat = input.lat ?? null
   const lng = input.lng ?? null
   const coordinates = normalizeCoordinate(lat, lng)
@@ -77,23 +81,27 @@ export function normalizeCompany(raw: unknown, fallbackId: string): Company {
       src: String(p.src),
       kind: 'photo' as const,
       caption: typeof p.caption === 'string' ? p.caption : undefined,
+      path: typeof p.path === 'string' ? p.path : undefined,
+      content: typeof p.content === 'string' ? p.content : undefined,
       takenAt: typeof p.takenAt === 'string' ? p.takenAt : undefined,
       size: typeof p.size === 'string' ? p.size : undefined,
     }))
 
   return {
     id: typeof input.id === 'string' && input.id ? input.id : fallbackId,
-    /* A blank name is never silently renamed in the UI — it is derived from what
-       the record does have, so lists and popups stay identifiable. */
-    name: typeof input.name === 'string' && input.name.trim()
+    /* Imports must preserve blanks verbatim; other legacy records retain the
+       existing readable fallback so older incomplete rows remain identifiable. */
+    name: preserveImportedBlanks && typeof input.name === 'string'
       ? input.name
-      : typeof input.website === 'string' && input.website
-        ? input.website.replace(/^https?:\/\//, '')
-        : typeof input.city === 'string' && input.city
-          ? `Unnamed company · ${input.city}`
-          : 'Untitled company (no name recorded)',
-    categoryId: taxonomyId(input.categoryId, CATEGORY_IDS, 'technology'),
-    statusId: taxonomyId(input.statusId, STATUS_IDS, 'active'),
+      : typeof input.name === 'string' && input.name.trim()
+        ? input.name
+        : typeof input.website === 'string' && input.website
+          ? input.website.replace(/^https?:\/\//, '')
+          : typeof input.city === 'string' && input.city
+            ? `Unnamed company · ${input.city}`
+            : 'Untitled company (no name recorded)',
+    categoryId: preserveImportedBlanks && input.categoryId === '' ? '' : taxonomyId(input.categoryId, CATEGORY_IDS, 'technology'),
+    statusId: preserveImportedBlanks && input.statusId === '' ? '' : taxonomyId(input.statusId, STATUS_IDS, 'active'),
     country: typeof input.country === 'string' ? input.country : '',
     region: typeof input.region === 'string' ? input.region : '',
     city: typeof input.city === 'string' ? input.city : '',
@@ -103,8 +111,8 @@ export function normalizeCompany(raw: unknown, fallbackId: string): Company {
     phone: typeof input.phone === 'string' ? input.phone : '',
     email: typeof input.email === 'string' ? input.email : '',
     website: typeof input.website === 'string' ? input.website : '',
-    employees: toNumber(input.employees) ?? 0,
-    revenue: toNumber(input.revenue) ?? 0,
+    employees: toNumber(input.employees) ?? (preserveImportedBlanks ? null : 0),
+    revenue: toNumber(input.revenue) ?? (preserveImportedBlanks ? null : 0),
     description: typeof input.description === 'string' ? input.description : '',
     tags: asArray<unknown>(input.tags).filter((t) => typeof t === 'string' || typeof t === 'number').map(String),
     contacts: asArray<Record<string, unknown>>(input.contacts)
@@ -130,6 +138,8 @@ export function normalizeCompany(raw: unknown, fallbackId: string): Company {
         src: typeof d.src === 'string' ? d.src : '',
         kind: 'document' as const,
         size: typeof d.size === 'string' ? d.size : undefined,
+        path: typeof d.path === 'string' ? d.path : undefined,
+        content: typeof d.content === 'string' ? d.content : undefined,
       })),
     recordVersion: toNumber(input.recordVersion) ?? 1,
     customFields:

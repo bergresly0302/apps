@@ -21,6 +21,7 @@
  * approves it. There are no built-in/demo accounts: the first person to open
  * a new installation creates the administrator account (first-run setup).
  */
+import { flushDiskState } from './diskState'
 
 export type AccountStatus = 'pending' | 'active' | 'rejected' | 'suspended'
 
@@ -277,9 +278,16 @@ export async function refreshAccounts(): Promise<boolean> {
   if (!r || r.status !== 200) return false
   setSetupFlag(Boolean(r.body.setupRequired))
   if (!r.body.signedIn) { pendingListeners.forEach((l) => l()); return true }
-  const local = new Map(readAccounts().map((a) => [a.id, a]))
+  const cached = readAccounts()
+  const local = new Map(cached.map((a) => [a.id, a]))
   const list = (Array.isArray(r.body.accounts) ? r.body.accounts : []) as Account[]
-  writeAccounts(list.map((a) => ({ ...a, passHash: local.get(a.id)?.passHash ?? '' })))
+  const serverAccounts = list.map((a) => ({ ...a, passHash: local.get(a.id)?.passHash ?? '' }))
+  const serverIds = new Set(serverAccounts.map((a) => a.id))
+  /* The server only reveals the current member's account to non-admins. Keep
+     credentials this device already verified for offline sign-in, without
+     restoring any other server account details to the local cache. */
+  const offlineOnly = cached.filter((a) => a.passHash && !serverIds.has(a.id))
+  writeAccounts([...serverAccounts, ...offlineOnly])
   return true
 }
 
@@ -311,6 +319,14 @@ export async function initAccounts(): Promise<{ server: boolean; setupRequired: 
     if (imported?.status === 200) needsSetup = Boolean(imported.body.setupRequired)
   }
   setSetupFlag(needsSetup)
+  /* The HttpOnly server cookie survives a reload even when browser storage is
+     volatile. Rebuild the non-secret in-memory session view from the account
+     server before rendering the authenticated routes. */
+  if (probe.body.signedIn === true && typeof probe.body.me === 'string') {
+    const listed = Array.isArray(probe.body.accounts) ? probe.body.accounts as Account[] : []
+    const account = listed.find((item) => item.id === probe.body.me)
+    if (account) startSession(account)
+  }
   /* Sessions without a server token (older builds, demo logins, an offline
      sign-in before this reload) sign in once more against the server. */
   const session = getSession()
@@ -604,18 +620,19 @@ export function startSession(account: Pick<Account, 'email' | 'name' | 'roleId' 
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify(session))
   } catch { /* in-memory only */ }
+  try { window.dispatchEvent(new Event('geocorp:session-ready')) } catch { /* non-DOM */ }
   return session
 }
 
 export function endSession() {
   offlineCredential = null
   const token = getSession()?.token
-  if (token) {
-    void fetch('/api/auth/logout', { method: 'POST', headers: { 'x-geocorp-session': token } }).catch(() => undefined)
-  }
-  try {
-    localStorage.removeItem(SESSION_KEY)
-  } catch { /* nothing to clear */ }
+  /* Flush in-flight device settings/drafts before revoking the server session. */
+  void flushDiskState().finally(() => {
+    void fetch('/api/auth/logout', { method: 'POST', headers: token ? { 'x-geocorp-session': token } : {} }).catch(() => undefined)
+  })
+  try { localStorage.removeItem(SESSION_KEY) } catch { /* nothing to clear */ }
+  try { window.dispatchEvent(new Event('geocorp:session-ended')) } catch { /* non-DOM */ }
 }
 
 /**

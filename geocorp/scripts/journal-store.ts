@@ -16,6 +16,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { broadcast } from './live-events'
 import { sessionAccount } from './account-store'
 import { openDb, readBody, sendJson } from './profile-store'
+import { API_ACTOR_CONTEXT, API_PERMISSION_CONTEXT, type ApiPermissionRequest } from './api-context'
 
 const CAPS: Record<string, number> = { audit: 5000, notification: 1000 }
 const prepared = new WeakSet<DatabaseSync>()
@@ -86,15 +87,23 @@ export function journalMiddleware(root: string) {
         const rows = d.prepare('SELECT seq, data FROM journal WHERE seq > ? ORDER BY seq ASC LIMIT 6000').all(since) as { seq: number; data: string }[]
         const max = Number((d.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM journal').get() as { m: number }).m)
         const isAdmin = me!.roleId === 'admin'
+        const permissions = (req as IncomingMessage & ApiPermissionRequest)[API_PERMISSION_CONTEXT]
+        const canReadAudit = isAdmin || Boolean(permissions?.has('audit.view') || permissions?.has('settings.audit.view'))
         const entries = rows.flatMap((r) => { try { return [{ ...JSON.parse(r.data), seq: r.seq }] } catch { return [] } })
-          /* Notifications addressed to administrators reach administrators only. */
-          .filter((e) => isAdmin || !(e.kind === 'notification' && e.audience === 'admin'))
+          /* Audit entries require audit permission; administrator notifications stay private. */
+          .filter((e) => (canReadAudit || e.kind !== 'audit') && (isAdmin || !(e.kind === 'notification' && e.audience === 'admin')))
         return sendJson(res, 200, { ok: true, seq: max, entries })
       }
       if (urlPath === '/api/journal' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)) || '{}') as { entries?: unknown }
         const list = Array.isArray(body.entries) ? (body.entries as Record<string, unknown>[]) : []
-        const added = appendJournal(root, list.slice(0, 2000))
+        const actor = (req as IncomingMessage & ApiPermissionRequest)[API_ACTOR_CONTEXT]
+        const trusted = list.flatMap((entry) => {
+          if (entry.kind === 'audit') return [{ ...entry, actor: actor?.name ?? 'Member' }]
+          if (entry.kind === 'notification' && entry.audience === 'admin' && actor?.roleId !== 'admin') return []
+          return [entry]
+        })
+        const added = appendJournal(root, trusted.slice(0, 2000))
         return sendJson(res, 200, { ok: true, added })
       }
       if (urlPath === '/api/journal/reads' && req.method === 'GET') {

@@ -20,10 +20,13 @@ const store = new Map<string, string>()
 }
 
 const {
-  buildExport, parseImportFile, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue,
+  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportExisting, normKey, importStatusAlias,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
+const { normalizeCompany } = await import('../src/lib/normalize')
 const { loadLanguage } = await import('../src/lib/i18n')
+const { toXlsx, parseCsvAsync, parseCsv } = await import('../src/lib/spreadsheet')
+const { readZip } = await import('../src/lib/zip')
 /* The app loads the Arabic dictionary before importing (parseImportFile / Import page). */
 await loadLanguage('ar')
 type Company = import('../src/lib/types').Company
@@ -50,6 +53,7 @@ const defs: CustomFieldDef[] = [
   { id: 'cf-badge', key: 'badge', label: 'Site badge', type: 'logo', target: 'custom' },
   { id: 'cf-zones', key: 'zones', label: 'Zones', type: 'multiselect', target: 'custom', options: ['North', 'South', 'East'] },
   { id: 'cf-secret', key: 'vault_code', label: 'Vault code', type: 'short_text', target: 'custom', private: true },
+  { id: 'cf-internal', key: 'internal_description', label: 'Internal description', type: 'long_text', target: 'custom' },
 ] as CustomFieldDef[]
 
 const company = (id: string, name: string, city: string, seed: number): Company => ({
@@ -68,7 +72,7 @@ const company = (id: string, name: string, city: string, seed: number): Company 
   customFields: {
     asset_class: 'Leased', staff: 42, iso_certified: true, zones: ['North', 'East'],
     badge: { id: `${id}-b`, name: 'badge.png', src: png(seed + 30), kind: 'photo' },
-    vault_code: 'TOP-SECRET',
+    vault_code: 'TOP-SECRET', internal_description: 'Never export this private note',
   },
   summary: '', governorate: 'Amman', port: '', ipAddress: '', username: '', password: '', importance: 'high', type: 'partner',
   note: '', number: '', serialNumber: '', registerCode: '',
@@ -76,6 +80,24 @@ const company = (id: string, name: string, city: string, seed: number): Company 
 
 const companies = [company('c-1', 'Desert Labs', 'Amman', 1), company('c-2', 'شركة النخيل', 'Irbid', 50)]
 const ALL_FIELDS = ['id', 'name', 'city', 'country', 'lat', 'lng', 'importance', 'type', 'tags', 'employees', 'revenue', 'logo', 'categoryId', 'statusId']
+
+console.log('0. Import row identity and complete-row retention')
+{
+  const byId = new Map(companies.map((c) => [c.id, c]))
+  const byNameCity = new Map([['desertlabs|amman', [companies[0]]]])
+  const uniqueSource = new Map([['desertlabs|amman', 1]])
+  const duplicateSource = new Map([['desertlabs|amman', 2]])
+  await ok('a new explicit Record ID is not collapsed into a same-name existing company', () => {
+    assert.equal(resolveImportExisting({ id: 'source-new-id', name: 'Desert Labs', city: 'Amman' }, byId, byNameCity, uniqueSource), undefined)
+  })
+  await ok('duplicate source name/city rows are retained separately rather than merged into one existing row', () => {
+    assert.equal(resolveImportExisting({ name: 'Desert Labs', city: 'Amman' }, byId, byNameCity, duplicateSource), undefined)
+  })
+  await ok('unique name/city remains a fallback and an exact ID remains authoritative', () => {
+    assert.equal(resolveImportExisting({ name: 'Desert Labs', city: 'Amman' }, byId, byNameCity, uniqueSource)?.id, 'c-1')
+    assert.equal(resolveImportExisting({ id: 'c-1', name: 'Different label', city: 'Elsewhere' }, byId, byNameCity, uniqueSource)?.id, 'c-1')
+  })
+}
 
 /** What the import screen does per row (mapping → record → bundle + custom). */
 const importRows = async (blob: Blob, filename: string) => {
@@ -162,7 +184,374 @@ console.log('\n4. Attachments column fallback (manifest missing)')
   })
 }
 
-console.log('\n5. Value coercion')
+console.log('\n5. Folder import: XLSX + images/ primary + All_images/ full set')
+{
+  const spreadsheet = await toXlsx([
+    ['Company name', 'City', 'Email'],
+    ['Acme Corp', 'New York', 'acme@example.org'],
+    ['Beta Corp', 'Boston', 'beta@example.org'],
+  ], 'Companies')
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([await spreadsheet.arrayBuffer()], 'companies.xlsx'), 'companies.xlsx'),
+    withPath(new File([Buffer.from(png(101).split(',')[1], 'base64')], 'Acme_Corp.jpg', { type: 'image/jpeg' }), 'images/Acme_Corp.jpg'),
+    withPath(new File([Buffer.from(png(101).split(',')[1], 'base64')], 'Acme_Corp_01.jpg', { type: 'image/jpeg' }), 'All_images/Acme_Corp/Acme_Corp_01.jpg'),
+    withPath(new File([Buffer.from(png(111).split(',')[1], 'base64')], 'Acme_Corp_02.jpg', { type: 'image/jpeg' }), 'All_images/Acme_Corp/Acme_Corp_02.jpg'),
+    withPath(new File([Buffer.from('%PDF-acme')], 'licence.pdf', { type: 'application/pdf' }), 'documents/acme@example.org/licence.pdf'),
+    withPath(new File([Buffer.from('%PDF-beta')], 'contract.pdf', { type: 'application/pdf' }), 'documents/beta@example.org/contract.pdf'),
+    withPath(new File([Buffer.from(png(121).split(',')[1], 'base64')], 'beta-logo.png', { type: 'image/png' }), 'images/beta@example.org/beta-logo.png'),
+  ]
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const records = parsed.rows.map((row) => {
+    const record: Record<string, string> = {}
+    for (const [column, target] of Object.entries(mapping)) if (target) record[target] = row[column] ?? ''
+    return record
+  })
+  const bundle = bundleForRow(parsed, records[0])
+  const betaBundle = bundleForRow(parsed, records[1])
+  await ok('Excel rows link images and documents by company name/email without cross-linking', () => {
+    assert.equal(parsed.rows.length, 2)
+    assert.equal(parsed.rows[0]['Company name'], 'Acme Corp')
+    assert.equal(bundle.photos.length, 1, 'logo/main image is not duplicated from All_images/ _01')
+    assert.equal(bundle.logo?.name, 'Acme_Corp.jpg')
+    assert.ok(bundle.photos.some((photo) => photo.name.endsWith('_02.jpg')))
+    assert.deepEqual(bundle.documents.map((document) => document.name), ['licence.pdf'])
+    assert.deepEqual(betaBundle.documents.map((document) => document.name), ['contract.pdf'])
+    assert.equal(betaBundle.logo?.name, 'beta-logo.png')
+    assert.equal(betaBundle.photos.length, 0)
+    assert.equal(parsed.warnings?.length ?? 0, 0)
+  })
+}
+
+console.log('\n6. Automatic IP-folder and email attachment discovery')
+{
+  const sheet = toXlsx([
+    ['Company name', 'City', 'IP address', 'Port', 'Username', 'Password'],
+    ['Acme Corp', 'Boston', '192.168.1.101', '80', 'admin', '12345'],
+  ])
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const imageBytes = Buffer.from(png(31).split(',')[1], 'base64')
+  const fullImageBytes = Buffer.from(png(32).split(',')[1], 'base64')
+  const eml = [
+    'From: alerts@network.example',
+    'To: operations@acme.example',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="attach-boundary"',
+    '',
+    '--attach-boundary',
+    'Content-Type: text/plain; charset="utf-8"',
+    'Content-Transfer-Encoding: 7bit',
+    '',
+    'Acme Corp server 192.168.1.101 is being serviced today.',
+    '--attach-boundary',
+    'Content-Type: image/png; name="mail-image.png"',
+    'Content-Transfer-Encoding: base64',
+    'Content-Disposition: attachment; filename="mail-image.png"',
+    '',
+    imageBytes.toString('base64'),
+    '--attach-boundary--',
+    '',
+  ].join('\r\n')
+  const files = [
+    withPath(new File([await sheet.arrayBuffer()], 'companies.xlsx'), 'companies.xlsx'),
+    withPath(new File([imageBytes], '192.168.1.101_80_admin_12345_01.jpg'), 'images/192.168.1.101_80_admin_12345_01.jpg'),
+    withPath(new File([fullImageBytes], '192.168.1.101_80_admin_12345_02.jpg'), 'All_images/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12345_02.jpg'),
+    withPath(new File([eml], 'forwarded.eml', { type: 'message/rfc822' }), 'mail/forwarded.eml'),
+  ]
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const record: Record<string, string> = {}
+  for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
+  const bundle = bundleForRow(parsed, record)
+  await ok('IP + port + username + password path aliases find images/ and All_images/ automatically', () => {
+    assert.ok(bundle.logo?.path?.includes('images/192.168.1.101_80_admin_12345_01.jpg'))
+    assert.ok(bundle.photos.some((photo) => photo.path?.includes('All_images/192.168.1.101_80_admin_12345/')))
+  })
+  const ipOnlyParsed = await parseImportFiles(files, defs, undefined, ['ipAddress'])
+  const ipOnlyBundle = bundleForRow(ipOnlyParsed, record)
+  await ok('selected IP-only matching detects credential-suffixed image names', () => {
+    assert.ok(ipOnlyBundle.logo?.name.includes('192.168.1.101_80_admin_12345_01.jpg'))
+    assert.ok(ipOnlyBundle.photos.some((photo) => photo.path?.includes('All_images/192.168.1.101_80_admin_12345/')))
+    assert.ok(ipOnlyBundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
+  })
+  await ok('email body evidence links its MIME image and searchable message to the same company', () => {
+    assert.ok(bundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
+    const emailDocument = bundle.documents.find((document) => document.name === 'forwarded.eml')
+    assert.ok(emailDocument?.content?.includes('192.168.1.101'))
+    assert.ok(emailDocument?.path?.endsWith('mail/forwarded.eml'))
+  })
+  const nameOnlyEmail = withPath(new File([
+    'From: alerts@network.example\r\nTo: operations@acme.example\r\n\r\nAcme Corp server was serviced today.',
+  ], 'message.eml', { type: 'message/rfc822' }), 'mail/message.eml')
+  const ipOnlyEmail = await parseImportFiles([files[0], nameOnlyEmail], defs, undefined, ['ipAddress'])
+  await ok('unselected company name/email do not silently become email matching criteria', () => {
+    assert.equal(bundleForRow(ipOnlyEmail, record).documents.length, 0)
+    assert.ok(ipOnlyEmail.warnings?.some((warning) => warning.includes('email message(s) were not attached')))
+  })
+}
+
+console.log('\n6a. Duplicate imported identities retain row-specific attachment bundles')
+{
+  const csv = 'Name,City,IP address,Record ID,Attachments\nSame Company,New York,203.0.113.10,duplicate-id,documents/shared.pdf\nSame Company,New York,203.0.113.20,duplicate-id,documents/shared.pdf\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(211).split(',')[1], 'base64')], 'capture-203.0.113.10-scan.png', { type: 'image/png' }), 'images/capture-203.0.113.10-scan.png'),
+    withPath(new File([Buffer.from(png(212).split(',')[1], 'base64')], 'capture-203.0.113.20-scan.png', { type: 'image/png' }), 'images/capture-203.0.113.20-scan.png'),
+    withPath(new File([Buffer.from('%PDF shared attachment')], 'shared.pdf', { type: 'application/pdf' }), 'documents/shared.pdf'),
+  ]
+  const parsed = await parseImportFiles(files, defs, undefined, ['ipAddress'], {
+    Name: 'name', City: 'city', 'IP address': 'ipAddress', 'Record ID': 'id', Attachments: 'attachments',
+  })
+  const rowRecords = parsed.rows.map((row) => ({ id: row['Record ID'], name: row.Name, city: row.City, attachments: row.Attachments }))
+  const first = bundleForRow(parsed, rowRecords[0], 0)
+  const second = bundleForRow(parsed, rowRecords[1], 1)
+  const missingRow = bundleForRow(parsed, rowRecords[0], 99)
+  await ok('identical ID and name/city rows remain distinct when matching unique IP folder paths', () => {
+    assert.equal(first.logo?.path, 'Dataset/images/capture-203.0.113.10-scan.png')
+    assert.equal(second.logo?.path, 'Dataset/images/capture-203.0.113.20-scan.png')
+    assert.equal(first.documents.length, 0)
+    assert.equal(second.documents.length, 0)
+    assert.equal(missingRow.logo, null, 'missing row identity must not fall back to shared ID photos')
+    assert.equal(missingRow.photos.length, 0, 'missing row identity must not inherit another row gallery')
+    assert.ok(parsed.warnings?.some((warning) => warning.includes('documents/shared.pdf')))
+  })
+}
+
+console.log('\n6b. Selected-field matching scores full identity without dropping shared credentials')
+{
+  const sheet = toXlsx([
+    ['Company name', 'City', 'IP address', 'Port', 'Username', 'Password'],
+    ['Acme Corp', 'Boston', '192.168.1.101', '80', 'admin', '12345'],
+    ['Beta Corp', 'New York', '192.168.1.200', '80', 'admin', 'password123'],
+  ])
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const image = (name: string, path: string, seed: number) => withPath(
+    new File([Buffer.from(png(seed).split(',')[1], 'base64')], name, { type: 'image/png' }), path,
+  )
+  const files = [
+    withPath(new File([await sheet.arrayBuffer()], 'companies.xlsx'), 'companies.xlsx'),
+    image('192.168.1.101_80_admin_01.png', 'images/192.168.1.101_80_admin_01.png', 201),
+    image('192.168.1.101_80_admin_12lsdf345_01.png', 'All_images/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12lsdf345_01.png', 202),
+    image('192.168.1.101_80_admin_12345_02.png', 'All_images/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12345_02.png', 203),
+    image('192.168.1.200_80_admin_password123_01.png', 'images/192.168.1.200_80_admin_password123_01.png', 204),
+    image('192.168.1.200_admin_password123_02.png', 'All_images/192.168.1.200_admin_password123/192.168.1.200_80_admin_password123_02.png', 205),
+  ]
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const records = parsed.rows.map((row) => Object.fromEntries(Object.entries(mapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
+  const acme = bundleForRow(parsed, records[0])
+  const beta = bundleForRow(parsed, records[1])
+  await ok('shared port/username values do not hide full All_images sets or cross-link companies', () => {
+    assert.equal(acme.photos.length, 2, `Acme photos: ${acme.photos.map((photo) => photo.path).join(', ')}`)
+    assert.equal(beta.photos.length, 1, `Beta photos: ${beta.photos.map((photo) => photo.path).join(', ')}`)
+    assert.ok(acme.logo?.path?.includes('192.168.1.101_80_admin_01.png'))
+    assert.ok(beta.logo?.path?.includes('192.168.1.200_80_admin_password123_01.png'))
+    assert.equal(parsed.warnings?.length ?? 0, 0)
+  })
+  const ipOnly = await parseImportFiles(files, defs, undefined, ['ipAddress'])
+  const ipMapping = autoMapColumns(ipOnly.columns, defs)
+  const ipRows = ipOnly.rows.map((row) => Object.fromEntries(Object.entries(ipMapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
+  await ok('IP-only mode still finds every image when username/password filename tokens vary', () => {
+    assert.equal(bundleForRow(ipOnly, ipRows[0]).photos.length, 2)
+    assert.equal(bundleForRow(ipOnly, ipRows[1]).photos.length, 1)
+  })
+}
+
+console.log('\n6c. Any selected company field can combine with IP to disambiguate attachments')
+{
+  const csv = 'Company name,City,IP address,Staff\nAlpha Site,Springfield,192.0.2.55,411\nBeta Site,Springfield,192.0.2.55,522\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(221).split(',')[1], 'base64')], '192.0.2.55_411_front.png', { type: 'image/png' }), 'All_images/192.0.2.55_411_front.png'),
+    withPath(new File([Buffer.from(png(222).split(',')[1], 'base64')], '192.0.2.55_522_front.png', { type: 'image/png' }), 'All_images/192.0.2.55_522_front.png'),
+  ]
+  const mapping = { 'Company name': 'name', City: 'city', 'IP address': 'ipAddress', Staff: 'custom:staff' }
+  const parsed = await parseImportFiles(files, defs, undefined, ['ipAddress', 'custom:staff'], mapping)
+  const records = parsed.rows.map((row) => ({ name: row['Company name'], city: row.City, ipAddress: row['IP address'], 'custom:staff': row.Staff }))
+  await ok('same IP is disambiguated by a selected custom company field', () => {
+    assert.equal(bundleForRow(parsed, records[0], 0).photos[0]?.path, 'Dataset/All_images/192.0.2.55_411_front.png')
+    assert.equal(bundleForRow(parsed, records[1], 1).photos[0]?.path, 'Dataset/All_images/192.0.2.55_522_front.png')
+  })
+  const ipOnly = await parseImportFiles(files, defs, undefined, ['ipAddress'], mapping)
+  await ok('IP-only selection does not guess when multiple companies share that IP', () => {
+    assert.equal(bundleForRow(ipOnly, records[0], 0).photos.length, 0)
+    assert.equal(bundleForRow(ipOnly, records[1], 1).photos.length, 0)
+    assert.ok(ipOnly.warnings?.some((warning) => warning.includes('not matched to a company')))
+  })
+}
+
+console.log('\n6d. Contradictory IP and company-field evidence is flagged, not cross-linked')
+{
+  const csv = 'Company name,City,IP address,Username\nAcme Corp,New York,192.168.1.101,admin\nBeta Corp,Boston,192.168.1.200,router\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(231).split(',')[1], 'base64')], '192.168.1.101_capture.png', { type: 'image/png' }), 'All_images/Beta Corp/192.168.1.101_capture.png'),
+    withPath(new File([Buffer.from(png(232).split(',')[1], 'base64')], 'admin_capture.png', { type: 'image/png' }), 'All_images/Beta Corp/admin_capture.png'),
+  ]
+  const parsed = await parseImportFiles(files, defs, undefined, ['name', 'ipAddress', 'username'])
+  const records = parsed.rows.map((row) => ({ name: row['Company name'], city: row.City, ipAddress: row['IP address'] }))
+  const acme = bundleForRow(parsed, records[0], 0)
+  const beta = bundleForRow(parsed, records[1], 1)
+  await ok('a selected IP conflicting with an explicit company folder is left unattached and reported', () => {
+    assert.equal(acme.photos.length, 0)
+    assert.equal(beta.photos.length, 0)
+    assert.ok(parsed.warnings?.some((warning) => warning.includes('not matched to a company')))
+  })
+}
+
+console.log('\n6e. Unreadable attachment files are reported without aborting company import')
+{
+  const csv = 'Company name,City,IP address\nAcme Corp,New York,192.168.1.101\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const unreadable = withPath(new File(['broken'], '192.168.1.101.png', { type: 'image/png' }), 'All_images/192.168.1.101.png')
+  Object.defineProperty(unreadable, 'arrayBuffer', { value: async () => { throw new Error('permission denied') } })
+  const parsed = await parseImportFiles([
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    unreadable,
+  ], defs, undefined, ['ipAddress'])
+  await ok('company rows survive and an unreadable matching file is explicitly flagged', () => {
+    assert.equal(parsed.rows.length, 1)
+    assert.ok(parsed.warnings?.some((warning) => warning.includes('Could not read image file') && warning.includes('192.168.1.101.png')))
+  })
+}
+
+console.log('\n7. Extracted GeoCorp XLSX ZIP folders use the manifest without losing links')
+{
+  const { blob, filename } = await buildExport([companies[0]], {
+    format: 'zip', fields: ALL_FIELDS, includePhotos: true, includeDocuments: false, includeCustomFields: true, zipParts: ['xlsx'],
+  }, defs)
+  const entries = await readZip(await blob.arrayBuffer())
+  const xlsxPath = [...entries.keys()].find((path) => path.toLowerCase().endsWith('.xlsx'))
+  const xlsxEntry = xlsxPath ? entries.get(xlsxPath) : undefined
+  if (xlsxEntry) {
+    const xlsxParts = await readZip(xlsxEntry.data.buffer.slice(xlsxEntry.data.byteOffset, xlsxEntry.data.byteOffset + xlsxEntry.data.byteLength) as ArrayBuffer)
+    const sheetXml = xlsxParts.get('xl/worksheets/sheet1.xml')
+    const sheetRels = xlsxParts.get('xl/worksheets/_rels/sheet1.xml.rels')
+    await ok('exported XLSX hyperlinks attachment paths to files included beside the workbook', () => {
+      assert.ok(sheetXml)
+      assert.ok(new TextDecoder().decode(sheetXml.data).includes('<hyperlinks>'))
+      assert.ok(sheetRels, 'worksheet relationship part is present')
+      const relationXml = new TextDecoder().decode(sheetRels!.data)
+      const targets = [...relationXml.matchAll(/Target="([^"]+)"/g)].map((match) => match[1])
+      assert.ok(targets.length > 0, 'external attachment targets are present')
+      assert.ok(targets.every((target) => entries.has(target)), `all targets are included in the outer export ZIP: ${targets.join(', ')}`)
+      assert.ok(![...xlsxParts.keys()].some((path) => path.includes('externalLinks')), 'no workbook data-source links are added')
+    })
+  } else {
+    await ok('XLSX export exists inside the ZIP', () => assert.fail('companies.xlsx missing'))
+  }
+  const files = [...entries.values()].map((entry) => {
+    const file = new File([entry.data.slice().buffer as ArrayBuffer], entry.name.split('/').pop() ?? entry.name)
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Extracted/${entry.name}` })
+    return file
+  })
+  const parsed = await parseImportFiles(files, defs)
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const record: Record<string, string> = {}
+  for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
+  const bundle = bundleForRow(parsed, record, 0)
+  const packed = await parseImportFiles([new File([await blob.arrayBuffer()], filename)], defs)
+  const packedMapping = autoMapColumns(packed.columns, defs)
+  const packedRecord = Object.fromEntries(Object.entries(packedMapping).filter(([, target]) => target).map(([column, target]) => [target, packed.rows[0][column] ?? '']))
+  const packedBundle = bundleForRow(packed, packedRecord, 0)
+  await ok(`folder picker imports extracted ${filename} XLSX + both image folders`, () => {
+    assert.equal(bundle.photos.length, 2)
+    assert.ok(bundle.photos.some((photo) => photo.primary))
+    assert.ok(bundle.logo?.src.startsWith('data:image/png'))
+    assert.equal(parsed.warnings?.length ?? 0, 0)
+    assert.equal(packedBundle.photos.length, 2, 'single-ZIP import keeps row-scoped manifest gallery')
+    assert.ok(packedBundle.logo?.src.startsWith('data:image/png'), 'single-ZIP import keeps row-scoped logo')
+  })
+}
+
+console.log('\n8. Export rules and no-picture / incomplete / large file parsing')
+{
+  const { blob, filename } = await buildExport([companies[0]], {
+    format: 'zip', fields: ['id', 'name', 'city'], includePhotos: true, includeDocuments: false, includeCustomFields: true, zipParts: ['csv'],
+  }, defs)
+  const parsed = await parseImportFile(new File([await blob.arrayBuffer()], filename))
+  const attachmentColumns = parsed.columns.filter((column) => normKey(column) === 'attachments' || /^attachments\d+$/.test(normKey(column)))
+  const groupedCustom = parsed.columns.find((column) => normKey(column) === 'customfields')
+  const attachmentCell = attachmentColumns.map((column) => parsed.rows[0][column] ?? '').filter(Boolean).join(' | ')
+  await ok('internal description is excluded from grouped and named export fields', () => {
+    assert.ok(!parsed.columns.some((column) => normKey(column) === 'internaldescription'))
+    assert.ok(!parsed.rows[0][groupedCustom ?? '']?.includes('internal_description'))
+  })
+  await ok('attachment column contains only main image and logo (two linked paths)', () => {
+    assert.ok(attachmentCell)
+    assert.equal(attachmentCell.split(' | ').length, 2)
+    assert.ok(attachmentCell.includes('images/'))
+  })
+  const noPicture = await parseImportFile(new File(['Company name,City\nIncomplete,\n'], 'incomplete.csv'))
+  await ok('picture-free and incomplete rows remain present in input', () => {
+    assert.equal(noPicture.rows.length, 1)
+    assert.equal(noPicture.rows[0]['Company name'], 'Incomplete')
+    assert.equal(noPicture.rows[0].City, '')
+    assert.equal(bundleForRow(noPicture, { name: 'Incomplete', city: '' }).photos.length, 0)
+  })
+  const largeCsv = ['Company name,City', ...Array.from({ length: 10000 }, (_, i) => `Company ${i},City ${i}`)].join('\n')
+  const large = await parseImportFile(new File([largeCsv], 'large.csv'))
+  await ok('large CSV import retains every row', () => assert.equal(large.rows.length, 10000))
+  const quoted = 'Name,City,Note\r\n"A, Inc",Boston,"line one\r\nline two"\r\nB,Paris,"say ""hi"""'
+  const progress: number[] = []
+  const manyRows = ['Name,City', ...Array.from({ length: 30000 }, (_, i) => `Company ${i},New York`)].join('\n')
+  const asyncMatrix = await parseCsvAsync(manyRows, (ratio) => progress.push(ratio))
+  await ok('async CSV scanner preserves quoted cells and matches sync parser', async () => {
+    assert.deepEqual(parseCsv(quoted), await parseCsvAsync(quoted))
+    assert.equal(asyncMatrix.length, 30001)
+    assert.ok(progress.length >= 2, 'large parser reports intermediate progress and yields')
+    assert.ok(progress.every((ratio) => ratio > 0 && ratio < 1))
+  })
+}
+
+console.log('\n9. Imported blank and attachment-path preservation')
+{
+  const blank = normalizeCompany({
+    name: '', categoryId: '', statusId: '', employees: null, revenue: null,
+    photos: [{ id: 'photo-1', name: 'main.png', src: png(5), path: 'All_images/Company/main.png' }],
+    documents: [{ id: 'doc-1', name: 'contract.pdf', src: 'data:application/pdf;base64,AA==', path: 'Company/documents/contract.pdf' }],
+    logo: { id: 'logo-1', name: 'brand.png', src: png(6), path: 'Company/logo/brand.png' },
+  }, 'imported-blank', { preserveImportedBlanks: true })
+  await ok('missing imported names, classifications, and numeric values stay blank', () => {
+    assert.equal(blank.name, '')
+    assert.equal(blank.categoryId, '')
+    assert.equal(blank.statusId, '')
+    assert.equal(blank.employees, null)
+    assert.equal(blank.revenue, null)
+  })
+  await ok('original relative paths survive normalization for photos, documents, and logo', () => {
+    assert.equal(blank.photos[0].path, 'All_images/Company/main.png')
+    assert.equal(blank.documents[0].path, 'Company/documents/contract.pdf')
+    assert.equal(blank.logo?.path, 'Company/logo/brand.png')
+  })
+}
+
+console.log('\n10. Value coercion')
 {
   const d = (type: string, extra: Partial<CustomFieldDef> = {}) => ({ id: 'x', key: 'k', label: 'K', target: 'custom', type, ...extra }) as CustomFieldDef
   await ok('numbers with units / separators', () => {
@@ -174,14 +563,27 @@ console.log('\n5. Value coercion')
     assert.equal(coerceImportValue(d('boolean'), 'Yes'), true)
     assert.equal(coerceImportValue(d('boolean'), 'لا'), false)
   })
+  await ok('Open and Closed resolve to Active and Inactive status ids', () => {
+    assert.equal(importStatusAlias('Open'), 'active')
+    assert.equal(importStatusAlias('Closed'), 'inactive')
+    assert.equal(importStatusAlias('Needs review'), 'flagged')
+    assert.equal(importStatusAlias('Requires Review'), 'flagged')
+    assert.equal(importStatusAlias(''), null)
+  })
+  await ok('importance spellings match the four configured values; types stay user-defined', () => {
+    const importance = SEED_FIELD_DEFS.find((f) => f.key === 'importance')!
+    for (const value of ['critical', 'high', 'low', 'medium']) {
+      const found = importance.options?.find((option) => normKey(option) === normKey(value))
+      assert.ok(found, `configured importance option ${value}`)
+      assert.equal(resolveOptionValue(importance, value), importance.optionValues?.[found!] ?? found)
+    }
+    const type = SEED_FIELD_DEFS.find((f) => f.key === 'type')!
+    assert.equal(resolveOptionValue(type, 'Supplier'), type.optionValues?.Supplier ?? 'Supplier')
+    assert.equal(resolveOptionValue(type, 'Custom type'), 'Custom type')
+  })
   await ok('Arabic option labels resolve to the stored option', () => {
     const asset = SEED_FIELD_DEFS.find((f) => f.key === 'asset_class')!
     assert.equal(resolveOptionValue(asset, 'مستأجر'), 'Leased')
-    const importance = SEED_FIELD_DEFS.find((f) => f.key === 'importance')
-    if (importance?.options?.length) {
-      const label = importance.options[0]
-      assert.equal(resolveOptionValue(importance, label.toUpperCase()), importance.optionValues?.[label] ?? label)
-    }
   })
   await ok('"—" and empty cells do not overwrite anything', () => {
     assert.equal(coerceImportValue(d('short_text'), '—'), undefined)

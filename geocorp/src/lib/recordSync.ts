@@ -14,14 +14,17 @@
  *  - A deletion cannot silently destroy an edit made elsewhere (and an edit
  *    cannot silently resurrect a deleted record) — both become conflicts.
  *
- * The queue of unsent edits lives in localStorage, so changes made offline or
- * just before the tab closed survive and are sent on the next start. Sending
- * is retried automatically with growing pauses (2 s → 5 min) and immediately
- * when the network or the tab comes back.
+ * The queue metadata is mirrored through volatile localStorage only as a
+ * synchronous runtime view; diskState commits it to the authenticated
+ * project's SQLite client-state table. Field names are serialized as tuple
+ * values (not object keys) so secret-field names never look like stored
+ * credentials. Sending is retried automatically with growing pauses and when
+ * connectivity returns.
  */
 import type { Company } from './types'
 import { getSyncRev } from './profileFile'
 import { sessionHeaders } from './auth'
+import { hydrateDiskState } from './diskState'
 
 const DIRTY_KEY = 'geocorp.sync.dirty.v2'
 const CONFLICTS_KEY = 'geocorp.sync.conflicts.v1'
@@ -71,11 +74,103 @@ const writeJson = (key: string, value: unknown) => {
   try { localStorage.setItem(key, JSON.stringify(value)) } catch { /* quota — kept in memory below */ }
 }
 
-let dirty: Record<string, DirtyEntry> = readJson(DIRTY_KEY, {})
+type DirtySnapshot = { version: 1; entries: { id: string; base: number; fields: [string, number][]; created?: boolean; deleted?: boolean }[] }
+const decodeDirty = (value: unknown): Record<string, DirtyEntry> => {
+  if (!value || typeof value !== 'object') return {}
+  const decoded: Record<string, DirtyEntry> = {}
+  const asEntry = (raw: unknown): DirtyEntry | null => {
+    if (!raw || typeof raw !== 'object') return null
+    const entry = raw as Record<string, unknown>
+    const fields: Record<string, number> = {}
+    if (Array.isArray(entry.fields)) {
+      for (const pair of entry.fields) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'number') fields[pair[0]] = pair[1]
+      }
+    } else if (entry.fields && typeof entry.fields === 'object') {
+      /* Legacy v2 browser cache, migrated immediately to the DB-safe tuple form. */
+      for (const [key, value] of Object.entries(entry.fields as Record<string, unknown>)) if (typeof value === 'number') fields[key] = value
+    }
+    if (typeof entry.base !== 'number') return null
+    return {
+      base: entry.base,
+      fields,
+      ...(entry.created === true ? { created: true } : {}),
+      ...(entry.deleted === true ? { deleted: true } : {}),
+    }
+  }
+  const record = value as Record<string, unknown>
+  if (Array.isArray(record.entries)) {
+    for (const item of record.entries) {
+      if (!item || typeof item !== 'object' || typeof (item as Record<string, unknown>).id !== 'string') continue
+      const row = item as Record<string, unknown>
+      const entry = asEntry(row)
+      if (entry) decoded[row.id as string] = entry
+    }
+    return decoded
+  }
+  for (const [id, raw] of Object.entries(record)) {
+    const entry = asEntry(raw)
+    if (entry) decoded[id] = entry
+  }
+  return decoded
+}
+const readDirty = (): Record<string, DirtyEntry> => {
+  try {
+    const raw = localStorage.getItem(DIRTY_KEY)
+    return raw ? decodeDirty(JSON.parse(raw)) : {}
+  } catch { return {} }
+}
+let dirty: Record<string, DirtyEntry> = readDirty()
 let conflicts: SyncConflict[] = readJson<SyncConflict[]>(CONFLICTS_KEY, []).filter((c) => c && !c.resolved)
 let history: SyncHistoryItem[] = readJson<SyncHistoryItem[]>(HISTORY_KEY, [])
-let stamp = 1
-const saveDirty = () => writeJson(DIRTY_KEY, dirty)
+let stamp = Math.max(1, ...Object.values(dirty).flatMap((entry) => Object.values(entry.fields).map((value) => value + 1)))
+const saveDirty = () => {
+  const snapshot: DirtySnapshot = {
+    version: 1,
+    entries: Object.entries(dirty).map(([id, entry]) => ({
+      id,
+      base: entry.base,
+      fields: Object.entries(entry.fields),
+      ...(entry.created ? { created: true } : {}),
+      ...(entry.deleted ? { deleted: true } : {}),
+    })),
+  }
+  try { localStorage.setItem(DIRTY_KEY, JSON.stringify(snapshot)) } catch { /* retained in memory; disk-state notice reports DB failures */ }
+}
+/* Force old localStorage-format queue entries through the canonical, database-safe serializer. */
+try { if (localStorage.getItem(DIRTY_KEY) !== null) saveDirty() } catch { /* storage is unavailable during server rendering */ }
+
+function mergeDirty(confirmed: Record<string, DirtyEntry>, live: Record<string, DirtyEntry>): Record<string, DirtyEntry> {
+  const merged: Record<string, DirtyEntry> = {}
+  for (const id of new Set([...Object.keys(confirmed), ...Object.keys(live)])) {
+    const saved = confirmed[id]
+    const current = live[id]
+    if (!saved) { merged[id] = current; continue }
+    if (!current) { merged[id] = saved; continue }
+    merged[id] = {
+      base: current.base,
+      fields: { ...saved.fields, ...current.fields },
+      ...(current.created || saved.created ? { created: true } : {}),
+      ...(current.deleted || saved.deleted ? { deleted: true } : {}),
+    }
+  }
+  return merged
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('geocorp:session-ended', () => {
+    dirty = {}
+    setStatus({})
+  })
+  window.addEventListener('geocorp:session-ready', () => {
+    void hydrateDiskState().then(() => {
+      dirty = mergeDirty(readDirty(), dirty)
+      stamp = Math.max(stamp, ...Object.values(dirty).flatMap((entry) => Object.values(entry.fields).map((value) => value + 1)))
+      saveDirty()
+      setStatus({})
+    })
+  })
+}
 
 /** First run of this engine on a browser that has records marked "pending":
  *  queue them (all fields) so nothing typed before the upgrade is lost. */
@@ -325,7 +420,7 @@ export function relabel(list: Company[]): Company[] {
 export type PushResultRow = { id: string; status: string; record: Company | null; deleted: boolean; writeRev: number; conflicts: SyncConflict[] }
 export type PushOutcome =
   | { ok: true; sent: number; results: PushResultRow[]; rev: number }
-  | { ok: false; error: string; status?: number; offline?: boolean }
+  | { ok: false; error: string; status?: number; offline?: boolean; sent?: number; results?: PushResultRow[]; rev?: number }
 
 const buildChanges = (companies: Company[]) => {
   const byId = new Map(companies.map((c) => [c.id, c]))
@@ -342,39 +437,77 @@ const buildChanges = (companies: Company[]) => {
   return { changes, snapshot }
 }
 
-/** Send every queued edit. Clears exactly what was sent (later edits stay queued). */
+/** Send queued edits in bounded requests to keep large imports and syncs responsive. */
 export async function pushQueued(companies: Company[], actor: string): Promise<PushOutcome> {
   const { changes, snapshot } = buildChanges(companies)
   if (!changes.length) return { ok: true, sent: 0, results: [], rev: getSyncRev() }
-  let res: Response
-  try {
-    res = await fetch('/api/sync', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...sessionHeaders() },
-      body: JSON.stringify({ device: deviceId(), actor, changes }),
-    })
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e), offline: true }
+  const allResults: PushResultRow[] = []
+  let rev = getSyncRev()
+  let sentCount = 0
+  const maxRecords = 50
+  const maxPayloadBytes = 4 * 1024 * 1024
+  const batches: Record<string, unknown>[][] = []
+  let batch: Record<string, unknown>[] = []
+  let batchBytes = 0
+  for (const change of changes) {
+    const bytes = new TextEncoder().encode(JSON.stringify(change)).byteLength
+    if (batch.length && (batch.length >= maxRecords || batchBytes + bytes > maxPayloadBytes)) {
+      batches.push(batch)
+      batch = []
+      batchBytes = 0
+    }
+    batch.push(change)
+    batchBytes += bytes
   }
-  const body = (await res.json().catch(() => null)) as { ok?: boolean; rev?: number; results?: PushResultRow[]; error?: string } | null
-  if (!res.ok || !body?.ok || !Array.isArray(body.results)) {
-    return { ok: false, status: res.status, error: body?.error ?? (res.status === 507 ? 'The server disk is full' : `HTTP ${res.status}`) }
+  if (batch.length) batches.push(batch)
+
+  const clearCommitted = (committed: Record<string, unknown>[]) => {
+    /* Clear only fields included in this confirmed batch; edits made in flight
+       keep their newer stamps and remain queued for the next request. */
+    for (const change of committed) {
+      const id = String(change.id)
+      const sent = snapshot[id]
+      const now = dirty[id]
+      if (!sent || !now) continue
+      if (sent.deleted) { if (now.deleted) delete dirty[id]; continue }
+      for (const [field, stamp] of Object.entries(sent.fields)) {
+        if ((change.changed as string[] | undefined)?.includes(field) && now.fields[field] === stamp) delete now.fields[field]
+      }
+      if (!Object.keys(now.fields).length && !now.deleted) delete dirty[id]
+      else now.created = false
+    }
+    saveDirty()
   }
-  /* Clear what was sent — but keep fields edited again while the request was in flight. */
-  for (const [id, sent] of Object.entries(snapshot)) {
-    const now = dirty[id]
-    if (!now) continue
-    if (sent.deleted) { if (now.deleted) delete dirty[id]; continue }
-    for (const [field, s] of Object.entries(sent.fields)) if (now.fields[field] === s) delete now.fields[field]
-    if (!Object.keys(now.fields).length && !now.deleted) delete dirty[id]
-    else now.created = false
+
+  for (const changesBatch of batches) {
+    let res: Response
+    try {
+      res = await fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...sessionHeaders() },
+        body: JSON.stringify({ device: deviceId(), actor, changes: changesBatch }),
+      })
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e)
+      return { ok: false, error, offline: true, sent: sentCount, results: allResults, rev }
+    }
+    const body = (await res.json().catch(() => null)) as { ok?: boolean; rev?: number; results?: PushResultRow[]; error?: string } | null
+    if (!res.ok || !body?.ok || !Array.isArray(body.results)) {
+      return {
+        ok: false, status: res.status, sent: sentCount, results: allResults, rev,
+        error: body?.error ?? (res.status === 507 ? 'The server disk is full' : `HTTP ${res.status}`),
+      }
+    }
+    clearCommitted(changesBatch)
+    sentCount += changesBatch.length
+    allResults.push(...body.results)
+    rev = body.rev ?? rev
+    const newConflicts = body.results.flatMap((r) => r.conflicts ?? [])
+    if (newConflicts.length) { applyServerConflicts(newConflicts); note({ kind: 'conflict', count: newConflicts.length }) }
+    note({ kind: 'sent', count: changesBatch.length })
+    setStatus({ lastSentAt: new Date().toISOString() })
   }
-  saveDirty()
-  const newConflicts = body.results.flatMap((r) => r.conflicts ?? [])
-  if (newConflicts.length) { applyServerConflicts(newConflicts); note({ kind: 'conflict', count: newConflicts.length }) }
-  note({ kind: 'sent', count: changes.length })
-  setStatus({ lastSentAt: new Date().toISOString() })
-  return { ok: true, sent: changes.length, results: body.results, rev: body.rev ?? getSyncRev() }
+  return { ok: true, sent: sentCount, results: allResults, rev }
 }
 
 /** Last-chance send while the page is closing (the queue stays; a repeat is harmless). */

@@ -180,6 +180,7 @@ export function PhotoGallery({ photos, name, onIndexChange, compact = false }: P
         <span className="t-xs t-truncate" style={{ color: 'var(--fg-muted)' }}>
           {current.caption ?? current.name}
         </span>
+        {current.path && <span className="t-2xs t-subtle t-truncate" title={current.path}>{current.path}</span>}
         {current.takenAt && (
           <span className="t-2xs t-subtle nowrap">
             {new Date(current.takenAt).toLocaleDateString(currentLang() === 'ar' ? 'ar-EG' : 'en-GB', { month: 'short', year: 'numeric' })}

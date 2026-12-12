@@ -3,12 +3,20 @@
  * Run with: npx tsx scripts/test-field-defaults.ts
  */
 import assert from 'node:assert'
+import { loadLanguage } from '../src/lib/i18n'
+import { categoryLabelForLanguage } from '../src/lib/categoryLabels'
+import { SEED_FIELD_DEFS } from '../src/lib/customFields'
 import {
   defaultFromDef,
   defaultToStored,
   makeField,
+  liveStatusDefinitions,
+  statusChoices,
+  localizedOptionLabel,
   type FieldDraft,
 } from '../src/lib/customFields'
+
+await loadLanguage('ar')
 
 let passed = 0
 const ok = (label: string, fn: () => void) => {
@@ -52,4 +60,29 @@ ok('makeField keeps a valid choice default and drops an invalid one', () => {
   assert.equal(dropped.defaultValue, undefined)
 })
 
-console.log(`\nPASS field defaults: ${passed} checks`)
+ok('renamed configured statuses preserve ids and surface live labels across consumers', () => {
+  const defs = [{
+    id: 'status-field', key: 'statusId', label: 'Status', type: 'select' as const, target: 'company' as const,
+    options: ['In progress', 'On hold'], optionValues: { 'In progress': 'active', 'On hold': 'paused' }, required: false,
+  }]
+  const choices = statusChoices(defs, [{ id: 'active', name: 'Active' }, { id: 'paused', name: 'Paused' }], (_key, fallback) => fallback ?? '')
+  assert.deepEqual(choices, [{ id: 'active', label: 'In progress' }, { id: 'paused', label: 'On hold' }])
+  assert.deepEqual(liveStatusDefinitions(defs, [{ id: 'active', name: 'Active', tone: 'success' }], (_key, fallback) => fallback ?? ''), [
+    { id: 'active', name: 'In progress', tone: 'success' },
+    { id: 'paused', name: 'On hold', tone: 'neutral' },
+  ])
+})
+
+ok('language-specific taxonomy labels resolve without changing stored option values', () => {
+  const typeDef = SEED_FIELD_DEFS.find((def) => def.key === 'type')!
+  assert.equal(localizedOptionLabel(typeDef, 'Customer', 'en'), 'Client')
+  assert.equal(localizedOptionLabel(typeDef, 'Customer', 'ar'), 'عميل')
+  const edited = { ...typeDef, optionLabels: { Customer: { en: 'Account', ar: 'حساب' } } }
+  assert.equal(localizedOptionLabel(edited, 'Customer', 'en'), 'Account')
+  assert.equal(localizedOptionLabel(edited, 'Customer', 'ar'), 'حساب')
+  const category = { id: 'manufacturing', name: 'Manufacturing', labels: { en: 'Production', ar: 'التصنيع' } }
+  assert.equal(categoryLabelForLanguage(category, 'en'), 'Production')
+  assert.equal(categoryLabelForLanguage(category, 'ar'), 'التصنيع')
+})
+
+console.log(`\nPASS field defaults and localized taxonomy: ${passed} checks`)

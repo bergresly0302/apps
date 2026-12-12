@@ -11,6 +11,8 @@ export interface Category {
   icon: IconName;
   count: number;
   description: string;
+  /** Optional language-specific display labels; category id remains the stable value. */
+  labels?: Partial<Record<'en' | 'ar', string>>;
 }
 
 export interface StatusDef {
@@ -33,6 +35,10 @@ export interface AttachedFile {
   name: string
   /** Bundled asset path; real deployments use the API download URL. */
   src: string
+  /** Original relative path inside the imported folder/archive, retained for search and audit. */
+  path?: string
+  /** Sanitized searchable body text for messages such as imported EML. */
+  content?: string
   kind: 'photo' | 'document'
   /** Optional caption shown in the gallery and lightbox. */
   caption?: string
@@ -59,8 +65,8 @@ export interface Company {
   phone: string;
   email: string;
   website: string;
-  employees: number;
-  revenue: number;
+  employees: number | null;
+  revenue: number | null;
   description: string;
   tags: string[];
   contacts: Contact[];

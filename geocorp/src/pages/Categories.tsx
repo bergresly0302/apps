@@ -5,8 +5,8 @@ import { Icon } from '../components/ui/Icon'
 import { useStore } from '../lib/store'
 import type { Category } from '../lib/types'
 import { useGuardedAction } from '../components/ui/PermissionGate'
-import { useT } from '../lib/i18n'
-import { categoryLabel, categoryDesc } from '../lib/categoryLabels'
+import { loadLanguage, translate, useT } from '../lib/i18n'
+import { categoryLabel, categoryDesc, isCategoryCustomized } from '../lib/categoryLabels'
 
 const palette = ['#2dd4bf', '#60a5fa', '#fbbf24', '#a78bfa', '#34d399', '#f87171', '#38bdf8', '#f472b6', '#94a3b8']
 const iconChoices = ['building', 'layers', 'tags', 'command', 'trend', 'shield'] as const
@@ -20,29 +20,34 @@ export function Categories() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState<Category | null>(null)
   const [confirm, setConfirm] = useState<Category | null>(null)
-  const [draft, setDraft] = useState({ name: '', description: '', color: palette[0], icon: 'building' as Category['icon'] })
+  const [draft, setDraft] = useState({ name: '', nameAr: '', description: '', color: palette[0], icon: 'building' as Category['icon'] })
 
   const list = categories
 
   const openNew = () => {
     setEditing(null)
-    setDraft({ name: '', description: '', color: palette[list.length % palette.length], icon: 'building' })
+    setDraft({ name: '', nameAr: '', description: '', color: palette[list.length % palette.length], icon: 'building' })
     setModalOpen(true)
   }
-  const openEdit = (c: Category) => {
+  const openEdit = async (c: Category) => {
+    await loadLanguage('ar').catch(() => undefined)
+    const english = c.labels?.en ?? (isCategoryCustomized(c.id) ? c.name : translate('en', `cat.${c.id}`, undefined, c.name))
+    const arabic = c.labels?.ar ?? (isCategoryCustomized(c.id) ? c.name : translate('ar', `cat.${c.id}`, undefined, c.name))
     setEditing(c)
-    setDraft({ name: c.name, description: c.description, color: c.color, icon: c.icon })
+    setDraft({ name: english, nameAr: arabic, description: c.description, color: c.color, icon: c.icon })
     setModalOpen(true)
   }
 
   const save = () => {
     if (!draft.name.trim()) { toast(t('cat.nameRequired'), 'error'); return }
+    const labels = { en: draft.name.trim(), ...(draft.nameAr.trim() ? { ar: draft.nameAr.trim() } : {}) }
+    const displayName = categoryLabel(t, { id: editing?.id ?? '', name: labels.en, labels })
     if (editing) {
-      updateCategory(editing.id, { name: draft.name.trim(), description: draft.description, color: draft.color, icon: draft.icon })
-      toast(t('cat.updated', { name: draft.name }))
+      updateCategory(editing.id, { name: labels.en, labels, description: draft.description, color: draft.color, icon: draft.icon })
+      toast(t('cat.updated', { name: displayName }))
     } else {
-      addCategory({ name: draft.name.trim(), description: draft.description, color: draft.color, icon: draft.icon })
-      toast(t('cat.created', { name: draft.name }))
+      addCategory({ name: labels.en, labels, description: draft.description, color: draft.color, icon: draft.icon })
+      toast(t('cat.created', { name: displayName }))
     }
     setModalOpen(false)
   }
@@ -142,8 +147,11 @@ export function Categories() {
         }
       >
         <div className="stack-4">
-          <Field label={t('common.name')} required htmlFor="cat-name">
-            <input id="cat-name" className="input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t('field.addPlaceholder')} autoFocus />
+          <Field label={t('categories.nameEnglish', 'Name in English')} required htmlFor="cat-name-en">
+            <input id="cat-name-en" className="input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t('field.addPlaceholder')} autoFocus />
+          </Field>
+          <Field label={t('categories.nameArabic', 'Name in Arabic')} htmlFor="cat-name-ar">
+            <input id="cat-name-ar" className="input" dir="rtl" value={draft.nameAr} onChange={(e) => setDraft({ ...draft, nameAr: e.target.value })} placeholder={t('categories.arabicOptional', 'Optional — falls back to English')} />
           </Field>
           <Field label={t('common.description')} htmlFor="cat-desc">
             <textarea id="cat-desc" className="textarea" rows={3} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} />

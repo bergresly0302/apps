@@ -16,7 +16,9 @@ import {
   downloadBlob,
   imageNameBase,
   normKey,
-  parseImportFile,
+  importStatusAlias,
+  parseImportFiles,
+  resolveImportExisting,
   toNumberLoose,
   type ExportFormat,
   type ExportOptions,
@@ -32,13 +34,23 @@ import { SampleDataCard } from '../components/SampleData'
 import { ImageNamingControl, useImageNaming } from '../components/ImageNamingControl'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
-import { statusChoices, selectOptionsFor } from '../lib/customFields'
+import { statusChoices, selectOptionsFor, readField, optionPairs, fieldOptionLabel } from '../lib/customFields'
 
-type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
+type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'committing' | 'done'
 
 const ZIP_PARTS_KEY = 'geocorp.zipParts.v1'
 
 /** Built-in import targets; user-defined fields are appended at runtime. */
+const indexCompaniesByNameCity = (companies: Company[]) => {
+  const index = new Map<string, Company[]>()
+  for (const company of companies) {
+    const key = `${normKey(company.name)}|${normKey(company.city)}`
+    const matches = index.get(key)
+    if (matches) matches.push(company)
+    else index.set(key, [company])
+  }
+  return index
+}
 const BASE_TARGET_FIELDS = [
   { key: 'name', label: 'Company name', required: true },
   { key: 'city', label: 'City', required: true },
@@ -98,32 +110,41 @@ const FORMATS: { id: ExportFormat; label: string; icon: FormatIcon }[] = [
   { id: 'geojson', label: 'GeoJSON', icon: 'map' },
   { id: 'kml', label: 'KML', icon: 'compass' },
   { id: 'kmz', label: 'KMZ', icon: 'layers' },
+  { id: 'docx', label: 'export.wordFormat', icon: 'file' },
+  { id: 'pptx', label: 'export.powerpointFormat', icon: 'list' },
   { id: 'zip', label: 'ZIP', icon: 'archive' },
 ]
 
 /** Resolve a category reference (id, English name or localized name) to a known category id. */
-const makeCategoryResolver = (categories: { id: string; name: string }[]) => (raw: string) => {
+const makeCategoryResolver = (categories: { id: string; name: string; labels?: Partial<Record<Lang, string>> }[]) => (raw: string) => {
   const n = normKey(raw || '')
-  if (!n) return 'technology'
+  if (!n) return ''
   const direct = categories.find((c) => normKey(c.id) === n)
   if (direct) return direct.id
   const byName = categories.find((c) =>
     normKey(c.name) === n
+    || LANGS.some((lang) => normKey(c.labels?.[lang.id] ?? '') === n)
     || (!isCategoryCustomized(c.id) && LANGS.some((l) => normKey(translate(l.id as Lang, `cat.${c.id}`, undefined, c.name)) === n)),
   )
-  return byName?.id ?? 'technology'
+  return byName?.id ?? ''
 }
 
-const makeStatusResolver = (statuses: { id: string; name: string }[]) => (raw: string) => {
+const makeStatusResolver = (statuses: { id: string; name: string; labels?: Partial<Record<Lang, string>> }[]) => (raw: string) => {
   const n = normKey(raw || '')
-  if (!n) return 'active'
+  if (!n) return ''
+  const alias = importStatusAlias(raw)
+  if (alias) {
+    const matchedAlias = statuses.find((s) => normKey(s.id) === normKey(alias))
+    if (matchedAlias) return matchedAlias.id
+  }
   const direct = statuses.find((s) => normKey(s.id) === n)
   if (direct) return direct.id
   const byName = statuses.find((s) =>
     normKey(s.name) === n
+    || LANGS.some((lang) => normKey(s.labels?.[lang.id] ?? '') === n)
     || LANGS.some((l) => normKey(translate(l.id as Lang, `status.${s.id}`, undefined, s.name)) === n),
   )
-  return byName?.id ?? 'active'
+  return byName?.id ?? ''
 }
 
 interface ValidationIssue { row: number; field: string; message: string; tone: 'warning' | 'danger' }
@@ -161,7 +182,7 @@ const toggleValue = (list: string[], value: string) =>
 export function ImportExport() {
   const toast = useToast()
   const guard = useGuardedAction()
-  const { createCompany, updateCompany, restoreCompanies, companies, fieldDefs, categories, pushNotification, actor } = useStore()
+  const { createCompanies, updateCompanies, restoreCompanies, companies, fieldDefs, categories, pushNotification, actor, syncNow } = useStore()
   const t = useT()
   /* Imports match Arabic headers/labels too: fetch that dictionary up front. */
   useEffect(() => { void loadLanguage('ar').catch(() => undefined) }, [])
@@ -184,16 +205,23 @@ export function ImportExport() {
   const [stage, setStage] = useState<Stage>('idle')
   /** Counts frozen at the moment of commit — the issues memo re-derives against the
       post-import registry (imported rows then match themselves), which would read 0. */
-  const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number } | null>(null)
+  const [lastCommit, setLastCommit] = useState<{ valid: number; skipped: number; unlocated: number; serverSaved: boolean; warnings: number } | null>(null)
   const [source, setSource] = useState<ParsedImport | null>(null)
   const [fileName, setFileName] = useState('')
+  const [matchFields, setMatchFields] = useState<string[]>(['id', 'name', 'city', 'ipAddress', 'port', 'username', 'password', 'email'])
+  const [matchingAttachments, setMatchingAttachments] = useState(false)
+  const sourceFilesRef = useRef<File[]>([])
   const [mapping, setMapping] = useState<Record<string, string>>({})
   const [dedupe, setDedupe] = useState(true)
-  const [updateExisting, setUpdateExisting] = useState(false)
+  const [updateExisting, setUpdateExisting] = useState(true)
   const [progress, setProgress] = useState(0)
   const [mappingOpen, setMappingOpen] = useState(false)
   const [parseError, setParseError] = useState<string | null>(null)
+  const [parsing, setParsing] = useState(false)
+  const [parseProgress, setParseProgress] = useState(0)
   const fileRef = useRef<HTMLInputElement>(null)
+  const folderRef = useRef<HTMLInputElement>(null)
+  useEffect(() => { folderRef.current?.setAttribute('webkitdirectory', '') }, [])
 
   /* ------------------------------- Export state ------------------------------ */
   const [exportFormat, setExportFormat] = useState<ExportFormat>('xlsx')
@@ -218,6 +246,18 @@ export function ImportExport() {
     try { localStorage.setItem(ZIP_PARTS_KEY, JSON.stringify(zipParts)) } catch { /* private mode */ }
   }, [zipParts])
   const [naming, setNaming] = useImageNaming()
+  const attachmentScanKey = (activeMapping: Record<string, string> = mapping) => JSON.stringify({
+    mapping: activeMapping,
+    matchFields: [...matchFields].sort(),
+    naming: { enabled: naming.enabled, fields: naming.fields },
+  })
+  const completedAttachmentScan = useRef('')
+  const scanAttachments = async (activeMapping: Record<string, string> = mapping) => {
+    const parsed = await parseImportFiles(sourceFilesRef.current, fieldDefs, naming, matchFields, activeMapping)
+    setSource(parsed)
+    completedAttachmentScan.current = attachmentScanKey(activeMapping)
+    return parsed
+  }
   const [exporting, setExporting] = useState(false)
   const [recent, setRecent] = useState<{ name: string; format: string; records: number; at: string; size: string }[]>([])
 
@@ -253,6 +293,8 @@ export function ImportExport() {
   const [attrImportance, setAttrImportance] = useState<string[]>([])
   const [attrTypes, setAttrTypes] = useState<string[]>([])
   const [attrStatuses, setAttrStatuses] = useState<string[]>([])
+  const [attrCreators, setAttrCreators] = useState<string[]>([])
+  const [dynamicFilters, setDynamicFilters] = useState<Record<string, string[]>>({})
 
   /* Property filters follow the live field definitions (order included). */
   const importanceOptions = useMemo(
@@ -265,53 +307,106 @@ export function ImportExport() {
       ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
     [fieldDefs, companies],
   )
+  const creatorOptions = useMemo(() => [...new Set(companies.map((company) => company.createdBy?.trim()).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b)), [companies])
+  /* Choice fields added later become filters automatically. Core taxonomy fields
+     retain their curated filter groups above to avoid duplicate controls. */
+  const dynamicChoiceDefs = useMemo(() => fieldDefs
+    .filter((def) => ['select', 'radio', 'multiselect', 'checkbox_group'].includes(def.type)
+      && !def.private && !def.hidden && !['importance', 'type', 'statusId'].includes(def.key))
+    .map((def) => {
+      const known = optionPairs(def)
+      const observed = [...new Set(companies.flatMap((company) => {
+        const value = readField(company, def)
+        return (Array.isArray(value) ? value : [value]).filter((v) => v !== null && v !== undefined && String(v) !== '').map(String)
+      }))]
+      const options = known.length ? known : observed.map((value) => ({ value, label: value }))
+      return { def, options: [...options.filter((option) => observed.length === 0 || observed.includes(option.value)), ...observed.filter((value) => !options.some((option) => option.value === value)).map((value) => ({ value, label: value }))] }
+    }), [fieldDefs, companies])
   const filtersActive =
     timeFilter !== 'all' || fromDate !== '' || toDate !== ''
-    || attrCategories.length > 0 || attrImportance.length > 0 || attrTypes.length > 0 || attrStatuses.length > 0
+    || attrCategories.length > 0 || attrImportance.length > 0 || attrTypes.length > 0 || attrStatuses.length > 0 || attrCreators.length > 0
+    || dynamicChoiceDefs.some(({ def }) => (dynamicFilters[def.id] ?? []).length > 0)
   const clearExportFilters = () => {
     setTimeFilter('all'); setFromDate(''); setToDate('')
-    setAttrCategories([]); setAttrImportance([]); setAttrTypes([]); setAttrStatuses([])
+    setAttrCategories([]); setAttrImportance([]); setAttrTypes([]); setAttrStatuses([]); setAttrCreators([]); setDynamicFilters({})
   }
   const filteredRows = useMemo(() => {
-    const now = Date.now()
-    const windowMs = timeFilter === 'day'
-      ? 24 * 3600_000
+    const now = new Date()
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+    const windowStart = timeFilter === 'day'
+      ? dayStart
       : timeFilter === 'week'
-        ? 7 * 24 * 3600_000
+        ? now.getTime() - 7 * 24 * 3600_000
         : timeFilter === 'month'
-          ? 30 * 24 * 3600_000
+          ? now.getTime() - 30 * 24 * 3600_000
           : null
     const from = fromDate ? new Date(`${fromDate}T00:00:00`) : null
     const to = toDate ? new Date(`${toDate}T23:59:59.999`) : null
+    const hasDateFilter = windowStart !== null || from !== null || to !== null
     const base = exportScope === 'selected' ? companies.filter((c) => selectedIds.includes(c.id)) : companies
     return base.filter((c) => {
       const created = new Date(c.createdAt).getTime()
-      if (windowMs !== null && now - created > windowMs) return false
+      if (hasDateFilter && !Number.isFinite(created)) return false
+      if (windowStart !== null && created < windowStart) return false
       if (from && created < from.getTime()) return false
       if (to && created > to.getTime()) return false
       if (attrCategories.length && !attrCategories.includes(c.categoryId)) return false
       if (attrImportance.length && !attrImportance.includes(c.importance)) return false
       if (attrTypes.length && !attrTypes.includes(c.type)) return false
       if (attrStatuses.length && !attrStatuses.includes(c.statusId)) return false
+      if (attrCreators.length && !attrCreators.includes(c.createdBy?.trim() ?? '')) return false
+      for (const { def } of dynamicChoiceDefs) {
+        const selected = dynamicFilters[def.id] ?? []
+        if (!selected.length) continue
+        const raw = readField(c, def)
+        const values = (Array.isArray(raw) ? raw : [raw]).map(String)
+        if (!values.some((value) => selected.includes(value))) return false
+      }
       return true
     })
-  }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses])
+  }, [companies, exportScope, selectedIds, timeFilter, fromDate, toDate, attrCategories, attrImportance, attrTypes, attrStatuses, attrCreators, dynamicChoiceDefs, dynamicFilters])
 
   /* ------------------------------ Import pipeline --------------------------- */
-  const loadFile = async (file: File) => {
+  const loadFiles = async (files: File[]) => {
+    if (!files.length) return
     setParseError(null)
+    setStage('idle')
+    setParsing(true)
+    setParseProgress(0)
     try {
-      const parsed = await parseImportFile(file)
+      sourceFilesRef.current = files
+      const parsed = await parseImportFiles(files, fieldDefs, naming, matchFields, undefined, (ratio) => setParseProgress(Math.round(ratio * 100)))
       if (!parsed.rows.length) throw new Error(t('io.noDataRows', 'The file has a header but no data rows'))
       setSource(parsed)
-      setFileName(file.name)
+      const label = files.find((file) => /\.(csv|txt|xlsx|json|geojson|kml|zip|kmz)$/i.test(file.name))?.name ?? files[0].name
+      setFileName(label)
       /* Auto-map by header name across both interface languages. */
-      setMapping(autoMapColumns(parsed.columns, fieldDefs))
+      const inferredMapping = autoMapColumns(parsed.columns, fieldDefs)
+      setMapping(inferredMapping)
+      completedAttachmentScan.current = attachmentScanKey(inferredMapping)
       setStage('mapping')
-      toast(t('io.rowsParsed', '{file} — {n} rows parsed on this device').replace('{file}', file.name).replace('{n}', String(parsed.rows.length)), 'info')
+      const mediaSummary = parsed.note ? ` · ${parsed.note}` : ''
+      toast(`${t('io.rowsParsed', '{file} — {n} rows parsed on this device').replace('{file}', label).replace('{n}', String(parsed.rows.length))}${mediaSummary}`, parsed.warnings?.length ? 'warning' : 'info')
     } catch (error) {
       setParseError(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'))
       setStage('idle')
+    } finally {
+      setParsing(false)
+    }
+  }
+  const loadFile = async (file: File) => loadFiles([file])
+
+  const rescanAttachments = async () => {
+    const files = sourceFilesRef.current
+    if (!files.length) return
+    setMatchingAttachments(true)
+    try {
+      const parsed = await scanAttachments(mapping)
+      toast(t('io.attachmentsRescanned', 'Attachment matching updated'), parsed.warnings?.length ? 'warning' : 'success')
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'), 'error')
+    } finally {
+      setMatchingAttachments(false)
     }
   }
 
@@ -328,24 +423,55 @@ export function ImportExport() {
     return rows.map((row, index) => {
       const record: Record<string, string> = {}
       for (const [column, target] of Object.entries(mapping)) {
-        if (target) record[target] = (row[column] ?? '').trim()
+        if (!target) continue
+        const value = (row[column] ?? '').trim()
+        if (target === 'attachments') {
+          if (value) record[target] = [record[target], value].filter(Boolean).join(' | ')
+        } else record[target] = value
       }
-      return { index: index + 2, record }
+      return { index: index + 2, sourceIndex: index, record }
     })
   }, [rows, mapping])
 
+  const sourceIdentityCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const { record } of mapped) {
+      if (!record.name?.trim()) continue
+      const key = `${normKey(record.name)}|${normKey(record.city ?? '')}`
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return counts
+  }, [mapped])
+
   const issues = useMemo<ValidationIssue[]>(() => {
     const out: ValidationIssue[] = []
-    const nameEmpty = t('io.issueNameEmpty', 'Company name is empty — row will be skipped')
-    const cityEmpty = t('io.issueCityEmpty', 'City is empty — row will be skipped')
+    const nameEmpty = t('io.issueNameEmpty', 'Company name is missing — the imported company name will stay empty')
+    const cityEmpty = t('io.issueCityEmpty', 'City is missing — imported without a city')
+    for (const column of columns) if (!mapping[column]) {
+      out.push({ row: 1, field: column, message: `Column “${column}” is not mapped and will not be imported.`, tone: 'warning' })
+    }
+    for (const warning of source?.warnings ?? []) out.push({ row: 1, field: 'images', message: warning, tone: 'warning' })
     const noCoords = t('io.issueNoCoords', 'No coordinates — record will be created unlocated')
     const badCoords = t('io.issueCoordsRange', 'Coordinates are out of WGS84 range — treated as unlocated')
     /* Rows that repeat an earlier row's name+city inside the same file would
        both be created — flag them too, even though neither matches the database. */
     const fileSeen = new Map<string, number>()
+    const companyById = new Map(companies.map((company) => [company.id, company]))
+    const companyByNameCity = indexCompaniesByNameCity(companies)
+    const categoryResolver = makeCategoryResolver(categories.length ? categories : seedCategories)
+    const statusField = fieldDefs.find((def) => def.key === 'statusId')
+    const statusResolver = makeStatusResolver(statusChoices(fieldDefs, seedStatuses, t).map((item) => ({
+      id: item.id, name: item.label, labels: statusField?.optionLabels?.[item.id],
+    })))
+    const importanceField = fieldDefs.find((def) => def.key === 'importance')
+    const typeField = fieldDefs.find((def) => def.key === 'type')
     for (const { index, record } of mapped) {
-      if (!record.name) out.push({ row: index, field: 'name', message: nameEmpty, tone: 'danger' })
-      else if (!record.city) out.push({ row: index, field: 'city', message: cityEmpty, tone: 'danger' })
+      if (!record.name) out.push({ row: index, field: 'name', message: nameEmpty, tone: 'warning' })
+      if (!record.city) out.push({ row: index, field: 'city', message: cityEmpty, tone: 'warning' })
+      if (record.categoryId?.trim() && !categoryResolver(record.categoryId)) out.push({ row: index, field: 'categoryId', message: t('io.issueUnknownCategory', 'Unrecognized category “{value}” — left empty').replace('{value}', record.categoryId), tone: 'warning' })
+      if (record.statusId?.trim() && !statusResolver(record.statusId)) out.push({ row: index, field: 'statusId', message: t('io.issueUnknownStatus', 'Unrecognized status “{value}” — left empty').replace('{value}', record.statusId), tone: 'warning' })
+      if (record.importance?.trim() && (!importanceField || !resolveOptionValue(importanceField, record.importance, true))) out.push({ row: index, field: 'importance', message: t('io.issueUnknownImportance', 'Unrecognized importance “{value}” — left empty').replace('{value}', record.importance), tone: 'warning' })
+      if (record.type?.trim() && (!typeField || !resolveOptionValue(typeField, record.type, true))) out.push({ row: index, field: 'type', message: t('io.issueUnknownType', 'Type “{value}” is not in your configured options — left empty').replace('{value}', record.type), tone: 'warning' })
       if (record.name && record.city) {
         const fileKey = `${record.name.trim().toLowerCase()}|${record.city.trim().toLowerCase()}`
         const first = fileSeen.get(fileKey)
@@ -353,10 +479,8 @@ export function ImportExport() {
           out.push({
             row: index,
             field: 'name',
-            message: dedupe
-              ? t('io.issueFileDuplicateSkip', 'Duplicates row {first} in this file — will be skipped').replace('{first}', String(first))
-              : t('io.issueFileDuplicateAllowed', 'Duplicates row {first} in this file — allowed by your settings').replace('{first}', String(first)),
-            tone: dedupe ? 'danger' : 'warning',
+            message: t('io.issueFileDuplicateAllowed', 'Duplicates row {first} in this file — retained as a separate record so no row is dropped').replace('{first}', String(first)),
+            tone: 'warning',
           })
         } else {
           fileSeen.set(fileKey, index)
@@ -370,10 +494,7 @@ export function ImportExport() {
       else if (Math.abs(latNum!) > 90 || Math.abs(lngNum!) > 180) {
         out.push({ row: index, field: 'lat', message: badCoords, tone: 'warning' })
       }
-      const refId = (record.id ?? '').trim()
-      const match = (refId ? companies.find((c) => c.id === refId) : undefined)
-        ?? companies.find((c) => c.name.trim().toLowerCase() === (record.name ?? '').toLowerCase()
-          && c.city.trim().toLowerCase() === (record.city ?? '').toLowerCase())
+      const match = resolveImportExisting(record, companyById, companyByNameCity, sourceIdentityCounts)
       if (match) {
         out.push({
           row: index,
@@ -389,44 +510,101 @@ export function ImportExport() {
       }
     }
     return out
-  }, [mapped, companies, dedupe, updateExisting, t])
+  }, [mapped, companies, dedupe, updateExisting, t, columns, mapping, source, sourceIdentityCounts])
 
   const blockedRows = new Set(issues.filter((i) => i.tone === 'danger' && i.field !== 'lat').map((i) => i.row))
   const validRows = mapped.filter((m) => !blockedRows.has(m.index))
   const skipped = mapped.length - validRows.length
-  const unlocated = validRows.filter((m) => !m.record.lat || !m.record.lng).length
+  const unlocated = validRows.filter((m) => {
+    const lat = toNumberLoose(m.record.lat)
+    const lng = toNumberLoose(m.record.lng)
+    return lat === null || lng === null || Math.abs(lat) > 90 || Math.abs(lng) > 180
+  }).length
 
-  const runValidation = () => {
+  const runValidation = async () => {
     setStage('validating')
     setProgress(0)
-    const timer = window.setInterval(() => {
-      setProgress((p) => {
-        if (p >= 100) {
-          window.clearInterval(timer)
-          setStage('review')
-          return 100
+    if (sourceFilesRef.current.length && completedAttachmentScan.current !== attachmentScanKey()) {
+      try {
+        await scanAttachments(mapping)
+      } catch (error) {
+        setParseError(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'))
+        setStage('mapping')
+        toast(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'), 'error')
+        return
+      }
+    }
+    /* Validation is already derived for the review table; walk the same
+       imported records in yielding batches so large imports don't monopolize
+       the main thread or use a cosmetic fixed-duration progress timer. */
+    const total = Math.max(1, mapped.length)
+    const batchSize = 250
+    let validCount = 0
+    let skippedCount = 0
+    let unlocatedCount = 0
+    for (let start = 0; start < mapped.length; start += batchSize) {
+      const end = Math.min(mapped.length, start + batchSize)
+      for (let index = start; index < end; index++) {
+        const { record, index: rowIndex } = mapped[index]
+        const blocked = blockedRows.has(rowIndex)
+        if (blocked) skippedCount++
+        else {
+          validCount++
+          const lat = toNumberLoose(record.lat)
+          const lng = toNumberLoose(record.lng)
+          if (lat === null || lng === null || Math.abs(lat) > 90 || Math.abs(lng) > 180) unlocatedCount++
         }
-        return p + 14
-      })
-    }, 80)
+      }
+      setProgress(Math.round((end / total) * 100))
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+    }
+    /* The review list is driven by the same rules. Keep this consistency check
+       so an import never proceeds on stale or incomplete validation results. */
+    if (validCount !== validRows.length || skippedCount !== skipped || unlocatedCount !== unlocated) {
+      toast(t('io.validationChanged', 'The import changed while validation was running. Please validate again.'), 'warning')
+      setProgress(0)
+      setStage('mapping')
+      return
+    }
+    setProgress(100)
+    setStage('review')
   }
 
   const [safetyBusy, setSafetyBusy] = useState(false)
-  const commit = () => {
+  const commit = async () => {
+    setStage('committing')
+    setProgress(0)
+    let importSource = source
+    if (sourceFilesRef.current.length && completedAttachmentScan.current !== attachmentScanKey()) {
+      try {
+        importSource = await scanAttachments(mapping)
+      } catch (error) {
+        setStage('review')
+        toast(error instanceof Error ? error.message : t('io.fileReadError', 'The file could not be read'), 'error')
+        return
+      }
+    }
     /* Snapshot first: a failure mid-loop must leave the registry exactly as it
        was, not half-applied. `restoreCompanies` reverts via a single state set. */
     const snapshot = companies
     const frozen = { valid: validRows.length, skipped, unlocated }
     let created = 0
     let updated = 0
+    const newRecords: Partial<Company>[] = []
+    const updatesById = new Map<string, Partial<Company>>()
     try {
     const resolveCategory = makeCategoryResolver(categories.length ? categories : seedCategories)
-    const resolveStatus = makeStatusResolver(seedStatuses)
-    for (const { record } of validRows) {
-      const refId = (record.id ?? '').trim()
-      const existing = (refId ? companies.find((c) => c.id === refId) : undefined)
-        ?? companies.find((c) => c.name.trim().toLowerCase() === (record.name ?? '').toLowerCase()
-          && c.city.trim().toLowerCase() === (record.city ?? '').toLowerCase())
+    const statusField = fieldDefs.find((def) => def.key === 'statusId')
+    const resolveStatus = makeStatusResolver(statusChoices(fieldDefs, seedStatuses, t).map((status) => ({
+      id: status.id,
+      name: status.label,
+      labels: statusField?.optionLabels?.[status.id],
+    })))
+    const companyById = new Map(companies.map((company) => [company.id, company]))
+    const companyByNameCity = indexCompaniesByNameCity(companies)
+    for (let rowPosition = 0; rowPosition < validRows.length; rowPosition++) {
+      const { record, sourceIndex } = validRows[rowPosition]
+      const existing = resolveImportExisting(record, companyById, companyByNameCity, sourceIdentityCounts)
       /* Values destined for user-defined fields are collected separately so
          they land in `customFields` rather than on an unknown column. The
          grouped "Custom fields" column (JSON object, or key=value | key=value
@@ -445,7 +623,7 @@ export function ImportExport() {
       }
       /* Files of this record from the archive: matched by Record ID, else by
          name + city, else by the Attachments / logo cell paths. */
-      const bundle = bundleForRow(source, record)
+      const bundle = bundleForRow(importSource, record, sourceIndex)
       let photos = bundle.photos
       const logoFromArchive = bundle.logo
       const documents = bundle.documents.map((d) => ({ ...d, kind: 'document' as const }))
@@ -457,6 +635,10 @@ export function ImportExport() {
       }
       const importanceDef = fieldDefs.find((d) => d.key === 'importance')
       const typeDef = fieldDefs.find((d) => d.key === 'type')
+      const importedCategory = record.categoryId?.trim() ? resolveCategory(record.categoryId) : ''
+      const importedStatus = record.statusId?.trim() ? resolveStatus(record.statusId) : ''
+      const importedImportance = record.importance?.trim() && importanceDef ? resolveOptionValue(importanceDef, record.importance, true) : ''
+      const importedType = record.type?.trim() && typeDef ? resolveOptionValue(typeDef, record.type, true) : ''
       const latNum = toNumberLoose(record.lat)
       const lngNum = toNumberLoose(record.lng)
       const tags = (record.tags ?? '')
@@ -468,7 +650,7 @@ export function ImportExport() {
       const renaming = naming
       if (renaming.enabled && renaming.fields.length && photos.length) {
         const pseudo = {
-          id: refId || 'import',
+          id: record.id?.trim() || existing?.id || 'import',
           name: record.name ?? '',
           city: record.city ?? '',
           country: record.country ?? '',
@@ -490,8 +672,8 @@ export function ImportExport() {
           number: record.number ?? '',
           serialNumber: record.serialNumber ?? '',
           registerCode: record.registerCode ?? '',
-          employees: toNumberLoose(record.employees) ?? 0,
-          revenue: toNumberLoose(record.revenue) ?? 0,
+          employees: toNumberLoose(record.employees),
+          revenue: toNumberLoose(record.revenue),
           healthScore: 50,
           lat: toNumberLoose(record.lat),
           lng: toNumberLoose(record.lng),
@@ -516,18 +698,19 @@ export function ImportExport() {
             name: logoFromArchive.name,
             src: logoFromArchive.src,
             kind: 'photo' as const,
+            ...(logoFromArchive.path ? { path: logoFromArchive.path } : {}),
             ...(logoFromArchive.caption ? { caption: logoFromArchive.caption } : {}),
           },
         } : {}),
-        name: record.name,
+        name: record.name?.trim() || existing?.name || '',
         summary: record.summary ?? '',
         governorate: record.governorate ?? '',
         ipAddress: record.ipAddress ?? '',
         username: record.username ?? '',
         port: record.port ?? '',
         password: record.password ?? '',
-        importance: importanceDef ? resolveOptionValue(importanceDef, record.importance ?? '') : record.importance ?? '',
-        type: typeDef ? resolveOptionValue(typeDef, record.type ?? '') : record.type ?? '',
+        ...(importedImportance ? { importance: importedImportance } : {}),
+        ...(importedType ? { type: importedType } : {}),
         note: record.note ?? '',
         number: record.number ?? '',
         serialNumber: record.serialNumber ?? '',
@@ -538,10 +721,10 @@ export function ImportExport() {
         country: record.country ?? '',
         region: record.region ?? '',
         address: record.address ?? '',
-        categoryId: resolveCategory(record.categoryId ?? ''),
-        statusId: resolveStatus(record.statusId ?? ''),
-        employees: toNumberLoose(record.employees) ?? 0,
-        revenue: toNumberLoose(record.revenue) ?? 0,
+        ...(importedCategory ? { categoryId: importedCategory } : {}),
+        ...(importedStatus ? { statusId: importedStatus } : {}),
+        employees: toNumberLoose(record.employees),
+        revenue: toNumberLoose(record.revenue),
         ...(record.tags ? { tags } : {}),
         email: record.email ?? '',
         phone: record.phone ?? '',
@@ -554,38 +737,83 @@ export function ImportExport() {
         /* Update only what the file actually carries: a column that was not
            mapped must never blank the existing value. Files merge without
            duplicates; custom fields merge key by key. */
-        const present = new Set(Object.values(mapping).filter(Boolean))
+        const sourceRow = rows[sourceIndex] ?? {}
+        const unresolved = new Set<string>([
+          ...(record.categoryId?.trim() && !importedCategory ? ['categoryId'] : []),
+          ...(record.statusId?.trim() && !importedStatus ? ['statusId'] : []),
+          ...(record.importance?.trim() && !importedImportance ? ['importance'] : []),
+          ...(record.type?.trim() && !importedType ? ['type'] : []),
+        ])
+        const present = new Set(Object.entries(mapping)
+          .filter(([column, target]) => Boolean(target) && !unresolved.has(target) && (sourceRow[column] ?? '').trim() !== '')
+          .map(([, target]) => target))
         const ALWAYS = new Set(['name', 'primaryPhotoId', 'logo', 'documents', 'customFields'])
         const partial = Object.fromEntries(Object.entries(payload).filter(([k]) => ALWAYS.has(k) || present.has(k))) as Partial<Company>
         if (partial.customFields) partial.customFields = { ...existing.customFields, ...partial.customFields }
         if (partial.documents) {
-          const have = new Set(existing.documents.map((d) => `${d.name}|${d.size ?? ''}`))
-          partial.documents = [...existing.documents, ...partial.documents.filter((d) => !have.has(`${d.name}|${d.size ?? ''}`))]
+          const have = new Set(existing.documents.map((d) => d.src))
+          partial.documents = [...existing.documents, ...partial.documents.filter((d) => !have.has(d.src))]
         }
         const haveSrc = new Set(existing.photos.map((p) => p.src))
         const newPhotos = photos.filter((p) => !haveSrc.has(p.src))
-        if (!newPhotos.length) delete partial.primaryPhotoId
-        updateCompany(existing.id, newPhotos.length ? { ...partial, photos: [...existing.photos, ...newPhotos] } : partial)
+        const importedPrimary = photos.find((photo) => photo.primary) ?? photos[0]
+        const existingPrimary = importedPrimary && existing.photos.find((photo) => photo.src === importedPrimary.src)
+        if (importedPrimary) {
+          partial.primaryPhotoId = newPhotos.find((photo) => photo.src === importedPrimary.src)?.id
+            ?? existingPrimary?.id
+            ?? existing.primaryPhotoId
+        } else {
+          delete partial.primaryPhotoId
+        }
+        const incomingPatch = newPhotos.length ? { ...partial, photos: [...existing.photos, ...newPhotos] } : partial
+        const previousPatch = updatesById.get(existing.id)
+        const mergedPatch: Partial<Company> = { ...previousPatch, ...incomingPatch }
+        if (previousPatch?.customFields || incomingPatch.customFields) {
+          mergedPatch.customFields = { ...existing.customFields, ...previousPatch?.customFields, ...incomingPatch.customFields }
+        }
+        if (previousPatch?.photos || incomingPatch.photos) {
+          mergedPatch.photos = [...new Map([...(previousPatch?.photos ?? existing.photos), ...(incomingPatch.photos ?? [])].map((photo) => [photo.src, photo])).values()]
+        }
+        if (previousPatch?.documents || incomingPatch.documents) {
+          mergedPatch.documents = [...new Map([...(previousPatch?.documents ?? existing.documents), ...(incomingPatch.documents ?? [])].map((document) => [document.src, document])).values()]
+        }
+        updatesById.set(existing.id, mergedPatch)
         updated += 1
       } else {
-        createCompany({ ...payload, photos }, { silent: true })
+        newRecords.push({ ...payload, photos })
         created += 1
       }
+      if ((rowPosition + 1) % 100 === 0 || rowPosition + 1 === validRows.length) {
+        setProgress(Math.round(((rowPosition + 1) / Math.max(1, validRows.length)) * 100))
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+      }
     }
+    setProgress(100)
+    updateCompanies([...updatesById].map(([id, patch]) => ({ id, patch })))
+    createCompanies(newRecords)
     } catch {
       restoreCompanies(snapshot)
       setStage('review')
       toast(t('io.importRolledBack', 'Import failed — every change was rolled back, nothing was saved'), 'error')
       return
     }
-    setLastCommit(frozen)
+    /* Let React commit the batched create/update before syncNow snapshots the
+       field-level queue. Without this yield a fast import can report an empty
+       queue and leave the actual imported rows for the background timer. */
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+    const serverSaved = await syncNow()
+    const warningCount = issues.filter((issue) => issue.tone === 'warning').length
+    setLastCommit({ ...frozen, serverSaved, warnings: warningCount })
     setStage('done')
     const summary = t('io.importSummary', '{created} companies imported, {updated} updated')
       .replace('{created}', String(created)).replace('{updated}', String(updated))
-    toast(summary)
-    recordAudit({ actor: actor.name, action: `Imported ${created + updated} records`, target: fileName || 'Companies', kind: 'data', tone: 'success' })
+    const resultMessage = serverSaved
+      ? `${summary} · ${t('io.savedToServer', 'saved to the GeoCorp server')}${warningCount ? ` · ${warningCount} warning(s)` : ''}`
+      : `${summary} · ${t('io.notYetSavedToServer', 'retained on this device, but not confirmed on the GeoCorp server')}${warningCount ? ` · ${warningCount} warning(s)` : ''}`
+    toast(resultMessage, serverSaved && warningCount === 0 ? 'success' : 'warning')
+    recordAudit({ actor: actor.name, action: `Imported ${created + updated} records`, target: fileName || 'Companies', kind: 'data', tone: serverSaved ? 'success' : 'warning' })
     if (readDevicePrefs().importNotify) {
-      pushNotification({ title: t('notif.importDone', 'Import finished'), body: `${actor.name}: ${summary}${fileName ? ` (${fileName})` : ''}` })
+      pushNotification({ title: t('notif.importDone', 'Import finished'), body: `${actor.name}: ${resultMessage}${fileName ? ` (${fileName})` : ''}` })
     }
   }
 
@@ -594,6 +822,7 @@ export function ImportExport() {
     setLastCommit(null)
     setProgress(0)
     setSource(null)
+    sourceFilesRef.current = []
     setFileName('')
     setParseError(null)
   }
@@ -622,7 +851,7 @@ export function ImportExport() {
     }
     setExporting(true)
     try {
-      const { blob, filename } = await buildExport(scopeRows, options, fieldDefs)
+      const { blob, filename } = await buildExport(scopeRows, options, fieldDefs, categories)
       downloadBlob(blob, filename)
       setRecent((prev) => [
         {
@@ -675,14 +904,14 @@ export function ImportExport() {
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
                     e.preventDefault()
-                    const file = e.dataTransfer.files?.[0]
-                    if (file) void loadFile(file)
+                    const files = Array.from(e.dataTransfer.files ?? [])
+                    if (files.length && !parsing) void loadFiles(files)
                   }}
                 >
                   <Icon name="upload" size={22} />
                   <div className="t-sm" style={{ fontWeight: 550, color: 'var(--fg)' }}>{t('io.dropHere')}</div>
                   <div className="t-xs t-subtle">{t('io.parseOnDevice')}</div>
-                  <Button size="sm" variant="secondary" onClick={() => fileRef.current?.click()}>
+                  <Button size="sm" variant="secondary" disabled={parsing} onClick={() => fileRef.current?.click()}>
                     {t('io.browse')}
                   </Button>
                   <input
@@ -697,7 +926,31 @@ export function ImportExport() {
                       e.target.value = ''
                     }}
                   />
+                  <Button size="sm" variant="ghost" icon="file" disabled={parsing} onClick={() => folderRef.current?.click()}>
+                    {t('io.browseFolder', 'Import a folder with Excel and images')}
+                  </Button>
+                  <input
+                    ref={folderRef}
+                    type="file"
+                    hidden
+                    multiple
+                    aria-label={t('io.importFolder', 'Import a folder containing a data file, images, and All_images')}
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? [])
+                      if (files.length) void loadFiles(files)
+                      e.target.value = ''
+                    }}
+                  />
                 </div>
+                {parsing && (
+                  <div className="stack-2" role="status" aria-live="polite">
+                    <div className="row-between">
+                      <span className="t-xs t-subtle">{t('io.parsingRows', 'Reading and preparing every row…')}</span>
+                      <span className="t-xs t-num">{parseProgress}%</span>
+                    </div>
+                    <div className="form-progress"><span style={{ width: `${parseProgress}%` }} /></div>
+                  </div>
+                )}
                 {parseError && (
                   <p className="banner" data-tone="danger">
                     <Icon name="warning" size={14} /> {parseError}
@@ -751,6 +1004,32 @@ export function ImportExport() {
                     </tbody>
                   </table>
                 </div>
+                <div className="stack-3 p-4" style={{ borderTop: '1px solid var(--line-subtle)', background: 'var(--bg-inset)' }}>
+                  <div>
+                    <div className="t-sm fw-550">{t('io.matchFieldsTitle', 'Match attachments using these fields')}</div>
+                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'Choose one or more company fields. Their values are matched in folder names, file names and email content; files with conflicting or ambiguous evidence are left unattached and reported.')}</p>
+                  </div>
+                  <div className="row gap-2 flex-wrap">
+                    {TARGET_FIELDS.filter((field) => !['attachments', 'logo', 'customFields'].includes(field.key)).map((field) => (
+                      <label key={field.key} className="chip" data-active={matchFields.includes(field.key) || undefined} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={matchFields.includes(field.key)}
+                          onChange={(event) => setMatchFields((current) => event.target.checked
+                            ? [...new Set([...current, field.key])]
+                            : current.filter((key) => key !== field.key))}
+                        />
+                        {field.label}
+                      </label>
+                    ))}
+                  </div>
+                  <div className="row gap-3 flex-wrap">
+                    <Button size="sm" variant="secondary" icon="search" loading={matchingAttachments} disabled={matchingAttachments} onClick={() => void rescanAttachments()}>
+                      {t('io.rescanAttachments', 'Re-scan attachments')}
+                    </Button>
+                    <span className="t-xs t-subtle">{t('io.matchFilenameExample', 'Example: IP address matches 192.168.1.101_80_admin_12345_01.jpg')}</span>
+                  </div>
+                </div>
                 <div className="card__foot" style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-4)', flexWrap: 'wrap' }}>
                   <ToggleRow title={t('io.skipDuplicates')} description={t('io.skipDuplicatesDesc')} checked={dedupe} onChange={setDedupe} />
                   <ToggleRow title={t('io.updateExisting')} description={t('io.updateExistingDesc')} checked={updateExisting} onChange={setUpdateExisting} />
@@ -765,11 +1044,13 @@ export function ImportExport() {
               </Card>
             )}
 
-            {stage === 'validating' && (
-              <Card title={t('io.step3validate')}>
+            {(stage === 'validating' || stage === 'committing') && (
+              <Card title={stage === 'committing' ? t('io.committing', 'Saving imported companies…') : t('io.step3validate')}>
                 <div className="stack-3">
                   <div className="row-between">
-                    <span className="t-xs t-subtle">{t('io.checkingRows', 'Checking {n} rows against the form definition…').replace('{n}', String(mapped.length))}</span>
+                    <span className="t-xs t-subtle">{stage === 'committing'
+                      ? t('io.savingRows', 'Preparing {n} confirmed database updates…').replace('{n}', String(validRows.length))
+                      : t('io.checkingRows', 'Checking {n} rows against the form definition…').replace('{n}', String(mapped.length))}</span>
                     <span className="t-xs t-num">{progress}%</span>
                   </div>
                   <div className="form-progress"><span style={{ width: `${progress}%` }} /></div>
@@ -793,9 +1074,11 @@ export function ImportExport() {
                   <table className="table">
                     <thead><tr><th>{t('io.row')}</th><th>{t('list.columnCompany')}</th><th>{t('common.city')}</th><th>{t('io.locatable')}</th><th>{t('io.result')}</th></tr></thead>
                     <tbody>
-                      {mapped.map(({ index, record }) => {
+                      {mapped.slice(0, 200).map(({ index, record }) => {
                         const bad = blockedRows.has(index)
-                        const noCoords = !record.lat || !record.lng
+                        const rowLat = toNumberLoose(record.lat)
+                        const rowLng = toNumberLoose(record.lng)
+                        const noCoords = rowLat === null || rowLng === null || Math.abs(rowLat) > 90 || Math.abs(rowLng) > 180
                         return (
                           <tr key={index}>
                             <td className="t-num t-subtle">{index}</td>
@@ -813,6 +1096,7 @@ export function ImportExport() {
                     </tbody>
                   </table>
                 </div>
+                {mapped.length > 200 && <p className="t-xs t-subtle">{t('io.previewLimit', 'Showing the first 200 rows for speed; all {n} validated rows are included in the import.').replace('{n}', String(mapped.length))}</p>}
                 <div className="card__foot">
                   <div className="row gap-3 flex-wrap">
                     <Button
@@ -820,13 +1104,21 @@ export function ImportExport() {
                       icon="check"
                       loading={safetyBusy}
                       onClick={() => guard('data.import', () => {
-                        /* Safety copy of the current data first, then the import. */
-                        setSafetyBusy(true)
-                        void createSafetyBackup().then((name) => {
-                          setSafetyBusy(false)
-                          if (name) toast(t('io.safetyTaken', 'Safety backup taken first — {name}').replace('{name}', name), 'info')
-                          commit()
-                        })
+                        void (async () => {
+                          /* Safety copy first; a backup failure is reported but never strands the import button. */
+                          setSafetyBusy(true)
+                          try {
+                            try {
+                              const name = await createSafetyBackup()
+                              if (name) toast(t('io.safetyTaken', 'Safety backup taken first — {name}').replace('{name}', name), 'info')
+                            } catch (error) {
+                              toast(`${t('io.backupWarning', 'Safety backup could not be created; import will continue')}: ${error instanceof Error ? error.message : String(error)}`, 'warning')
+                            }
+                            await commit()
+                          } finally {
+                            setSafetyBusy(false)
+                          }
+                        })()
                       })}
                     >
                       {t('io.commit', { n: validRows.length })}
@@ -850,17 +1142,23 @@ export function ImportExport() {
                       <Icon name="check" size={17} />
                     </span>
                     <div>
-                      <div className="t-sm fw-600">{(lastCommit?.valid ?? validRows.length) === 1 ? t('io.importedFromOne', { file: fileName }) : t('io.importedFrom', { n: lastCommit?.valid ?? validRows.length, file: fileName })}</div>
+                      <div className="t-sm fw-600">{lastCommit && !lastCommit.serverSaved
+                        ? t('io.importPendingConfirmation', 'Import is waiting for project database confirmation ({n} records)').replace('{n}', String(lastCommit.valid))
+                        : (lastCommit?.valid ?? validRows.length) === 1
+                          ? t('io.importedFromOne', { file: fileName })
+                          : t('io.importedFrom', { n: lastCommit?.valid ?? validRows.length, file: fileName })}</div>
                       <div className="t-xs t-subtle">
                         {(lastCommit?.skipped ?? skipped) === 1 ? t('io.rowsSkippedOne') : t('io.rowsSkipped', { n: lastCommit?.skipped ?? skipped })}{(lastCommit?.unlocated ?? unlocated) ? ` · ${t('io.withoutCoordsCount', '{n} created without coordinates').replace('{n}', String(lastCommit?.unlocated ?? unlocated))}` : ''}
                         {source?.photos ? ` · ${t('io.imagesAttached', { n: Object.values(source.photos).flat().length })}` : ''}
                       </div>
                     </div>
                   </div>
+                  {lastCommit && !lastCommit.serverSaved && <p className="banner" data-tone="warning">{t('io.importNotSynced', 'The imported records are retained here, but the server did not confirm the save. Keep this page open and retry synchronization before switching devices.')}</p>}
+                  {lastCommit && lastCommit.warnings > 0 && <p className="banner" data-tone="warning">{t('io.importWarnings', '{n} warnings were found. Review the validation report to see incomplete rows, unmapped columns, or unmatched images.').replace('{n}', String(lastCommit.warnings))}</p>}
                   <div className="row gap-3">
                     {/* Reset the whole flow, including the duplicate rule, so the next
                         file starts from the same state as the first one. */}
-                    <Button variant="primary" onClick={() => { setDedupe(true); setUpdateExisting(false); reset() }}>{t('io.importAnother')}</Button>
+                    <Button variant="primary" onClick={() => { setDedupe(true); setUpdateExisting(true); reset() }}>{t('io.importAnother')}</Button>
                     <Button variant="secondary" icon="download" onClick={() => setTab('export')}>{t('io.goToExport')}</Button>
                   </div>
                 </div>
@@ -914,7 +1212,7 @@ export function ImportExport() {
                         onClick={() => setExportFormat(option.id)}
                       >
                         <Icon name={option.icon} size={16} />
-                        <span className="option-card__title">{option.label}</span>
+                        <span className="option-card__title">{option.label.startsWith('export.') ? t(option.label, option.label) : option.label}</span>
                         <span className="option-card__desc">{t(`export.fmt.${option.id}.desc`)}</span>
                       </button>
                     ))}
@@ -1024,13 +1322,13 @@ export function ImportExport() {
                       />
                       <ChipGroup
                         label={t('io.attrImportance')}
-                        options={importanceOptions.map((v) => ({ value: v, label: t(`importance.${v}`, v) }))}
+                        options={importanceOptions.map((v) => ({ value: v, label: fieldOptionLabel(fieldDefs, 'importance', v, t) }))}
                         selected={attrImportance}
                         onToggle={(v) => setAttrImportance((prev) => toggleValue(prev, v))}
                       />
                       <ChipGroup
                         label={t('io.attrType')}
-                        options={typeOptions.map((v) => ({ value: v, label: t(`type.${v}`, v) }))}
+                        options={typeOptions.map((v) => ({ value: v, label: fieldOptionLabel(fieldDefs, 'type', v, t) }))}
                         selected={attrTypes}
                         onToggle={(v) => setAttrTypes((prev) => toggleValue(prev, v))}
                       />
@@ -1040,6 +1338,21 @@ export function ImportExport() {
                         selected={attrStatuses}
                         onToggle={(v) => setAttrStatuses((prev) => toggleValue(prev, v))}
                       />
+                      <ChipGroup
+                        label={t('io.attrCreator', 'Created by')}
+                        options={creatorOptions.map((name) => ({ value: name, label: name }))}
+                        selected={attrCreators}
+                        onToggle={(value) => setAttrCreators((prev) => toggleValue(prev, value))}
+                      />
+                      {dynamicChoiceDefs.map(({ def, options }) => (
+                        <ChipGroup
+                          key={def.id}
+                          label={def.label}
+                          options={options}
+                          selected={dynamicFilters[def.id] ?? []}
+                          onToggle={(value) => setDynamicFilters((prev) => ({ ...prev, [def.id]: toggleValue(prev[def.id] ?? [], value) }))}
+                        />
+                      ))}
                     </div>
                     {filtersActive && (
                       <p className="t-xs" style={{ color: 'var(--accent)', fontWeight: 600 }}>

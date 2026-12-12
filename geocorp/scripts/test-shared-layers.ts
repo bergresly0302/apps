@@ -7,7 +7,7 @@
  *   2. server back → A's overlay is uploaded; B receives it
  *   3. A changes the colour → B adopts it
  *   4. B deletes it → A drops it on its next pass
- *   5. A deletes one while OFFLINE → queued, sent later, never comes back
+ *   5. Offline delete is refused visibly; the layer stays until SQLite confirms deletion
  *   6. a live event is broadcast for every change
  *   7. /api/instance: stable id, new id when data/ is replaced
  *   8. boot decision: same server → browser cache; unknown / other data
@@ -115,26 +115,23 @@ await deleteRecord('overlays', 'vov-a1')
 listA = await reconcile('overlays', A.copy)
 check('4. deleted on B → gone on A after its next pass', listA.length === 0 && A.store.size === 0)
 
-/* 5. offline deletion is queued and never resurrects */
+/* 5. offline deletion is refused visibly and keeps the server record */
 const r2 = rec('vov-a2')
 await uploadRecord('overlays', r2)
 await A.copy.put({ ...r2, shared: true })
 await reconcile('overlays', B.copy)
 serverUp = false
-await A.copy.remove('vov-a2')
-await deleteRecord('overlays', 'vov-a2')
-check('5a. offline deletion queued', (localStorage.getItem('geocorp.shared.pendingDeletes.v1') ?? '').includes('vov-a2'))
+let deleteRefused = false
+try { await deleteRecord('overlays', 'vov-a2') } catch { deleteRefused = true }
+check('5a. offline deletion fails visibly', deleteRefused)
 serverUp = true
 listA = await reconcile('overlays', A.copy)
-check('5b. queued deletion sent — not re-downloaded', listA.length === 0 && !fs.existsSync(path.join(root, 'data/shared/overlays/vov-a2.data.json')))
-listB = await reconcile('overlays', B.copy)
-check('5c. device B drops it too', listB.length === 0)
-check('5d. queue emptied', !(localStorage.getItem('geocorp.shared.pendingDeletes.v1') ?? '').includes('vov-a2'))
+check('5b. failed deletion retains the server layer', listA.some((item) => item.id === 'vov-a2') && fs.existsSync(path.join(root, 'data/shared/overlays/vov-a2.data.json')))
 
 /* 6. live events */
 await new Promise((r) => setTimeout(r, 100))
 const sharedEvents = events.filter((e) => e.includes('"shared"'))
-check('6. a live event per change', sharedEvents.length >= 5, `got ${sharedEvents.length}`)
+check('6. a live event per committed change', sharedEvents.length >= 4, `got ${sharedEvents.length}`)
 
 /* 7. instance id */
 const i1 = readInstance(root)

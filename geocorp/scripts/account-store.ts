@@ -204,7 +204,8 @@ export function sessionAccount(root: string, req: IncomingMessage): PublicAccoun
 }
 
 function sessionFrom(d: DatabaseSync, req: IncomingMessage): { session: SessionRow; account: PublicAccount } | null {
-  const id = String(req.headers['x-geocorp-session'] ?? '')
+  const cookie = String(req.headers.cookie ?? '').split(';').map((part) => part.trim()).find((part) => part.startsWith('geocorp_session='))?.slice('geocorp_session='.length) ?? ''
+  const id = String(req.headers['x-geocorp-session'] ?? cookie)
   if (!/^[a-f0-9]{48}$/.test(id)) return null
   const session = d.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as SessionRow | undefined
   if (!session) return null
@@ -277,6 +278,12 @@ function audit(actor: string, action: string, target: string, tone = 'info') {
   } catch { /* best effort */ }
 }
 
+const setSessionCookie = (req: IncomingMessage, res: ServerResponse, id: string | null) => {
+  const secure = req.socket.encrypted || String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https'
+  const value = id ? `geocorp_session=${id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}${secure ? '; Secure' : ''}` : `geocorp_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`
+  res.setHeader('set-cookie', value)
+}
+
 const readJson = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
   const raw = await readBody(req)
   const v = JSON.parse(raw || '{}') as unknown
@@ -304,7 +311,7 @@ export function accountMiddleware(root: string) {
         if (!auth) return sendJson(res, 200, { ok: true, setupRequired, accounts: [], signedIn: false })
         const sessions = d.prepare('SELECT account_id, COUNT(*) AS n, MAX(last_seen) AS seen FROM sessions GROUP BY account_id').all() as { account_id: string; n: number; seen: string }[]
         const byAccount = new Map(sessions.map((s) => [s.account_id, s]))
-        const accounts = allRows(d).map(toPublic).map((a) => ({
+        const accounts = allRows(d).filter((row) => isAdmin || row.id === auth.account.id).map(toPublic).map((a) => ({
           ...a,
           devices: byAccount.get(a.id)?.n ?? 0,
           lastSeen: byAccount.get(a.id)?.seen ?? null,
@@ -330,6 +337,7 @@ export function accountMiddleware(root: string) {
           : { id: newId(), email, name, roleId: 'admin', status: 'active', createdAt: nowIso(), hasPhoto: false, photoVisibility: 'public', passwordChangedAt: nowIso() }
         saveAccount(d, acc, hashPassword(password))
         const session = createSession(d, acc.id, String(body.device ?? req.headers['user-agent'] ?? ''))
+        setSessionCookie(req, res, session.id)
         audit(acc.name, 'Created administrator account', acc.email, 'success')
         changed('accounts', acc.id)
         return sendJson(res, 200, { ok: true, account: acc, session: { id: session.id }, passHash: getRow(d, acc.id)?.pass_hash })
@@ -497,6 +505,7 @@ export function accountMiddleware(root: string) {
         if (acc.status === 'rejected') return fail(403, 'rejected')
         if (acc.status === 'suspended') return fail(403, 'suspended')
         const session = createSession(d, acc.id, String(body.device ?? req.headers['user-agent'] ?? ''))
+        setSessionCookie(req, res, session.id)
         changed('sessions', acc.id)
         return sendJson(res, 200, { ok: true, account: acc, session: { id: session.id }, passHash: row.pass_hash })
       }
@@ -505,6 +514,7 @@ export function accountMiddleware(root: string) {
           d.prepare('DELETE FROM sessions WHERE id = ?').run(auth.session.id)
           changed('sessions', auth.account.id)
         }
+        setSessionCookie(req, res, null)
         return sendJson(res, 200, { ok: true })
       }
 

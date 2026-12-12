@@ -21,7 +21,7 @@ import { useT } from '../lib/i18n'
 import { categoryLabel } from '../lib/categoryLabels'
 import { money, relative } from '../lib/format'
 import { statuses } from '../lib/seed'
-import { statusChoices, selectOptionsFor } from '../lib/customFields'
+import { statusChoices, selectOptionsFor, liveStatusDefinitions, readField, optionPairs, fieldOptionLabel } from '../lib/customFields'
 import type { Company } from '../lib/types'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 import { ErrorBoundary } from '../components/ui/ErrorBoundary'
@@ -43,6 +43,7 @@ export function MapView() {
   const t = useT()
   const guard = useGuardedAction()
   const { companies, categories, fieldDefs } = useStore()
+  const liveStatuses = useMemo(() => liveStatusDefinitions(fieldDefs, statuses, t), [fieldDefs, t])
   const [params] = useSearchParams()
 
   const [selectedId, setSelectedId] = useState<string | null>(params.get('focus'))
@@ -56,6 +57,8 @@ export function MapView() {
   const [importance, setImportance] = useState('all')
   const [type, setType] = useState('all')
   const [status, setStatus] = useState('all')
+  const [createdBy, setCreatedBy] = useState('all')
+  const [propertyFilters, setPropertyFilters] = useState<Record<string, string>>({})
   const [focusToken, setFocusToken] = useState(0)
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<Company | null>(null)
@@ -139,7 +142,20 @@ export function MapView() {
       ?? [...new Set(companies.map((c) => c.type).filter(Boolean))].sort(),
     [fieldDefs, companies],
   )
-  const clearAllFilters = () => { setSearch(''); setCategory('all'); setImportance('all'); setType('all'); setStatus('all') }
+  const creatorOptions = useMemo(() => [...new Set(companies.map((c) => c.createdBy?.trim()).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b)), [companies])
+  const dynamicChoiceDefs = useMemo(() => fieldDefs
+    .filter((def) => ['select', 'radio', 'multiselect', 'checkbox_group'].includes(def.type)
+      && !def.private && !def.hidden && !['categoryId', 'statusId', 'importance', 'type'].includes(def.key))
+    .map((def) => {
+      const known = optionPairs(def)
+      const observed = [...new Set(companies.flatMap((company) => {
+        const value = readField(company, def)
+        return (Array.isArray(value) ? value : [value]).filter((v) => v !== null && v !== undefined && String(v) !== '').map(String)
+      }))]
+      const options = known.length ? known : observed.map((value) => ({ value, label: value }))
+      return { def, options: [...options.filter((option) => !observed.length || observed.includes(option.value)), ...observed.filter((value) => !options.some((option) => option.value === value)).map((value) => ({ value, label: value }))] }
+    }), [fieldDefs, companies])
+  const clearAllFilters = () => { setSearch(''); setCategory('all'); setImportance('all'); setType('all'); setStatus('all'); setCreatedBy('all'); setPropertyFilters({}) }
 
   /* Search + attribute filters drive both markers and the synced list */
   const filtered = useMemo(() => {
@@ -150,10 +166,17 @@ export function MapView() {
       if (importance !== 'all' && c.importance !== importance) return false
       if (type !== 'all' && c.type !== type) return false
       if (status !== 'all' && c.statusId !== status) return false
+      if (createdBy !== 'all' && (c.createdBy?.trim() ?? '') !== createdBy) return false
+      for (const { def } of dynamicChoiceDefs) {
+        const selected = propertyFilters[def.id]
+        if (!selected) continue
+        const raw = readField(c, def)
+        if (!(Array.isArray(raw) ? raw : [raw]).some((value) => String(value) === selected)) return false
+      }
       if (!needle) return true
       return [c.name, c.city, c.address].join(' ').toLowerCase().includes(needle)
     })
-  }, [companies, q, category, importance, type, status])
+  }, [companies, q, category, importance, type, status, createdBy, dynamicChoiceDefs, propertyFilters])
 
   const located = filtered.filter((c) => c.lat !== null && c.lng !== null)
   const unlocated = filtered.filter((c) => c.lat === null || c.lng === null)
@@ -254,7 +277,7 @@ export function MapView() {
               aria-label={t('io.attrImportance', 'Importance')}
             >
               <option value="all">{t('filter.allImportance', 'All importance')}</option>
-              {importanceOptions.map((v) => <option key={v} value={v}>{t(`importance.${v}`, v)}</option>)}
+              {importanceOptions.map((v) => <option key={v} value={v}>{fieldOptionLabel(fieldDefs, 'importance', v, t)}</option>)}
             </select>
             <select
               className="select select--sm"
@@ -263,7 +286,7 @@ export function MapView() {
               aria-label={t('io.attrType', 'Type')}
             >
               <option value="all">{t('filter.allType', 'All types')}</option>
-              {typeOptions.map((v) => <option key={v} value={v}>{t(`type.${v}`, v)}</option>)}
+              {typeOptions.map((v) => <option key={v} value={v}>{fieldOptionLabel(fieldDefs, 'type', v, t)}</option>)}
             </select>
             <select
               className="select select--sm"
@@ -274,6 +297,16 @@ export function MapView() {
               <option value="all">{t('common.all', 'All')}</option>
               {statusChoices(fieldDefs, statuses, t).map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
             </select>
+            <select className="select select--sm" value={createdBy} onChange={(e) => setCreatedBy(e.target.value)} aria-label={t('list.createdByFilter', 'Created by')}>
+              <option value="all">{t('list.allCreators', 'All creators')}</option>
+              {creatorOptions.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+            {dynamicChoiceDefs.map(({ def, options }) => (
+              <select key={def.id} className="select select--sm" value={propertyFilters[def.id] ?? 'all'} onChange={(e) => setPropertyFilters((prev) => ({ ...prev, [def.id]: e.target.value === 'all' ? '' : e.target.value }))} aria-label={def.label}>
+                <option value="all">{def.label}</option>
+                {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            ))}
             <div className="map-toolbar__row">
               <button
                 className="map-toggle"
@@ -368,7 +401,7 @@ export function MapView() {
               layer={activeLayer}
               companies={filtered}
               categories={categories}
-              statuses={statuses}
+              statuses={liveStatuses}
               selectedId={selectedId}
               onSelect={(id) => setSelectedId(id)}
               labels={labels}
@@ -392,7 +425,7 @@ export function MapView() {
           <WorldMap
             companies={filtered}
             categories={categories}
-            statuses={statuses}
+            statuses={liveStatuses}
             selectedId={selectedId}
             /* Marker click opens the popup only — the panel opens from
                "View full details", the synced list, or the reopen bar. */
@@ -439,7 +472,7 @@ export function MapView() {
             <DetailsPanel
               company={selected}
               category={categories.find((c) => c.id === selected.categoryId)}
-              status={statuses.find((s) => s.id === selected.statusId)}
+              status={liveStatuses.find((s) => s.id === selected.statusId)}
               onClose={() => setDetailsOpen(false)}
               onCenter={() => setFocusToken((t) => t + 1)}
               onEdit={() => openEdit(selected)}
@@ -459,7 +492,7 @@ export function MapView() {
               </span>
               <div>
                 <div className="t-sm fw-550">{selected.name}</div>
-                <div className="t-xs t-subtle">{selected.city} · {money(selected.revenue)} · updated {relative(selected.updatedAt)}</div>
+                <div className="t-xs t-subtle">{selected.city} · {selected.revenue === null ? '—' : money(selected.revenue)} · updated {relative(selected.updatedAt)}</div>
               </div>
             </div>
             <div className="row gap-2">

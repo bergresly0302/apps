@@ -7,18 +7,22 @@ import { liveEventsMiddleware } from './scripts/live-events'
 import { mapStoreMiddleware } from './scripts/map-store'
 import { sharedStoreMiddleware, instanceMiddleware } from './scripts/shared-store'
 import { accountMiddleware } from './scripts/account-store'
+import { apiSecurityMiddleware } from './scripts/api-security'
 import { journalMiddleware } from './scripts/journal-store'
 import { fileStoreMiddleware } from './scripts/file-store'
 import { backupMiddleware } from './scripts/backup-store'
+import { clientStateMiddleware } from './scripts/client-state-store'
 
 /* Every GeoCorp server API, in one place for the dev and preview servers. */
 const useApi = (mw: Connect.Server, root: string) => {
   const use = (fn: unknown) => mw.use(fn as Connect.NextHandleFunction)
   use(liveEventsMiddleware())
+  use(accountMiddleware(root))
+  use(apiSecurityMiddleware(root))
+  use(clientStateMiddleware(root))
   use(mapStoreMiddleware(root))
   use(sharedStoreMiddleware(root))
   use(instanceMiddleware(root))
-  use(accountMiddleware(root))
   use(journalMiddleware(root))
   use(fileStoreMiddleware(root))
   use(backupMiddleware(root, pkgVersion()))
