@@ -62,19 +62,25 @@ export const DEFAULT_MATCH_CONFIG: AttachmentMatchConfig = {
   city: true,
   customFields: [],
 }
+  name: true,
+  city: true,
+  customFields: [],
+}
 
 // ---------------------------------------------------------------------------
 // Convert config to scanner criteria
 // ---------------------------------------------------------------------------
 
-function configToCriteria(config: AttachmentMatchConfig): MatchCriteria {
+function configToCriteria(config?: AttachmentMatchConfig): MatchCriteria {
+  // Defensive: use default config if undefined
+  const safeConfig = config ?? DEFAULT_MATCH_CONFIG
   return {
-    ipAddress: config.ipAddress,
-    port: config.port,
-    username: config.username,
-    serialNumber: config.serialNumber,
-    registerCode: config.registerCode,
-    email: config.email,
+    ipAddress: safeConfig.ipAddress,
+    port: safeConfig.port,
+    username: safeConfig.username,
+    serialNumber: safeConfig.serialNumber,
+    registerCode: safeConfig.registerCode,
+    email: safeConfig.email,
   }
 }
 
@@ -89,8 +95,10 @@ function configToCriteria(config: AttachmentMatchConfig): MatchCriteria {
 export function findCompanyForFile(
   filePath: string,
   companies: Company[],
-  config: AttachmentMatchConfig,
+  config?: AttachmentMatchConfig,
 ): string | null {
+  // Defensive: use default config if undefined
+  const safeConfig = config ?? DEFAULT_MATCH_CONFIG
   const active = companies.filter((c) => !c.archived)
   const fileName = filePath.split('/').pop() ?? filePath
   const folderPath = filePath.replace(/\\/g, '/')
@@ -106,7 +114,7 @@ export function findCompanyForFile(
     let required = 0
 
     // IP address matching
-    if (config.ipAddress) {
+    if (safeConfig.ipAddress) {
       required++
       const companyIp = company.ipAddress?.toLowerCase() ?? ''
       const folderIp = folderIdentifiers.ip?.toLowerCase() ?? ''
@@ -115,7 +123,7 @@ export function findCompanyForFile(
     }
 
     // Port matching
-    if (config.port) {
+    if (safeConfig.port) {
       required++
       const companyPort = company.port?.toLowerCase() ?? ''
       const folderPort = folderIdentifiers.port?.toLowerCase() ?? ''
@@ -124,7 +132,7 @@ export function findCompanyForFile(
     }
 
     // Username matching
-    if (config.username) {
+    if (safeConfig.username) {
       required++
       const companyUsername = company.username?.toLowerCase() ?? ''
       const folderUsername = folderIdentifiers.username?.toLowerCase() ?? ''
@@ -133,7 +141,7 @@ export function findCompanyForFile(
     }
 
     // Serial number matching
-    if (config.serialNumber) {
+    if (safeConfig.serialNumber) {
       required++
       const companySerial = company.serialNumber?.toLowerCase() ?? ''
       const folderSerial = folderIdentifiers.serial?.toLowerCase() ?? ''
@@ -142,14 +150,14 @@ export function findCompanyForFile(
     }
 
     // Registration code matching
-    if (config.registerCode) {
+    if (safeConfig.registerCode) {
       required++
       const companyReg = company.registerCode?.toLowerCase() ?? ''
       if (companyReg && fileName.toLowerCase().includes(companyReg)) matches++
     }
 
     // Email matching
-    if (config.email) {
+    if (safeConfig.email) {
       required++
       const companyEmail = company.email?.toLowerCase() ?? ''
       if (companyEmail) {
@@ -160,7 +168,7 @@ export function findCompanyForFile(
     }
 
     // Name matching
-    if (config.name) {
+    if (safeConfig.name) {
       required++
       const companyName = normKey(company.name)
       const fileNameNorm = normKey(fileName)
@@ -168,7 +176,7 @@ export function findCompanyForFile(
     }
 
     // City matching
-    if (config.city) {
+    if (safeConfig.city) {
       required++
       const companyCity = normKey(company.city)
       const fileNameNorm = normKey(fileName)
@@ -176,7 +184,7 @@ export function findCompanyForFile(
     }
 
     // Custom field matching
-    for (const fieldKey of config.customFields) {
+    for (const fieldKey of safeConfig.customFields) {
       required++
       // This would need access to custom fields - handled separately
     }
@@ -657,7 +665,7 @@ function parseCustomFieldsCell(text: string | undefined): Record<string, unknown
 export function matchFileToCompany(
   filePath: string,
   companies: Company[],
-  config: AttachmentMatchConfig,
+  config?: AttachmentMatchConfig,
 ): string | null {
   return findCompanyForFile(filePath, companies, config)
 }
@@ -674,7 +682,7 @@ export function matchFileToCompany(
 export function scanAndMatchFiles(
   filePaths: string[],
   companies: Company[],
-  config: AttachmentMatchConfig,
+  config?: AttachmentMatchConfig,
 ): Map<string, AttachedFile[]> {
   const result = new Map<string, AttachedFile[]>()
   const criteria = configToCriteria(config)
@@ -692,18 +700,19 @@ export function scanAndMatchFiles(
 /**
  * Get a human-readable description of the current matching configuration.
  */
-export function describeMatchConfig(config: AttachmentMatchConfig): string {
+export function describeMatchConfig(config?: AttachmentMatchConfig): string {
+  const safeConfig = config ?? DEFAULT_MATCH_CONFIG
   const selected: string[] = []
-  if (config.ipAddress) selected.push('IP address')
-  if (config.port) selected.push('Port')
-  if (config.username) selected.push('Username')
-  if (config.password) selected.push('Password')
-  if (config.serialNumber) selected.push('Serial number')
-  if (config.registerCode) selected.push('Registration code')
-  if (config.email) selected.push('Email')
-  if (config.name) selected.push('Company name')
-  if (config.city) selected.push('City')
-  for (const cf of config.customFields) {
+  if (safeConfig.ipAddress) selected.push('IP address')
+  if (safeConfig.port) selected.push('Port')
+  if (safeConfig.username) selected.push('Username')
+  if (safeConfig.password) selected.push('Password')
+  if (safeConfig.serialNumber) selected.push('Serial number')
+  if (safeConfig.registerCode) selected.push('Registration code')
+  if (safeConfig.email) selected.push('Email')
+  if (safeConfig.name) selected.push('Company name')
+  if (safeConfig.city) selected.push('City')
+  for (const cf of safeConfig.customFields) {
     selected.push(`Custom field: ${cf}`)
   }
 
