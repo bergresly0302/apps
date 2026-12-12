@@ -69,6 +69,7 @@ import { getSyncRev } from './profileFile'
 import { JOURNAL_PULL_EVENT, RASTER_EVENT, SESSION_CHECK_EVENT } from './events'
 import {
   adoptLegacyPending,
+  adoptCachedPending,
   applyServerConflicts,
   beaconQueued,
   clearQueue,
@@ -609,11 +610,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [companies, setCompanies] = useState<Company[]>(() => {
     /* A server-backed session starts blank and hydrates from paged sync. The
        seed registry is only for an offline/browser-only demo. */
-    /* Prefer the live server registry when reachable. If the browser reports
-       offline, use the durable local snapshot while the server reconnects. */
-    if (getProfileStatus().mode === 'file' && navigator.onLine) return []
+    /* The server is authoritative for synced rows. Still seed unconfirmed rows
+       from IndexedDB so an acknowledged-looking browser refresh cannot drop
+       edits that failed to reach SQLite during the previous session. */
     const saved = getOfflineRecords()
-    if (saved) return saved.map((company, i) => normalizeCompany(company, company?.id ?? `c-offline-${i}`))
+    const recoverable = getProfileStatus().mode === 'file'
+      ? saved?.filter((company) => company.syncState === 'pending')
+      : saved
+    if (recoverable) return recoverable.map((company, i) => normalizeCompany(company, company?.id ?? `c-offline-${i}`))
     return seedCompanies.map((company, i) => normalizeCompany(company, company?.id ?? `c-seed-${i}`))
   })
   const [form, setForm] = useState<FormDef>(() => getProfileForm(seedForm))
@@ -736,7 +740,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!legacyAdopted.current) {
       legacyAdopted.current = true
-      if (syncEnabled()) adoptLegacyPending(companies)
+      if (syncEnabled()) {
+        adoptLegacyPending(companies)
+        adoptCachedPending(companies)
+      }
     }
     const prev = trackedRef.current
     trackedRef.current = companies

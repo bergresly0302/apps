@@ -111,6 +111,74 @@ const emit = () => { for (const fn of listeners) fn() }
 export const getProfileStatus = (): ProfileStatus => ({ mode, savedAt, saving, error })
 
 let profileForm: unknown = null
+const PROFILE_OUTBOX_DB = 'geocorp-profile-outbox'
+let profileOutboxDb: Promise<IDBDatabase | null> | null = null
+let profileOutboxWrites: Promise<void> = Promise.resolve()
+const openProfileOutbox = (): Promise<IDBDatabase | null> => {
+  if (profileOutboxDb) return profileOutboxDb
+  profileOutboxDb = new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') { resolve(null); return }
+    try {
+      const req = indexedDB.open(PROFILE_OUTBOX_DB, 1)
+      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('snapshots')) req.result.createObjectStore('snapshots') }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+      req.onblocked = () => resolve(null)
+    } catch { resolve(null) }
+  })
+  return profileOutboxDb
+}
+const saveProfileOutbox = (data: Record<string, unknown>): Promise<void> => {
+  const copy = JSON.parse(JSON.stringify(data)) as Record<string, unknown>
+  profileOutboxWrites = profileOutboxWrites.then(async () => {
+    const db = await openProfileOutbox()
+    if (!db) return
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction('snapshots', 'readwrite')
+        tx.objectStore('snapshots').put(copy, 'pending')
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => resolve()
+        tx.onabort = () => resolve()
+      } catch { resolve() }
+    })
+  }).catch(() => undefined)
+  return profileOutboxWrites
+}
+const loadProfileOutbox = async (): Promise<Record<string, unknown> | null> => {
+  await profileOutboxWrites
+  const db = await openProfileOutbox()
+  if (!db) return null
+  return new Promise((resolve) => {
+    try {
+      const req = db.transaction('snapshots', 'readonly').objectStore('snapshots').get('pending')
+      req.onsuccess = () => resolve(req.result && typeof req.result === 'object' && !Array.isArray(req.result) ? req.result as Record<string, unknown> : null)
+      req.onerror = () => resolve(null)
+    } catch { resolve(null) }
+  })
+}
+export async function restorePendingProfile(): Promise<boolean> {
+  const envelope = await loadProfileOutbox()
+  if (!envelope) return false
+  applyBundle(envelope, savedAt)
+  dirty = true
+  emit()
+  return true
+}
+
+const clearProfileOutbox = async (): Promise<void> => {
+  const db = await openProfileOutbox()
+  if (!db) return
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction('snapshots', 'readwrite')
+      tx.objectStore('snapshots').delete('pending')
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
+    } catch { resolve() }
+  })
+}
 export const setProfileForm = (form: unknown): void => { profileForm = form }
 export const getProfileForm = <T,>(fallback: T): T =>
   profileForm && typeof profileForm === 'object' ? profileForm as T : fallback
@@ -170,6 +238,7 @@ const beaconFlush = () => {
 export async function prepareProfileStorage(opts?: { apply?: boolean }): Promise<void> {
   if (started) return
   started = true
+  const pendingEnvelope = await loadProfileOutbox()
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
   const timeout = controller ? setTimeout(() => controller.abort(), 4_000) : null
   try {
@@ -198,12 +267,19 @@ export async function prepareProfileStorage(opts?: { apply?: boolean }): Promise
   } finally {
     if (timeout !== null) clearTimeout(timeout)
   }
+  if (pendingEnvelope) {
+    /* The local outbox is an unconfirmed edit, so replay it over the server
+       snapshot instead of silently replacing it with an older value. */
+    applyBundle(pendingEnvelope, savedAt)
+    dirty = true
+  }
   if (mode === 'file') {
     window.addEventListener('beforeunload', () => { if (dirty) beaconFlush() })
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden' && dirty) void flushProfile()
     })
   }
+  if (pendingEnvelope) scheduleProfileSave()
   emit()
 }
 
@@ -219,9 +295,11 @@ export const markProfileOnline = (): void => {
 
 /** Queue a debounced save — call after every record-side persistence tick. */
 export const scheduleProfileSave = () => {
-  if (mode !== 'file') return
   dirty = true
-  if (timer) return
+  /* Cache the unconfirmed envelope before network work so refresh cannot
+     replace a recent category/form/preferences edit with stale server data. */
+  void saveProfileOutbox(bundleFromLocal())
+  if (mode !== 'file' || timer) return
   timer = setTimeout(() => {
     timer = null
     void flushProfile()
@@ -249,6 +327,7 @@ export async function flushProfile(opts?: { force?: boolean }): Promise<void> {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
     const timeout = controller ? setTimeout(() => controller.abort(), 15_000) : null
     try {
+      await saveProfileOutbox(data)
       const res = await fetch('/api/profile', {
         method: 'POST',
         credentials: 'same-origin',
@@ -268,6 +347,9 @@ export async function flushProfile(opts?: { force?: boolean }): Promise<void> {
          re-delivered idempotently (LWW), meta is not. */
       if (body.metaApplied !== false && typeof body.rev === 'number') advanceSyncRevAfterWrite(body.rev)
       error = null
+      const latest = bundleFromLocal()
+      if (JSON.stringify(latest) === JSON.stringify(data)) await clearProfileOutbox()
+      else await saveProfileOutbox(latest)
       /* This flush IS the automatic push — tell the store its queued records
          are now on the server (pending → synced happens without a manual
          "Synchronize now"). */

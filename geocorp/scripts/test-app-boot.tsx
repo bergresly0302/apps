@@ -272,7 +272,7 @@ let importedId = ''
 const importSnapshot = await import('../src/lib/offlineRecords')
 const { setDevicePrefs: setPrefsForImport } = await import('../src/lib/devicePrefs')
 setPrefsForImport({ autoSync: false })
-Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: false })
+Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: true })
 const onlineFetch = g.fetch as typeof fetch
 const unavailableFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -283,12 +283,33 @@ g.fetch = unavailableFetch
 w.fetch = unavailableFetch
 await act(async () => { importedId = freshStore!.createCompanies([{ name: 'Offline imported registry', city: 'New York', phone: '+1 212 555 0199' }])[0].id })
 await act(async () => { freshStore!.updateCompany(importedId, { description: 'Edited while offline' }) })
+let offlineCategoryId = ''
+await act(async () => { offlineCategoryId = freshStore!.addCategory({ name: 'Offline taxonomy', description: 'Survives reload', color: '#345678', icon: 'building' }).id })
 let offlineImportConfirmed = false
 await act(async () => { offlineImportConfirmed = await freshStore!.syncNow() })
+const { getProfileStatus, restorePendingProfile } = await import('../src/lib/profileFile')
+const profileSaveFailed = await waitFor(() => Boolean(getProfileStatus().error), 5000)
+const savedOutbox = await new Promise<[string, string | null][] | null>((resolve) => {
+  const open = indexedDB.open('geocorp-device-outbox', 1)
+  open.onsuccess = () => {
+    const db = open.result
+    if (!db.objectStoreNames.contains('pending')) { db.close(); resolve(null); return }
+    const req = db.transaction('pending', 'readonly').objectStore('pending').get('pending')
+    req.onsuccess = () => { db.close(); resolve(Array.isArray(req.result) ? req.result as [string, string | null][] : null) }
+    req.onerror = () => { db.close(); resolve(null) }
+  }
+  open.onerror = () => resolve(null)
+})
+const outboxDirtyQueue = savedOutbox?.find(([key]) => key === 'geocorp.sync.dirty.v2')?.[1] ?? ''
+check('unconfirmed record-sync queue is durable in IndexedDB across reloads', outboxDirtyQueue.includes(importedId))
+localStorage.removeItem('geocorp.categories.v1') /* simulate a fresh JS heap before IndexedDB restoration */
+const profileRestored = await restorePendingProfile()
+const offlineCategories = JSON.parse(localStorage.getItem('geocorp.categories.v1') ?? '[]') as { id: string }[]
 const offlineSnapshot = await importSnapshot.hydrateOfflineRecords()
 const recoveredImport = offlineSnapshot?.find((record) => record.id === importedId)
 check('offline import reports local retention only after IndexedDB confirms the snapshot', !offlineImportConfirmed && Boolean(recoveredImport), `sync=${offlineImportConfirmed}; live=${Boolean(freshStore!.companies.find((record) => record.id === importedId))}; snapshot=${offlineSnapshot?.length ?? 0}; restored=${Boolean(recoveredImport)}; idbError=${importSnapshot.getOfflineRecordsError() ?? 'none'}`)
 check('IndexedDB hydration preserves the imported record and offline edit', recoveredImport?.description === 'Edited while offline', `description=${recoveredImport?.description ?? 'missing'}`)
+check('profile metadata outbox restores a category change after local cache loss', profileSaveFailed && profileRestored && offlineCategories.some((category) => category.id === offlineCategoryId))
 
 /* A real provider remount models a page refresh while the app server is down. */
 await act(async () => { freshRoot.unmount() })
@@ -302,18 +323,28 @@ await act(async () => {
     </MemoryRouter>,
   )
 })
-const visibleOfflineImport = await waitFor(() => offlineRefreshStore?.companies.find((record) => record.id === importedId)?.description === 'Edited while offline')
-check('a refreshed app provider restores the import and edit while offline', visibleOfflineImport)
+const visibleOfflineImport = await waitFor(() => offlineRefreshStore?.companies.find((record) => record.id === importedId)?.description === 'Edited while offline'
+  && offlineRefreshStore.categories.some((category) => category.id === offlineCategoryId))
+check('a refreshed app provider restores the failed record and category writes before server reconciliation', visibleOfflineImport)
 
 g.fetch = onlineFetch
 w.fetch = onlineFetch
 Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: true })
-await act(async () => { await offlineRefreshStore!.syncNow() })
+const { hydrateDiskState } = await import('../src/lib/diskState')
+await hydrateDiskState() /* same reload order as main.tsx: recover the saved outbox */
+const { flushProfile } = await import('../src/lib/profileFile')
+await flushProfile()
+const persistedProfile = await nodeFetch(base + '/api/profile', { headers: stateHeaders }).then((response) => response.json()) as { profile?: { data?: Record<string, unknown> } }
+const categorySavedToServer = Array.isArray(persistedProfile.profile?.data?.['geocorp.categories.v1'])
+  && (persistedProfile.profile!.data!['geocorp.categories.v1'] as { id: string }[]).some((category) => category.id === offlineCategoryId)
+let importSyncedAfterRefresh = false
+await act(async () => { importSyncedAfterRefresh = await offlineRefreshStore!.syncNow() })
 const importedOnServer = await waitFor(async () => {
   const record = (await serverCompanies()).find((company) => company.id === importedId)?.data
   return record?.name === 'Offline imported registry' && record?.description === 'Edited while offline'
 }, 8000)
-check('reconnected server sync commits the imported record and its offline edit', importedOnServer)
+check('reconnected server sync commits the imported record and its edit', importSyncedAfterRefresh && importedOnServer)
+check('reconnected profile save commits the offline category change', categorySavedToServer)
 setPrefsForImport({ autoSync: true })
 
 /* Signed out from another device. */

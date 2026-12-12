@@ -36,7 +36,7 @@ Option A is the target contract, but its mechanisms must fit the existing implem
 | Option A area | Status |
 |---|---|
 | Save confirmation and offline distinction | Existing server sync + queue semantics; offline state is explicitly distinguished. |
-| Offline import/edit survives refresh and syncs on reconnect | Implemented with IndexedDB snapshot plus app-boot regression coverage. |
+| Offline import/edit and unsynced UI-state writes survive refresh | Implemented with IndexedDB record snapshots plus durable device/profile outboxes and app-boot regression coverage. |
 | Durable, resumable server-side import runs | **Open** — browser import is not yet a server job/run workflow. |
 | SSE reconnect replay and reset/resync | Implemented with bounded process-local replay; reconnect/reset integration tested. |
 | SQLite server persistence and Docker data volume | Existing implementation; verify production mount/backup configuration before release. |
