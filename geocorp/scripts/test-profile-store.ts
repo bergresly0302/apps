@@ -93,6 +93,40 @@ const main = async () => {
     assert.ok(body.profile.data['geocorp.records.v1'])
   })
 
+  await ok('summary GET returns profile metadata without downloading company rows', async () => {
+    const res = await call(mw, 'GET', '/api/profile?summary=1')
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body) as { ok: boolean; profile: { data: Record<string, unknown> } }
+    assert.equal(body.ok, true)
+    const records = body.profile.data['geocorp.records.v1'] as Record<string, unknown>
+    assert.equal(records.companies, undefined)
+    assert.equal((records.form as { id: string }).id, 'f')
+  })
+
+  await ok('sync GET pages large registries with a stable cursor', async () => {
+    writeProfile(root, {
+      'geocorp.records.v1': {
+        companies: Array.from({ length: 205 }, (_, i) => ({ id: `page-${String(i).padStart(3, '0')}`, name: `Row ${i}`, updatedAt: new Date(1_700_000_000_000 + i).toISOString() })),
+      },
+    })
+    const firstResponse = await call(mw, 'GET', '/api/sync?since=0&limit=100')
+    const first = JSON.parse(firstResponse.body) as { rev: number; companies: { id: string }[]; hasMore: boolean; nextAfter: string }
+    assert.equal(first.companies.length, 100)
+    assert.equal(first.hasMore, true)
+    const seen = new Set(first.companies.map((company) => company.id))
+    let after = first.nextAfter
+    let more = first.hasMore
+    while (more) {
+      const pageResponse = await call(mw, 'GET', `/api/sync?since=0&limit=100&through=${first.rev}&after=${encodeURIComponent(after)}`)
+      const page = JSON.parse(pageResponse.body) as { companies: { id: string }[]; hasMore: boolean; nextAfter?: string }
+      assert.ok(page.companies.length <= 100)
+      page.companies.forEach((company) => seen.add(company.id))
+      more = page.hasMore
+      if (more) after = page.nextAfter ?? ''
+    }
+    assert.equal(seen.size, 206) /* c-1 plus the 205 imported rows */
+  })
+
   await ok('middleware POST merges the envelope (multi-device safe)', async () => {
     const res = await call(mw, 'POST', '/api/profile', JSON.stringify({ data: { 'geocorp.records.v1': { companies: [] } } }))
     assert.equal(res.status, 200)
@@ -105,7 +139,8 @@ const main = async () => {
     const records = got.data['geocorp.records.v1'] as { companies: { id: string }[]; form?: { id: string } }
     /* Merge, not replace: records the bundle doesn't mention survive — a
        stale device's snapshot must never delete another device's rows. */
-    assert.deepEqual(records.companies.map((c) => c.id), ['c-1'])
+    assert.ok(records.companies.some((c) => c.id === 'c-1'))
+    assert.equal(records.companies.length, 206)
     /* Envelope parts absent from the POST (the form) stay untouched. */
     assert.equal(records.form?.id, 'f')
   })

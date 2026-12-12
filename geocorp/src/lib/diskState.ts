@@ -1,4 +1,5 @@
 import { replaceVolatileStorage, snapshotVolatileStorage, subscribeVolatileStorage } from './volatileStorage'
+import { sessionHeaders } from './auth'
 
 const PROFILE_KEYS = new Set([
   'geocorp.records.v1', 'geocorp.fields.v1', 'geocorp.categories.v1', 'geocorp.prefs.v1',
@@ -20,6 +21,8 @@ let flushing: Promise<void> | null = null
 let hydrating: Promise<boolean> | null = null
 let unsubscribeStorage: (() => void) | null = null
 let scheduled = false
+let writeFailures = 0
+let retryTimer: number | undefined
 let lastError: string | null = null
 const pending = new Map<string, string | null>()
 const listeners = new Set<() => void>()
@@ -48,8 +51,17 @@ function queueChange(key: string, value: string | null) {
   if (ready) scheduleFlush()
 }
 
-function scheduleFlush() {
-  if (scheduled || !ready || pending.size === 0) return
+function scheduleFlush(delay = 0) {
+  if (!ready || pending.size === 0) return
+  if (delay > 0) {
+    if (typeof window === 'undefined' || !navigator.onLine || retryTimer !== undefined) return
+    retryTimer = window.setTimeout(() => {
+      retryTimer = undefined
+      void flushDiskState()
+    }, delay)
+    return
+  }
+  if (scheduled) return
   scheduled = true
   queueMicrotask(() => { scheduled = false; void flushDiskState() })
 }
@@ -62,20 +74,30 @@ export async function flushDiskState(): Promise<void> {
   for (const key of batch.keys()) pending.delete(key)
   emit()
   flushing = (async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const requestTimer = controller ? setTimeout(() => controller.abort(), 15_000) : null
     try {
       const response = await fetch('/api/device-state', {
         method: 'PUT',
         credentials: 'same-origin',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        signal: controller?.signal,
+        headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
         body: JSON.stringify({ changes: Object.fromEntries(batch) }),
         cache: 'no-store',
       })
       if (!response.ok) throw new Error(`SQLite save failed (HTTP ${response.status})`)
+      writeFailures = 0
+      if (retryTimer !== undefined && typeof window !== 'undefined') window.clearTimeout(retryTimer)
+      retryTimer = undefined
       lastError = null
     } catch (error) {
       for (const [key, value] of batch) if (!pending.has(key)) pending.set(key, value)
       lastError = error instanceof Error ? error.message : String(error)
+      writeFailures += 1
+      const delay = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000][Math.min(writeFailures - 1, 5)]
+      scheduleFlush(delay)
     } finally {
+      if (requestTimer !== null) clearTimeout(requestTimer)
       flushing = null
       emit()
     }
@@ -92,8 +114,10 @@ export function hydrateDiskState(): Promise<boolean> {
   if (hydrating) return hydrating
   hydrating = (async () => {
   ready = false
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const requestTimer = controller ? setTimeout(() => controller.abort(), 5_000) : null
   try {
-    const response = await fetch('/api/device-state', { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' } })
+    const response = await fetch('/api/device-state', { credentials: 'same-origin', signal: controller?.signal, cache: 'no-store', headers: { accept: 'application/json', ...sessionHeaders() } })
     if (!response.ok) {
       /* A missing session is normal on the sign-in screen. Other failures
          must be visible and subsequent edits must remain queued for retry. */
@@ -140,6 +164,8 @@ export function hydrateDiskState(): Promise<boolean> {
     if (!unsubscribeStorage) unsubscribeStorage = subscribeVolatileStorage(queueChange)
     emit()
     return false
+  } finally {
+    if (requestTimer !== null) clearTimeout(requestTimer)
   }
   })()
   const active = hydrating

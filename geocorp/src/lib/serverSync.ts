@@ -17,100 +17,112 @@
  */
 import type { Company } from './types'
 import type { PulledRecord, SyncConflict } from './recordSync'
+import { sessionHeaders } from './auth'
 import { advanceSyncRevAfterWrite, getSyncRev, setSyncRev } from './profileFile'
+
+async function fetchTimed(url: string, init: RequestInit = {}, timeoutMs = 20_000): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+  try {
+    return await fetch(url, { ...init, signal: controller?.signal ?? init.signal, cache: 'no-store' })
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
 
 export type PullMeta = { key: string; value: unknown; updatedAt: string; writeRev: number }
 export type PullResult = { rev: number; companies: Company[]; meta: PullMeta[]; deleted: { id: string; updatedAt: string }[] }
 
+type SyncEntry = { id?: string; data?: unknown; deleted?: boolean; updatedAt?: string; writeRev?: number }
+type SyncPages = { rev: number; companies: SyncEntry[]; meta: PullMeta[]; conflicts: SyncConflict[] }
+
+/** Fetch bounded server pages so a large registry never becomes one enormous JSON response. */
+async function fetchSyncPages(since: number, timeoutMs = 30_000): Promise<SyncPages | null> {
+  const companies: SyncEntry[] = []
+  let meta: PullMeta[] = []
+  let conflicts: SyncConflict[] = []
+  let after = ''
+  let through: number | null = null
+  for (let page = 0; page < 100_000; page += 1) {
+    const params = new URLSearchParams({ since: String(since), limit: '100' })
+    if (after) params.set('after', after)
+    if (through !== null) params.set('through', String(through))
+    const res = await fetchTimed(`/api/sync?${params}`, { credentials: 'same-origin', headers: { accept: 'application/json', ...sessionHeaders() } }, timeoutMs)
+    if (!res.ok) return null
+    const body = await res.json() as {
+      ok?: boolean; rev?: number; companies?: SyncEntry[]; meta?: PullMeta[]; conflicts?: SyncConflict[]
+      hasMore?: boolean; nextAfter?: string
+    }
+    if (!body.ok || typeof body.rev !== 'number') return null
+    if (through === null) {
+      through = body.rev
+      meta = Array.isArray(body.meta) ? body.meta : []
+      conflicts = Array.isArray(body.conflicts) ? body.conflicts : []
+    }
+    const pageRows = Array.isArray(body.companies) ? body.companies : []
+    companies.push(...pageRows)
+    if (!body.hasMore) return { rev: through, companies, meta, conflicts }
+    if (typeof body.nextAfter !== 'string' || body.nextAfter <= after) return null
+    after = body.nextAfter
+  }
+  return null
+}
+
 /** Fetch everything the server changed after our cursor. Null = no server. */
 export async function pullServerChanges(): Promise<PullResult | null> {
   try {
-    const res = await fetch(`/api/sync?since=${getSyncRev()}`, { headers: { accept: 'application/json' } })
-    if (!res.ok) return null
-    const body = (await res.json()) as {
-      ok?: boolean
-      rev?: number
-      companies?: { data?: unknown; deleted?: boolean; updatedAt?: string }[]
-      meta?: PullMeta[]
-    }
-    if (!body.ok || typeof body.rev !== 'number') return null
-    const entries = (Array.isArray(body.companies) ? body.companies : []) as { data?: unknown; deleted?: boolean; updatedAt?: string }[]
-    /* Tombstones (a company deleted on another device) travel separately. */
-    const deleted = entries
-      .filter((e) => e.deleted === true)
-      .map((e) => ({ id: String((e.data as { id?: unknown } | null)?.id ?? ''), updatedAt: String(e.updatedAt ?? '') }))
-      .filter((d) => d.id)
-    const companies = entries
-      .filter((e) => e.deleted !== true)
+    const body = await fetchSyncPages(getSyncRev())
+    if (!body) return null
+    const deleted = body.companies
+      .filter((entry) => entry.deleted)
+      .map((entry) => ({ id: String((entry.data as { id?: unknown } | null)?.id ?? entry.id ?? ''), updatedAt: String(entry.updatedAt ?? '') }))
+      .filter((entry) => entry.id)
+    const companies = body.companies.filter((entry) => !entry.deleted)
       .map((entry) => entry.data as Company)
-      .filter((c): c is Company => Boolean(c && typeof c === 'object' && typeof (c as Company).id === 'string'))
-    /* Cursor first: the caller applies the returned set synchronously right
-       after this resolves, so nothing can be lost in between. */
+      .filter((company): company is Company => Boolean(company && typeof company === 'object' && typeof company.id === 'string'))
     setSyncRev(body.rev)
-    return { rev: body.rev, companies, meta: Array.isArray(body.meta) ? body.meta : [], deleted }
-  } catch {
-    return null
-  }
+    return { rev: body.rev, companies, meta: body.meta, deleted }
+  } catch { return null }
 }
 
 export type PullResultV2 = { rev: number; records: PulledRecord[]; meta: PullMeta[]; conflicts: SyncConflict[] }
 
-/**
- * Field-level pull: every record written after our cursor (deleted ones
- * included, with their write revision) plus conflict updates. Null = no server.
- */
+/** Field-level delta pull, assembled from bounded server pages. */
 export async function pullChanges(): Promise<PullResultV2 | null> {
   try {
-    const res = await fetch(`/api/sync?since=${getSyncRev()}`, { headers: { accept: 'application/json' } })
-    if (!res.ok) return null
-    const body = (await res.json()) as {
-      ok?: boolean
-      rev?: number
-      companies?: { id?: string; data?: unknown; deleted?: boolean; writeRev?: number }[]
-      meta?: PullMeta[]
-      conflicts?: SyncConflict[]
-    }
-    if (!body.ok || typeof body.rev !== 'number') return null
-    const records: PulledRecord[] = (Array.isArray(body.companies) ? body.companies : []).map((e) => {
-      const data = (e.data && typeof e.data === 'object' ? e.data : { id: e.id }) as Company
-      if (!data.id && e.id) (data as { id: string }).id = e.id
-      return { data, deleted: e.deleted === true, writeRev: e.writeRev }
-    }).filter((r) => typeof r.data?.id === 'string')
+    const body = await fetchSyncPages(getSyncRev())
+    if (!body) return null
+    const records: PulledRecord[] = body.companies.map((entry) => {
+      const data = (entry.data && typeof entry.data === 'object' ? entry.data : { id: entry.id }) as Company
+      if (!data.id && entry.id) (data as { id: string }).id = entry.id
+      return { data, deleted: entry.deleted === true, writeRev: entry.writeRev }
+    }).filter((record) => typeof record.data?.id === 'string')
     setSyncRev(body.rev)
-    return { rev: body.rev, records, meta: Array.isArray(body.meta) ? body.meta : [], conflicts: Array.isArray(body.conflicts) ? body.conflicts : [] }
-  } catch {
-    return null
-  }
+    return { rev: body.rev, records, meta: body.meta, conflicts: body.conflicts }
+  } catch { return null }
 }
 
-/**
- * Full listing (since 0) — every record id the server knows, deleted ones
- * included. Used once per device + server to find records only this device
- * has. Does not move the incremental cursor.
- */
+/** Full server listing, fetched in bounded pages; does not advance the delta cursor. */
 export async function listServerRecords(): Promise<{ rev: number; records: PulledRecord[]; instance: string | null } | null> {
   try {
-    const res = await fetch('/api/sync?since=0', { headers: { accept: 'application/json' } })
-    if (!res.ok) return null
-    const body = (await res.json()) as { ok?: boolean; rev?: number; instance?: string; companies?: { id?: string; data?: unknown; deleted?: boolean; writeRev?: number }[] }
-    if (!body.ok || typeof body.rev !== 'number') return null
-    const records: PulledRecord[] = (Array.isArray(body.companies) ? body.companies : []).map((e) => {
-      const data = (e.data && typeof e.data === 'object' ? e.data : { id: e.id }) as Company
-      if (!data.id && e.id) (data as { id: string }).id = e.id
-      return { data, deleted: e.deleted === true, writeRev: e.writeRev }
-    }).filter((r) => typeof r.data?.id === 'string')
-    return { rev: body.rev, records, instance: typeof body.instance === 'string' ? body.instance : null }
-  } catch {
-    return null
-  }
+    const body = await fetchSyncPages(0, 30_000)
+    if (!body) return null
+    const records: PulledRecord[] = body.companies.map((entry) => {
+      const data = (entry.data && typeof entry.data === 'object' ? entry.data : { id: entry.id }) as Company
+      if (!data.id && entry.id) (data as { id: string }).id = entry.id
+      return { data, deleted: entry.deleted === true, writeRev: entry.writeRev }
+    }).filter((record) => typeof record.data?.id === 'string')
+    return { rev: body.rev, records, instance: null }
+  } catch { return null }
 }
 
 /** Push the local record set. Returns the new server revision, or null. */
 export async function pushServerChanges(companies: Company[]): Promise<number | null> {
   try {
-    const res = await fetch('/api/sync', {
+    const res = await fetchTimed('/api/sync', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
       body: JSON.stringify({
         companies: companies.map((c) => ({ id: c.id, data: c, updatedAt: c.updatedAt })),
       }),
@@ -154,9 +166,10 @@ export async function pushTombstones(): Promise<boolean> {
   const list = pendingTombstones()
   if (!list.length) return true
   try {
-    const res = await fetch('/api/sync', {
+    const res = await fetchTimed('/api/sync', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
       body: JSON.stringify({ companies: list.map((t) => ({ id: t.id, data: { id: t.id, deleted: true, updatedAt: t.updatedAt }, updatedAt: t.updatedAt })) }),
     })
     if (!res.ok) return false

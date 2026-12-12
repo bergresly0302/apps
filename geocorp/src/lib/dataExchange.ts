@@ -461,7 +461,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
       let file = ''
       if (namingOn) {
         /* One file per photo inside the record's folder; two-digit sequence. */
-        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
+        const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
         const bytes = await readImageBytes(photo.src)
         if (!bytes) continue
         file = `${recordDir}/${base}_${String(index + 1).padStart(2, '0')}.${extension}`
@@ -471,7 +471,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
         if (!file) {
           const bytes = await readImageBytes(photo.src)
           if (!bytes) continue
-          const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
+          const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
           file = `${folder}/library/${(written.size + 1).toString().padStart(3, '0')}.${extension}`
           entries.push({ name: file, data: bytes })
           written.set(photo.src, file)
@@ -490,7 +490,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
     if (logo) {
       const bytes = await readImageBytes(logo.src)
       if (bytes) {
-        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(logo.name)?.[1]?.toLowerCase() ?? 'png'
+        const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(logo.name)?.[1]?.toLowerCase() ?? 'png'
         let file = ''
         if (namingOn) {
           const seq = String(c.photos.length + 1).padStart(2, '0')
@@ -512,7 +512,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
     for (const [n, { key, file: f }] of fieldFiles.entries()) {
       const bytes = await readImageBytes(f.src)
       if (!bytes) continue
-      const extension = /\.(png|jpe?g|webp|gif|avif|svg)$/i.exec(f.name ?? '')?.[1]?.toLowerCase() ?? 'png'
+      const extension = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.exec(f.name ?? '')?.[1]?.toLowerCase() ?? 'png'
       let file = ''
       if (namingOn) {
         file = `${recordDir}/${base}_${slugNamePart(key) || 'field'}${n ? `_${n + 1}` : ''}.${extension}`
@@ -534,7 +534,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
     if (homeSource) {
       const bytes = await readImageBytes(homeSource.src)
       if (bytes) {
-        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(homeSource.name)?.[1]?.toLowerCase() ?? (logo ? 'png' : 'jpg')
+        const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(homeSource.name)?.[1]?.toLowerCase() ?? (logo ? 'png' : 'jpg')
         const flatBase = base || slugNamePart(c.name) || slugNamePart(c.id)
         let path = `images/${flatBase}.${extension}`
         let n = 2
@@ -787,7 +787,7 @@ export function resolveImportExisting(
 }
 
 const MIME: Record<string, string> = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', avif: 'image/avif',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', avif: 'image/avif', bmp: 'image/bmp',
   pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', json: 'application/json',
   doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -796,10 +796,62 @@ const MIME: Record<string, string> = {
 }
 const fileDataUrl = (entry: { name: string; data: Uint8Array }): string => {
   const ext = /\.([a-z0-9]+)$/i.exec(entry.name)?.[1]?.toLowerCase() ?? ''
-  if (/^(png|jpe?g|webp|gif|svg)$/.test(ext)) return entryToDataUrl(entry as never)
+  if (/^(png|jpe?g|webp|gif|bmp|svg)$/.test(ext)) return entryToDataUrl(entry as never)
   let binary = ''
   for (let i = 0; i < entry.data.length; i += 0x8000) binary += String.fromCharCode(...entry.data.subarray(i, i + 0x8000))
   return `data:${MIME[ext] ?? 'application/octet-stream'};base64,${btoa(binary)}`
+}
+
+/** BMP is usually uncompressed and can be much larger than its rendered image.
+ *  Downsample very large bitmaps and encode as WebP before keeping them in the
+ *  import preview/record, rather than retaining the raw BMP as base64. */
+const importedImageDataUrl = async (entry: { name: string; data?: Uint8Array; blob?: Blob }): Promise<string> => {
+  const fallback = async () => fileDataUrl({ name: entry.name, data: entry.data ?? new Uint8Array(await entry.blob!.arrayBuffer()) })
+  if (!/\.bmp$/i.test(entry.name) || typeof createImageBitmap !== 'function') return fallback()
+  let bitmap: ImageBitmap | null = null
+  try {
+    const blob = entry.blob ?? new Blob([entry.data as BlobPart], { type: 'image/bmp' })
+    const bmpBytes = entry.data ?? new Uint8Array(await blob.slice(0, 32).arrayBuffer())
+    const view = new DataView(bmpBytes.buffer, bmpBytes.byteOffset, bmpBytes.byteLength)
+    const width = bmpBytes.length >= 26 ? Math.abs(view.getInt32(18, true)) : 0
+    const height = bmpBytes.length >= 26 ? Math.abs(view.getInt32(22, true)) : 0
+    const scale = width > 0 && height > 0
+      ? Math.min(1, 4096 / Math.max(width, height), Math.sqrt(16_000_000 / (width * height)))
+      : 1
+    const resizeWidth = Math.max(1, Math.round(width * scale))
+    const resizeHeight = Math.max(1, Math.round(height * scale))
+    bitmap = await createImageBitmap(blob, width && height && scale < 1
+      ? { resizeWidth, resizeHeight, resizeQuality: 'high' }
+      : undefined)
+    const outWidth = Math.max(1, Math.round(bitmap.width * Math.min(1, 4096 / bitmap.width, Math.sqrt(16_000_000 / (bitmap.width * bitmap.height)))))
+    const outHeight = Math.max(1, Math.round(bitmap.height * outWidth / bitmap.width))
+    let encoded: Blob
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const canvas = new OffscreenCanvas(outWidth, outHeight)
+      const context = canvas.getContext('2d')
+      if (!context) return fallback()
+      context.drawImage(bitmap, 0, 0, outWidth, outHeight)
+      encoded = await canvas.convertToBlob({ type: 'image/webp', quality: 0.88 })
+    } else if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas')
+      canvas.width = outWidth
+      canvas.height = outHeight
+      const context = canvas.getContext('2d')
+      if (!context) return fallback()
+      context.drawImage(bitmap, 0, 0, outWidth, outHeight)
+      encoded = await new Promise<Blob>((resolve, reject) => canvas.toBlob((result) => result ? resolve(result) : reject(new Error('encode')), 'image/webp', 0.88))
+    } else return fallback()
+    const reader = new FileReader()
+    return await new Promise<string>((resolve, reject) => {
+      reader.onerror = () => reject(new Error('read'))
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : fallback())
+      reader.readAsDataURL(encoded)
+    })
+  } catch {
+    return fallback()
+  } finally {
+    bitmap?.close()
+  }
 }
 const humanSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
 
@@ -947,6 +999,12 @@ export function resolveOptionValue(def: CustomFieldDef, raw: string, strict = fa
     if (spellings.some((x) => normKey(x) === n)) return value
   }
   return strict ? '' : raw.trim()
+}
+
+/** Keep imported Type values even when they are not yet in the configured list. */
+export function resolveImportedType(def: CustomFieldDef | undefined, raw: string | undefined): string {
+  const value = raw?.trim() ?? ''
+  return value ? (def ? resolveOptionValue(def, value) : value) : ''
 }
 
 /** Raw imported value → what the field stores (numbers, booleans, lists, option ids). */
@@ -1134,7 +1192,7 @@ export async function parseImportFile(file: File, onProgress?: (ratio: number) =
     const emails: { path: string; data: Uint8Array }[] = []
     for (const e of entries.values()) {
       if (e.name.endsWith('/') || e.name.startsWith('__MACOSX') || e === dataEntry) continue
-      const isImage = /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(e.name)
+      const isImage = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(e.name)
       const isEmail = /\.(eml|mime)$/i.test(e.name)
       const isDocument = /\.(pdf|txt|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i.test(e.name)
       if (isEmail) { emails.push({ path: e.name, data: e.data }); continue }
@@ -1143,7 +1201,7 @@ export async function parseImportFile(file: File, onProgress?: (ratio: number) =
       files[e.name] = {
         id: `imp-${e.name}`,
         name: e.name.split('/').pop() ?? e.name,
-        src: fileDataUrl(e),
+        src: isImage ? await importedImageDataUrl(e) : fileDataUrl(e),
         path: e.name,
         kind: isImage && !e.name.startsWith('documents/') ? 'photo' : 'document',
         size: humanSize(e.data.length),
@@ -1241,7 +1299,7 @@ export async function parseImportFiles(
   files: File[],
   defs: CustomFieldDef[] = [],
   naming?: ImageNaming,
-  matchFields: string[] = ['id', 'name', 'city', 'ipAddress', 'port', 'username', 'password', 'email'],
+  matchFields: string[] = ['ipAddress', 'port', 'username', 'password', 'serialNumber', 'registerCode', 'email', 'name', 'city'],
   mappingOverride?: Record<string, string>,
   onProgress?: (ratio: number) => void,
 ): Promise<ParsedImport> {
@@ -1256,7 +1314,7 @@ export async function parseImportFiles(
     ?? candidates.find((file) => /\.(zip|kmz)$/i.test(file.name))
   if (!dataFile) throw new Error('Select a CSV/XLSX/JSON file together with its images/ and All_images/ folders, or choose a GeoCorp ZIP export.')
   const parsed = await parseImportFile(dataFile, onProgress)
-  const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name))
+  const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(file.name))
   const documentExtensions = /\.(pdf|txt|csv|json|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i
   const emailFiles = files.filter((file) => /\.(eml|mime)$/i.test(file.name))
   const documentFiles = files.filter((file) => {
@@ -1356,10 +1414,10 @@ export async function parseImportFiles(
       fallbackAliases.add(normKey(value))
       fallbackAliases.add(normKey(slugNamePart(value)))
     }
-    if (selectedFields.includes('id')) addFallbackAlias(id)
-    if (selectedFields.includes('name')) addFallbackAlias(name)
-    if (selectedFields.includes('city')) addFallbackAlias(city)
-    if (selectedFields.includes('name') && selectedFields.includes('city') && name && city) {
+    addFallbackAlias(id)
+    addFallbackAlias(name)
+    addFallbackAlias(city)
+    if (name && city) {
       addFallbackAlias(`${name}_${city}`)
       addFallbackAlias(`${name} ${city}`)
     }
@@ -1370,7 +1428,7 @@ export async function parseImportFiles(
     }
     for (const field of selectedFields) {
       const alias = normKey(mapped[field] ?? '')
-      if (alias.length < 2) continue
+      if (!alias.length) continue
       const matches = selectedAliasIndex.get(alias) ?? new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
       const entry = matches.get(identityKey(identity)) ?? { identity, fields: new Set<string>() }
       entry.fields.add(field)
@@ -1420,17 +1478,20 @@ export async function parseImportFiles(
      number/order of trailing filename parts. Ambiguity is checked by callers. */
   const rowsForPathPart = (part: string): ImportRowIdentity[] => {
     const tokens = part.split(/[\s_\/-]+/).filter(Boolean)
-    const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string>; uniqueFields: Set<string> }>()
+    const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
+    const uniqueFieldHits = new Map<string, ImportRowIdentity>()
     const addSelectedAlias = (alias: string) => {
       const owners = selectedAliasIndex.get(normKey(alias))
       if (!owners) return
       for (const [key, match] of owners) {
-        const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>(), uniqueFields: new Set<string>() }
-        for (const field of match.fields) {
-          entry.fields.add(field)
-          if (owners.size === 1) entry.uniqueFields.add(field)
-        }
+        const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>() }
+        for (const field of match.fields) entry.fields.add(field)
         fieldHits.set(key, entry)
+      }
+      /* One selected value is sufficient when it uniquely identifies a row. */
+      if (owners.size === 1) {
+        const [key, match] = [...owners.entries()][0]
+        uniqueFieldHits.set(key, match.identity)
       }
     }
 
@@ -1466,26 +1527,35 @@ export async function parseImportFiles(
       }
     }
 
-    /* A unique selected identifier (typically the IP) outranks common values
-       like port 80 or username admin. Common values alone do not identify an
-       owner; use the record/name fallback instead. */
-    let selectedMatches: ImportRowIdentity[] = []
-    if (fieldHits.size) {
-      const uniqueHits = [...fieldHits.values()].filter((entry) => entry.uniqueFields.size > 0)
-      if (uniqueHits.length) {
-        /* Distinct unique selected values pointing to different rows are
-           contradictory evidence, even if one row matched more fields. */
-        selectedMatches = uniqueHits.map((entry) => entry.identity)
+    /* Any one selected value may identify the company. If different unique
+       values point to different rows, keep all candidates so the file is
+       reported as ambiguous rather than choosing the first match. Shared
+       values alone are not strong enough to auto-link an image. */
+    const selectedMatches = [...uniqueFieldHits.values()]
+    if (!selectedMatches.length) {
+      /* A unique record ID or company/name+city path can still link an image
+         when its filename does not contain every selected credential. Accept
+         that fallback only when any partial selected-field evidence points to
+         the same row; conflicting evidence remains ambiguous and unattached. */
+      if (!selectedFields.length) return [...fallbackHits.values()]
+      const fallbackKeys = new Set(uniqueFallbackHits.keys())
+      const partialKeys = new Set(fieldHits.keys())
+      if (fallbackKeys.size === 1 && [...partialKeys].every((key) => fallbackKeys.has(key))) {
+        return [...uniqueFallbackHits.values()]
       }
+      if (fallbackKeys.size && partialKeys.size) {
+        const candidates = new Map(uniqueFallbackHits)
+        for (const [key, entry] of fieldHits) candidates.set(key, entry.identity)
+        return [...candidates.values()]
+      }
+      return []
     }
-    if (!selectedMatches.length) return [...fallbackHits.values()]
 
     const selectedKeys = new Set(selectedMatches.map(identityKey))
     const fallbackKeys = new Set(uniqueFallbackHits.keys())
     if (fallbackKeys.size && [...fallbackKeys].some((key) => !selectedKeys.has(key))) {
-      /* An IP/credential says one company but a unique company-name/ID path
-         says another. Keep both candidates so the caller flags the file for
-         review rather than cross-linking it. */
+      /* Selected identifiers disagree with a unique company ID/name path.
+         Return both owners so the caller flags the attachment for review. */
       const candidates = new Map(uniqueFallbackHits)
       for (const identity of selectedMatches) candidates.set(identityKey(identity), identity)
       return [...candidates.values()]
@@ -1532,19 +1602,20 @@ export async function parseImportFiles(
     const uniqueRows = [...new Map(matches.map((match) => [identityKey(match), match])).values()]
     const path = tail.join('/')
     const fullPath = relative
-    let bytes: Uint8Array
+    let src: string
     try {
-      bytes = new Uint8Array(await file.arrayBuffer())
+      src = /\.bmp$/i.test(file.name) && typeof createImageBitmap === 'function'
+        ? await importedImageDataUrl({ name: file.name, blob: file })
+        : await importedImageDataUrl({ name: file.name, data: new Uint8Array(await file.arrayBuffer()) })
     } catch {
       unmatchedPaths.add(fullPath)
       warnings.push(`Could not read image file: ${fullPath}`)
       continue
     }
-    const entry = { name: file.name, data: bytes }
     const attached: AttachedFile = {
       id: `folder-${path}`,
       name: file.name,
-      src: fileDataUrl(entry),
+      src,
       kind: 'photo',
       path: relative,
       size: humanSize(file.size),
@@ -1663,11 +1734,13 @@ export async function parseImportFiles(
     const ownerKey = identityKey(matched)
     for (const attachment of message.attachments) {
       const path = `${relative}#attachment=${encodeURIComponent(attachment.name)}`
-      const isImage = /^image\//i.test(attachment.contentType) || /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(attachment.name)
+      const isImage = /^image\//i.test(attachment.contentType) || /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(attachment.name)
       const attached: AttachedFile = {
         id: `email-attachment-${normKey(path)}`,
         name: attachment.name,
-        src: fileDataUrl({ name: attachment.name, data: attachment.data }),
+        src: isImage
+          ? await importedImageDataUrl({ name: attachment.name, data: attachment.data })
+          : fileDataUrl({ name: attachment.name, data: attachment.data }),
         path,
         kind: isImage ? 'photo' : 'document',
         size: humanSize(attachment.data.length),

@@ -18,15 +18,31 @@ const store = new Map<string, string>()
   setItem: (k: string, v: string) => void store.set(k, String(v)),
   removeItem: (k: string) => void store.delete(k),
 }
+/* Exercise the same BMP downsample/re-encode path a browser provides. */
+;(globalThis as Record<string, unknown>).createImageBitmap = async () => ({ width: 2, height: 2, close() {} })
+;(globalThis as Record<string, unknown>).OffscreenCanvas = class {
+  constructor(public width: number, public height: number) {}
+  getContext() { return { drawImage() {} } }
+  async convertToBlob() { return new Blob(['compressed bmp'], { type: 'image/webp' }) }
+}
+;(globalThis as Record<string, unknown>).FileReader = class {
+  result: string | ArrayBuffer | null = null
+  onload: (() => void) | null = null
+  onerror: (() => void) | null = null
+  readAsDataURL(blob: Blob) {
+    this.result = `data:${blob.type};base64,Y29tcHJlc3NlZA==`
+    this.onload?.()
+  }
+}
 
 const {
-  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportExisting, normKey, importStatusAlias,
+  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportedType, resolveImportExisting, normKey, importStatusAlias,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
 const { normalizeCompany } = await import('../src/lib/normalize')
 const { loadLanguage } = await import('../src/lib/i18n')
 const { toXlsx, parseCsvAsync, parseCsv } = await import('../src/lib/spreadsheet')
-const { readZip } = await import('../src/lib/zip')
+const { readZip, createZip, entryToDataUrl } = await import('../src/lib/zip')
 /* The app loads the Arabic dictionary before importing (parseImportFile / Import page). */
 await loadLanguage('ar')
 type Company = import('../src/lib/types').Company
@@ -204,7 +220,7 @@ console.log('\n5. Folder import: XLSX + images/ primary + All_images/ full set')
     withPath(new File([Buffer.from('%PDF-beta')], 'contract.pdf', { type: 'application/pdf' }), 'documents/beta@example.org/contract.pdf'),
     withPath(new File([Buffer.from(png(121).split(',')[1], 'base64')], 'beta-logo.png', { type: 'image/png' }), 'images/beta@example.org/beta-logo.png'),
   ]
-  const parsed = await parseImportFiles(files, defs)
+  const parsed = await parseImportFiles(files, defs, undefined, ['name'])
   const mapping = autoMapColumns(parsed.columns, defs)
   const records = parsed.rows.map((row) => {
     const record: Record<string, string> = {}
@@ -213,17 +229,22 @@ console.log('\n5. Folder import: XLSX + images/ primary + All_images/ full set')
   })
   const bundle = bundleForRow(parsed, records[0])
   const betaBundle = bundleForRow(parsed, records[1])
-  await ok('Excel rows link images and documents by company name/email without cross-linking', () => {
+  const emailParsed = await parseImportFiles(files, defs, undefined, ['email'])
+  const emailMapping = autoMapColumns(emailParsed.columns, defs)
+  const emailRecords = emailParsed.rows.map((row) => Object.fromEntries(Object.entries(emailMapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
+  const acmeEmailBundle = bundleForRow(emailParsed, emailRecords[0])
+  const betaEmailBundle = bundleForRow(emailParsed, emailRecords[1])
+  await ok('selected company name matches the photos, while selected email matches corresponding documents', () => {
     assert.equal(parsed.rows.length, 2)
     assert.equal(parsed.rows[0]['Company name'], 'Acme Corp')
     assert.equal(bundle.photos.length, 1, 'logo/main image is not duplicated from All_images/ _01')
     assert.equal(bundle.logo?.name, 'Acme_Corp.jpg')
     assert.ok(bundle.photos.some((photo) => photo.name.endsWith('_02.jpg')))
-    assert.deepEqual(bundle.documents.map((document) => document.name), ['licence.pdf'])
-    assert.deepEqual(betaBundle.documents.map((document) => document.name), ['contract.pdf'])
-    assert.equal(betaBundle.logo?.name, 'beta-logo.png')
+    assert.equal(betaBundle.logo, null)
     assert.equal(betaBundle.photos.length, 0)
-    assert.equal(parsed.warnings?.length ?? 0, 0)
+    assert.deepEqual(acmeEmailBundle.documents.map((document) => document.name), ['licence.pdf'])
+    assert.deepEqual(betaEmailBundle.documents.map((document) => document.name), ['contract.pdf'])
+    assert.equal(betaEmailBundle.logo?.name, 'beta-logo.png')
   })
 }
 
@@ -265,7 +286,7 @@ console.log('\n6. Automatic IP-folder and email attachment discovery')
     withPath(new File([fullImageBytes], '192.168.1.101_80_admin_12345_02.jpg'), 'All_images/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12345_02.jpg'),
     withPath(new File([eml], 'forwarded.eml', { type: 'message/rfc822' }), 'mail/forwarded.eml'),
   ]
-  const parsed = await parseImportFiles(files, defs)
+  const parsed = await parseImportFiles(files, defs, undefined, ['ipAddress', 'port', 'username', 'password'])
   const mapping = autoMapColumns(parsed.columns, defs)
   const record: Record<string, string> = {}
   for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
@@ -281,9 +302,9 @@ console.log('\n6. Automatic IP-folder and email attachment discovery')
     assert.ok(ipOnlyBundle.photos.some((photo) => photo.path?.includes('All_images/192.168.1.101_80_admin_12345/')))
     assert.ok(ipOnlyBundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
   })
-  await ok('email body evidence links its MIME image and searchable message to the same company', () => {
-    assert.ok(bundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
-    const emailDocument = bundle.documents.find((document) => document.name === 'forwarded.eml')
+  await ok('IP-only mode links MIME email evidence when the selected identifier is present', () => {
+    assert.ok(ipOnlyBundle.photos.some((photo) => photo.path?.includes('forwarded.eml#attachment=mail-image.png')))
+    const emailDocument = ipOnlyBundle.documents.find((document) => document.name === 'forwarded.eml')
     assert.ok(emailDocument?.content?.includes('192.168.1.101'))
     assert.ok(emailDocument?.path?.endsWith('mail/forwarded.eml'))
   })
@@ -350,7 +371,7 @@ console.log('\n6b. Selected-field matching scores full identity without dropping
     image('192.168.1.200_80_admin_password123_01.png', 'images/192.168.1.200_80_admin_password123_01.png', 204),
     image('192.168.1.200_admin_password123_02.png', 'All_images/192.168.1.200_admin_password123/192.168.1.200_80_admin_password123_02.png', 205),
   ]
-  const parsed = await parseImportFiles(files, defs)
+  const parsed = await parseImportFiles(files, defs, undefined, ['ipAddress', 'port', 'username'])
   const mapping = autoMapColumns(parsed.columns, defs)
   const records = parsed.rows.map((row) => Object.fromEntries(Object.entries(mapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
   const acme = bundleForRow(parsed, records[0])
@@ -368,6 +389,16 @@ console.log('\n6b. Selected-field matching scores full identity without dropping
   await ok('IP-only mode still finds every image when username/password filename tokens vary', () => {
     assert.equal(bundleForRow(ipOnly, ipRows[0]).photos.length, 2)
     assert.equal(bundleForRow(ipOnly, ipRows[1]).photos.length, 1)
+  })
+  const strict = await parseImportFiles(files, defs, undefined, ['ipAddress', 'port', 'username', 'password'])
+  const strictMapping = autoMapColumns(strict.columns, defs)
+  const strictRows = strict.rows.map((row) => Object.fromEntries(Object.entries(strictMapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
+  await ok('any unique selected identifier can link photos; conflicts still remain unattached', () => {
+    const strictBundle = bundleForRow(strict, strictRows[0])
+    assert.ok(strictBundle.logo?.path?.includes('192.168.1.101_80_admin_01.png'), 'the unique IP links the primary capture even without the selected password token')
+    assert.equal(strictBundle.photos.length, 2, 'the All_images folder carries the full image set')
+    assert.ok(strictBundle.photos.every((photo) => photo.path?.includes('All_images/')))
+    assert.ok(strictBundle.photos.some((photo) => photo.path?.includes('192.168.1.101_80_admin_12345_02.png')))
   })
 }
 
@@ -421,7 +452,63 @@ console.log('\n6d. Contradictory IP and company-field evidence is flagged, not c
   })
 }
 
-console.log('\n6e. Unreadable attachment files are reported without aborting company import')
+console.log('\n6e. Company-name folders still link images when selected credential tokens are absent')
+{
+  const csv = 'Company name,City,IP address,Username\nAcme Corp,New York,192.168.1.101,admin\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(215).split(',')[1], 'base64')], 'Acme_Corp_01.png', { type: 'image/png' }), 'All_images/Acme_Corp/Acme_Corp_01.png'),
+  ]
+  const parsed = await parseImportFiles(files, defs, undefined, ['name', 'ipAddress', 'username'])
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const record = Object.fromEntries(Object.entries(mapping).filter(([, target]) => target).map(([column, target]) => [target, parsed.rows[0][column] ?? '']))
+  await ok('unique company folder fallback attaches the image without requiring every credential in its filename', () => {
+    const bundle = bundleForRow(parsed, record, 0)
+    assert.equal(bundle.photos.length, 1)
+    assert.equal(bundle.photos[0].path, 'Dataset/All_images/Acme_Corp/Acme_Corp_01.png')
+    assert.ok(!parsed.warnings?.some((warning) => warning.includes('not matched to a company')))
+  })
+}
+
+console.log('6f. BMP images are discovered and kept as images in folder and ZIP imports')
+{
+  const csv = 'Company name,City,IP address\nAcme Corp,New York,192.168.1.101\n'
+  const bytes = new Uint8Array([0x42, 0x4d, 1, 2, 3, 4])
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const table = withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv')
+  const bmp = withPath(new File([bytes], '192.168.1.101_photo.bmp', { type: 'image/bmp' }), 'All_images/192.168.1.101_photo.bmp')
+  const folderImport = await parseImportFiles([table, bmp], defs, undefined, ['ipAddress'])
+  const folderMapping = autoMapColumns(folderImport.columns, defs)
+  const folderRecord = Object.fromEntries(Object.entries(folderMapping).filter(([, target]) => target).map(([column, target]) => [target, folderImport.rows[0][column] ?? '']))
+  const folderBundle = bundleForRow(folderImport, folderRecord, 0)
+  await ok('folder import discovers and attaches BMP by selected IP', () => {
+    assert.equal(folderBundle.photos.length, 1)
+    assert.ok(folderBundle.photos[0].src.startsWith('data:image/webp;base64,'), 'BMP is downsampled/re-encoded for lower memory use')
+  })
+
+  const archive = createZip([
+    { name: 'companies.csv', data: new TextEncoder().encode(csv) },
+    { name: 'All_images/192.168.1.101_photo.bmp', data: bytes },
+  ])
+  const zipImport = await parseImportFiles([new File([archive], 'companies.zip')], defs, undefined, ['ipAddress'])
+  const zipMapping = autoMapColumns(zipImport.columns, defs)
+  const zipRecord = Object.fromEntries(Object.entries(zipMapping).filter(([, target]) => target).map(([column, target]) => [target, zipImport.rows[0][column] ?? '']))
+  const zipBundle = bundleForRow(zipImport, zipRecord, 0)
+  await ok('ZIP import discovers BMP, transcodes it, and retains raw BMP MIME support', () => {
+    assert.equal(zipBundle.photos.length, 1)
+    assert.ok(zipBundle.photos[0].src.startsWith('data:image/webp;base64,'), 'BMP is downsampled/re-encoded for lower memory use')
+    assert.ok(entryToDataUrl({ name: 'attachment.bmp', data: bytes }).startsWith('data:image/bmp;base64,'))
+  })
+}
+
+console.log('6g. Unreadable attachment files are reported without aborting company import')
 {
   const csv = 'Company name,City,IP address\nAcme Corp,New York,192.168.1.101\n'
   const withPath = (file: File, path: string) => {
@@ -470,7 +557,7 @@ console.log('\n7. Extracted GeoCorp XLSX ZIP folders use the manifest without lo
     Object.defineProperty(file, 'webkitRelativePath', { value: `Extracted/${entry.name}` })
     return file
   })
-  const parsed = await parseImportFiles(files, defs)
+  const parsed = await parseImportFiles(files, defs, undefined, ['name'])
   const mapping = autoMapColumns(parsed.columns, defs)
   const record: Record<string, string> = {}
   for (const [column, target] of Object.entries(mapping)) if (target) record[target] = parsed.rows[0][column] ?? ''
@@ -579,7 +666,10 @@ console.log('\n10. Value coercion')
     }
     const type = SEED_FIELD_DEFS.find((f) => f.key === 'type')!
     assert.equal(resolveOptionValue(type, 'Supplier'), type.optionValues?.Supplier ?? 'Supplier')
-    assert.equal(resolveOptionValue(type, 'Custom type'), 'Custom type')
+    assert.equal(resolveImportedType(type, 'Custom type'), 'Custom type')
+    assert.equal(resolveImportedType(type, '  New imported classification  '), 'New imported classification')
+    assert.equal(resolveImportedType(type, '  '), '')
+    assert.equal(resolveImportedType(undefined, 'Imported without a field definition'), 'Imported without a field definition')
   })
   await ok('Arabic option labels resolve to the stored option', () => {
     const asset = SEED_FIELD_DEFS.find((f) => f.key === 'asset_class')!

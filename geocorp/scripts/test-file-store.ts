@@ -113,6 +113,7 @@ async function main() {
   const orphan = await uploadInline(picture('queued-offline-edit'))
   const v = await (await realFetch(base + '/api/verify?repair=1', { method: 'POST', headers: { 'x-geocorp-session': setup.session.id } })).json() as any
   ok('database ok, every referenced file present', v.database === 'ok' && v.files.missing.length === 0 && v.files.referenced === 4, JSON.stringify(v.files))
+  ok('database repair made a verified server-side safety copy', v.databaseRepair === 'completed' && typeof v.maintenanceBackup === 'string' && fs.existsSync(path.join(root, 'data', 'maintenance', v.maintenanceBackup)))
   ok('a fresh unreferenced upload survives "repair"', listFileIds(root).includes(orphan!.split('/').pop()!))
 
   server.close()

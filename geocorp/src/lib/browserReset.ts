@@ -18,6 +18,7 @@
  *   - Settings → "Clear this browser's data" wipes everything on demand.
  */
 import { PROFILE_KEYS } from './profileFile'
+import { sessionHeaders } from './auth'
 import { clearQueue } from './recordSync'
 
 export const INSTANCE_KEY = 'geocorp.server.instance.v1'
@@ -56,7 +57,7 @@ export async function fetchServerInstance(timeoutMs = 2500): Promise<ServerInsta
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null
   try {
-    const res = await fetch('/api/instance', { headers: { accept: 'application/json' }, cache: 'no-store', signal: ctrl?.signal })
+    const res = await fetch('/api/instance', { headers: { accept: 'application/json', ...sessionHeaders() }, cache: 'no-store', signal: ctrl?.signal })
     if (!res.ok || !(res.headers.get('content-type') ?? '').includes('json')) return null
     const body = (await res.json()) as { ok?: boolean; id?: unknown }
     return body.ok && typeof body.id === 'string' && body.id ? { id: body.id } : null

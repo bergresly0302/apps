@@ -207,12 +207,12 @@ async function main() {
   queueWhole(bulk)
   failOnSyncPost = syncPostCount + 2
   out = await push()
-  ok('the first batch is database-confirmed before the simulated second-batch failure', !out.ok && out.sent === 50 && out.results?.length === 50 && pendingCount() === 55)
-  ok('confirmed first-batch data remains on the server', (await serverRecord('bulk-0'))?.data.name === 'Bulk Company 0' && (await serverRecord('bulk-49'))?.data.name === 'Bulk Company 49')
-  ok('unconfirmed next batch stays queued', !(await serverRecord('bulk-50')) && Boolean(dirtyEntry('bulk-50')))
+  ok('the first batch is database-confirmed before the simulated second-batch failure', !out.ok && out.sent === 100 && out.results?.length === 100 && pendingCount() === 5)
+  ok('confirmed first-batch data remains on the server', (await serverRecord('bulk-0'))?.data.name === 'Bulk Company 0' && (await serverRecord('bulk-99'))?.data.name === 'Bulk Company 99')
+  ok('unconfirmed records remain queued safely for retry', !(await serverRecord('bulk-100')) && Boolean(dirtyEntry('bulk-100')))
   failOnSyncPost = null
   out = await push()
-  ok('retry sends remaining records and empties the queue in two smaller requests', out.ok && out.sent === 55 && pendingCount() === 0)
+  ok('retry sends only the unconfirmed records and empties the queue', out.ok && out.sent === 5 && pendingCount() === 0)
   ok('last bulk record is persisted', (await serverRecord('bulk-104'))?.data.name === 'Bulk Company 104')
 
   await new Promise<void>((r) => server.close(() => r()))

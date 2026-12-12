@@ -18,6 +18,7 @@
  * Without a server (static hosting, offline) everything keeps working from
  * the browser copy alone.
  */
+import { sessionHeaders } from './auth'
 
 export type SharedCollection = 'overlays' | 'basemaps'
 
@@ -56,7 +57,7 @@ const base = (collection: SharedCollection) => `/api/shared/${collection}`
 /** Metadata list from the server, or null when there is no reachable server. */
 export const listServer = async (collection: SharedCollection): Promise<Record<string, unknown>[] | null> => {
   try {
-    const res = await fetch(base(collection), { headers: { accept: 'application/json' }, cache: 'no-store' })
+    const res = await fetch(base(collection), { headers: { accept: 'application/json', ...sessionHeaders() }, cache: 'no-store' })
     if (!res.ok) return null
     const ctype = res.headers.get('content-type') ?? ''
     if (!ctype.includes('json')) return null /* static host answered with index.html */
@@ -72,7 +73,7 @@ export const uploadRecord = async <T extends SharedRecord>(collection: SharedCol
   const { shared: _s, ...full } = record
   const data = await fetch(`${base(collection)}/${encodeURIComponent(record.id)}/data`, {
     method: 'PUT',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...sessionHeaders() },
     body: JSON.stringify(full),
   })
   if (!data.ok) {
@@ -82,7 +83,7 @@ export const uploadRecord = async <T extends SharedRecord>(collection: SharedCol
   const { text: _t, ...meta } = full
   const res = await fetch(`${base(collection)}/${encodeURIComponent(record.id)}`, {
     method: 'PUT',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...sessionHeaders() },
     body: JSON.stringify(meta),
   })
   if (!res.ok) {
@@ -94,7 +95,7 @@ export const uploadRecord = async <T extends SharedRecord>(collection: SharedCol
 export const patchRecord = async (collection: SharedCollection, id: string, patch: Record<string, unknown>): Promise<void> => {
   const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}`, {
     method: 'PATCH',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...sessionHeaders() },
     body: JSON.stringify(patch),
   }).catch(() => null)
   if (res?.ok) return
@@ -103,14 +104,14 @@ export const patchRecord = async (collection: SharedCollection, id: string, patc
 
 /** Delete on the server and fail visibly if the SQLite-backed service did not commit it. */
 export const deleteRecord = async (collection: SharedCollection, id: string): Promise<void> => {
-  const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null)
+  const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}`, { method: 'DELETE', headers: sessionHeaders() }).catch(() => null)
   if (res?.ok) return
   throw new Error(`Could not delete ${collection} item: the GeoCorp server did not confirm the change.`)
 }
 
 const fetchRecord = async <T extends SharedRecord>(collection: SharedCollection, id: string): Promise<T | null> => {
   try {
-    const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}/data`, { cache: 'no-store' })
+    const res = await fetch(`${base(collection)}/${encodeURIComponent(id)}/data`, { headers: { accept: 'application/json', ...sessionHeaders() }, cache: 'no-store' })
     if (!res.ok) return null
     return (await res.json()) as T
   } catch {
@@ -139,7 +140,7 @@ export function reconcile<T extends SharedRecord>(collection: SharedCollection, 
     const stillPending: Pending[] = pendingAll.filter((p) => p.collection !== collection)
     for (const p of pending) {
       try {
-        const res = await fetch(`${base(collection)}/${encodeURIComponent(p.id)}`, { method: 'DELETE' })
+        const res = await fetch(`${base(collection)}/${encodeURIComponent(p.id)}`, { method: 'DELETE', headers: sessionHeaders() })
         if (!res.ok) stillPending.push(p)
       } catch { stillPending.push(p) }
     }

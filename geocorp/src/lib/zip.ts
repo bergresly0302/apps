@@ -173,6 +173,7 @@ export function entryToDataUrl(entry: ZipEntry): string {
   const base64 = base64Of(entry.data)
   const lower = entry.name.toLowerCase()
   const mime = lower.endsWith('.png') ? 'image/png'
+    : lower.endsWith('.bmp') ? 'image/bmp'
     : lower.endsWith('.webp') ? 'image/webp'
     : lower.endsWith('.gif') ? 'image/gif'
     : lower.endsWith('.svg') ? 'image/svg+xml'

@@ -40,14 +40,21 @@ export type UploadResult = { url: string } | { error: 'offline' | 'session' | 'f
 /** Upload bytes to the server file store. Never throws. */
 export async function uploadFile(blob: Blob): Promise<UploadResult> {
   let res: Response
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timeout = controller ? setTimeout(() => controller.abort(), Math.min(120_000, 15_000 + Math.ceil(blob.size / (1024 * 1024)) * 1_000)) : null
   try {
     res = await fetch('/api/files', {
       method: 'PUT',
+      credentials: 'same-origin',
+      signal: controller?.signal,
       headers: { 'x-file-type': blob.type || 'application/octet-stream', 'content-type': 'application/octet-stream', ...sessionHeaders() },
       body: blob,
+      cache: 'no-store',
     })
   } catch {
     return { error: 'offline' }
+  } finally {
+    if (timeout !== null) clearTimeout(timeout)
   }
   if (!(res.headers.get('content-type') ?? '').includes('json')) return { error: 'offline' } /* static hosting */
   const body = (await res.json().catch(() => ({}))) as { ok?: boolean; url?: string }
@@ -108,19 +115,21 @@ export function replaceInline<T>(value: T, map: Map<string, string>, depth = 0):
 }
 
 /**
- * Upload every inline file found in `values`. Returns data URL → server URL
- * for the ones that made it (the rest stay inline and are retried later).
+ * Upload inline files with a small bounded fan-out so importing a gallery is
+ * not serialized into dozens of slow round-trips. Failed uploads remain local;
+ * callers decide whether to sync metadata or surface an offline warning.
  */
-export async function offloadInline(values: unknown[], limit = 40): Promise<Map<string, string>> {
+export async function offloadInline(values: unknown[], limit = 2_000): Promise<Map<string, string>> {
   const inline = new Set<string>()
   for (const v of values) collectInline(v, inline)
   const map = new Map<string, string>()
-  let n = 0
-  for (const src of inline) {
-    if (n++ >= limit) break
-    const url = await uploadInline(src)
-    if (!url) break /* offline / not signed in — stop and retry later */
-    map.set(src, url)
+  const sources = [...inline].slice(0, Math.max(0, limit))
+  const concurrency = 4
+  for (let start = 0; start < sources.length; start += concurrency) {
+    const results = await Promise.all(sources.slice(start, start + concurrency).map(async (src) => [src, await uploadInline(src)] as const))
+    for (const [src, url] of results) if (url) map.set(src, url)
+    /* When the server is down, stop creating more failed requests. */
+    if (results.every(([, url]) => !url)) break
   }
   return map
 }

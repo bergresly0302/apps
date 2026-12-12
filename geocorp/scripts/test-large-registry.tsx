@@ -32,8 +32,30 @@ g.ResizeObserver = RO
 w.ResizeObserver = RO
 g.IntersectionObserver = RO
 w.IntersectionObserver = RO
-g.fetch = async () => { throw new Error('offline (test)') }
-w.fetch = g.fetch
+let mockCompanies: { id: string; data: unknown; deleted: boolean; writeRev: number }[] = []
+const jsonResponse = (body: unknown) => ({
+  ok: true,
+  status: 200,
+  headers: { get: (name: string) => name.toLowerCase() === 'content-type' ? 'application/json' : null },
+  json: async () => body,
+})
+const fakeFetch = async (input: RequestInfo | URL) => {
+  const url = new URL(String(input), 'http://localhost')
+  if (url.pathname === '/api/instance') return jsonResponse({ ok: true, id: 'large-registry-test' })
+  if (url.pathname === '/api/sync') {
+    const since = Number(url.searchParams.get('since') ?? 0)
+    const through = Number(url.searchParams.get('through') ?? mockCompanies.length)
+    const after = url.searchParams.get('after') ?? ''
+    const limit = Number(url.searchParams.get('limit') ?? 100)
+    const eligible = mockCompanies.filter((row) => row.writeRev > since && row.writeRev <= through && row.id > after)
+    const companies = eligible.slice(0, limit)
+    const hasMore = eligible.length > companies.length
+    return jsonResponse({ ok: true, rev: through, companies, meta: [], conflicts: [], hasMore, ...(hasMore ? { nextAfter: companies.at(-1)?.id } : {}) })
+  }
+  return { ...jsonResponse({ ok: false }), ok: false, status: 404 }
+}
+g.fetch = fakeFetch
+w.fetch = fakeFetch
 w.scrollTo = () => {}
 ;(w.HTMLElement as { prototype: Record<string, unknown> }).prototype.scrollIntoView = () => {}
 ;(w.HTMLCanvasElement as { prototype: Record<string, unknown> }).prototype.getContext = () => null
@@ -47,8 +69,7 @@ const admin = { id: 'acc-test-admin', name: 'Test Admin', email: 'admin@example.
 localStorage.setItem('geocorp.accounts.v2', JSON.stringify([admin]))
 startSession(admin)
 
-const { companies: seedCompanies, seedForm } = await import('../src/lib/seed')
-const { PROFILE_KEYS } = await import('../src/lib/profileFile')
+const { companies: seedCompanies } = await import('../src/lib/seed')
 const N = 5000
 const big = Array.from({ length: N }, (_, i) => {
   const base = seedCompanies[i % seedCompanies.length]
@@ -58,10 +79,10 @@ const big = Array.from({ length: N }, (_, i) => {
     customFields: i === 1776 ? { ...base.customFields, searchable_marker: 'needle-custom-field-42' } : base.customFields,
   }
 })
-const json = JSON.stringify({ companies: big, form: seedForm })
-/* 5,000 records exceed a real browser's localStorage; jsdom's is roomier — the
-   store reads it the same way either way (readCached). */
-localStorage.setItem(PROFILE_KEYS.records, json)
+/* The registry is served in bounded API pages; it is not seeded in browser
+   localStorage. The test still exercises the full rendered data set. */
+mockCompanies = [...big].sort((a, b) => a.id.localeCompare(b.id)).map((data, index) => ({ id: data.id, data, deleted: false, writeRev: index + 1 }))
+/* The form remains runtime metadata; company rows come only from the server mock. */
 
 const { App } = await import('../src/App')
 const { StoreProvider } = await import('../src/lib/store')
@@ -87,7 +108,7 @@ await act(async () => {
   )
 })
 /* Pages are lazy chunks: wait until the table is on screen. */
-for (let i = 0; i < 300 && !container.querySelector('tbody > tr[data-row]'); i++) await settle(25, 1)
+for (let i = 0; i < 300 && !container.textContent?.includes('Page 1 of 167'); i++) await settle(25, 1)
 await settle()
 const openMs = performance.now() - t0
 
@@ -95,6 +116,7 @@ const rows = () => container.querySelectorAll('tbody > tr[data-row]').length
 /* 1 ---------------------------------------------------------------------- */
 const pageText = container.textContent ?? ''
 check('Companies page opens with 5,000 companies', rows() === 30, `${Math.round(openMs)} ms; 30 records on page 1`)
+check('company records are not persisted in browser storage', localStorage.getItem('geocorp.records.v1') === null)
 check('the result count shows all 5,000', /5[,.\u202f\u00a0]?000/.test(pageText))
 check('pagination limits the first page to 30 companies', pageText.includes('Page 1 of 167'))
 
@@ -137,8 +159,10 @@ if (search) {
 } else check('company search field found', false)
 
 await act(async () => { root.unmount() })
-/* With no saved preference, the registry opens in the requested table layout. */
+/* With no saved preference, the registry opens in the specified default table layout. */
 localStorage.removeItem('geocorp.companies.view.v1')
+localStorage.removeItem('geocorp.sync.reconciled.v2')
+localStorage.removeItem('geocorp.sync.rev.v1')
 const defaultContainer = document.createElement('div')
 document.body.appendChild(defaultContainer)
 const defaultRoot = createRoot(defaultContainer)
@@ -149,9 +173,9 @@ await act(async () => {
     </MemoryRouter>,
   )
 })
-await settle(80, 8)
+for (let i = 0; i < 300 && !defaultContainer.textContent?.includes('Page 1 of 167'); i++) await settle(25, 2)
 const defaultTableRows = defaultContainer.querySelectorAll('tbody > tr[data-row]').length
-check('table is the default Companies layout and stays paginated', defaultTableRows === 30 && defaultContainer.textContent?.includes('Page 1 of 167') === true)
+check('table is the default Companies layout and stays paginated', defaultTableRows === 30 && defaultContainer.textContent?.includes('Page 1 of 167') === true, `rows=${defaultTableRows}; ${(defaultContainer.textContent ?? '').match(/Page \d+ of \d+/)?.[0] ?? 'no page label'}`)
 await act(async () => { defaultRoot.unmount() })
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1) }
 console.log('\nPASS large registry (5,000 companies)')

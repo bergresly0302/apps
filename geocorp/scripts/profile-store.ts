@@ -255,7 +255,7 @@ function migrateFromJson(root: string, db: DatabaseSync): void {
 
 /* ------------------------------ public API ------------------------------- */
 
-export function readProfile(root: string): ProfileRead {
+export function readProfile(root: string, includeCompanies = true): ProfileRead {
   try {
     const db = openDb(root)
     const savedRow = db.prepare('SELECT value FROM meta WHERE key = ?').get(SAVED_AT_KEY) as MetaRow | undefined
@@ -279,12 +279,20 @@ export function readProfile(root: string): ProfileRead {
         }
       } catch { /* skip an unreadable meta value rather than failing the boot */ }
     }
-    const companyRows = db.prepare('SELECT data FROM companies WHERE deleted = 0 ORDER BY id').all() as { data: string }[]
-    const companies: unknown[] = []
-    for (const row of companyRows) {
-      try { companies.push(redactCompany(db, JSON.parse(row.data))) } catch { /* skip corrupt row */ }
+    const companyRows = includeCompanies
+      ? db.prepare('SELECT data FROM companies WHERE deleted = 0 ORDER BY id').all() as { data: string }[]
+      : []
+    if (includeCompanies) {
+      const companies: unknown[] = []
+      for (const row of companyRows) {
+        try { companies.push(redactCompany(db, JSON.parse(row.data))) } catch { /* skip corrupt row */ }
+      }
+      data[RECORDS_KEY] = { ...recordsRest, companies }
+    } else if (Object.keys(recordsRest).length) {
+      /* The browser only needs small profile metadata here. Record data is
+         fetched from the sync API and is never copied into browser storage. */
+      data[RECORDS_KEY] = recordsRest
     }
-    data[RECORDS_KEY] = { ...recordsRest, companies }
 
     const savedAt = savedRow ? (JSON.parse(savedRow.value) as string) : new Date(0).toISOString()
     /* This value is informational only. Avoid serializing the complete profile
@@ -363,14 +371,18 @@ type SyncPushBody = {
   meta?: unknown
 }
 
-function handleSyncGet(root: string, sinceRaw: string): unknown {
+function handleSyncGet(root: string, params: URLSearchParams): unknown {
   const db = openDb(root)
-  const since = Number.parseInt(sinceRaw || '0', 10) || 0
-  const rev = serverRev(db)
-  const companyRows = db.prepare('SELECT id, data, updated_at, deleted, write_rev FROM companies WHERE write_rev > ? ORDER BY id')
-    .all(since) as CompanyRow[]
-  const metaRows = db.prepare('SELECT key, value, updated_at, write_rev FROM meta WHERE write_rev > ? AND key NOT LIKE ? ORDER BY key')
-    .all(since, '.%') as MetaRow[]
+  const since = Number.parseInt(params.get('since') ?? '0', 10) || 0
+  const currentRev = serverRev(db)
+  const throughRaw = params.get('through')
+  const throughValue = throughRaw === null ? currentRev : Number.parseInt(throughRaw, 10)
+  const through = Number.isFinite(throughValue) ? Math.min(currentRev, Math.max(0, throughValue)) : currentRev
+  const after = params.get('after') ?? ''
+  const limitValue = Number.parseInt(params.get('limit') ?? '100', 10) || 100
+  const limit = Math.min(250, Math.max(1, limitValue))
+  const companyRows = db.prepare('SELECT id, data, updated_at, deleted, write_rev FROM companies WHERE write_rev > ? AND write_rev <= ? AND id > ? ORDER BY id LIMIT ?')
+    .all(since, through, after, limit) as CompanyRow[]
   const companies = companyRows.map((row) => {
     let data: unknown = null
     try { data = redactCompany(db, JSON.parse(row.data)) } catch { /* skip below */ }
@@ -382,12 +394,22 @@ function handleSyncGet(root: string, sinceRaw: string): unknown {
       writeRev: row.write_rev,
     }
   }).filter((c): c is NonNullable<typeof c> => c !== null)
+  const nextAfter = companyRows.at(-1)?.id ?? after
+  const hasMore = Boolean(db.prepare('SELECT 1 AS found FROM companies WHERE write_rev > ? AND write_rev <= ? AND id > ? LIMIT 1')
+    .get(since, through, nextAfter))
+  const firstPage = !after
+  const metaRows = firstPage
+    ? db.prepare('SELECT key, value, updated_at, write_rev FROM meta WHERE write_rev > ? AND key NOT LIKE ? ORDER BY key').all(since, '.%') as MetaRow[]
+    : []
   const meta = metaRows.map((row) => {
     let value: unknown = null
     try { value = JSON.parse(row.value) } catch { /* skip below */ }
     return value === null ? null : { key: row.key, value, updatedAt: row.updated_at, writeRev: row.write_rev }
   }).filter((m): m is NonNullable<typeof m> => m !== null)
-  return { ok: true, rev, companies, meta, conflicts: conflictsSince(db, since) }
+  return {
+    ok: true, rev: through, companies, meta, conflicts: firstPage ? conflictsSince(db, since) : [],
+    hasMore, ...(hasMore ? { nextAfter } : {}),
+  }
 }
 
 function handleSyncPush(db: DatabaseSync, body: SyncPushBody): unknown {
@@ -877,7 +899,8 @@ export function profileMiddleware(root: string) {
 
     if (urlPath === '/api/profile') {
       if (req.method === 'GET') {
-        const profile = readProfile(root)
+        const summaryOnly = new URLSearchParams(query).get('summary') === '1'
+        const profile = readProfile(root, !summaryOnly)
         sendJson(res, 200, { ok: true, profile: profile.exists ? profile : null })
         return
       }
@@ -908,7 +931,7 @@ export function profileMiddleware(root: string) {
     /* /api/sync */
     if (req.method === 'GET') {
       const params = new URLSearchParams(query)
-      sendJson(res, 200, handleSyncGet(root, params.get('since') ?? '0'))
+      sendJson(res, 200, handleSyncGet(root, params))
       return
     }
     if (req.method === 'POST') {
