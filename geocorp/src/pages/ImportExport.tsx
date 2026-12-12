@@ -34,7 +34,8 @@ import { AttachmentMatchConfig } from '../components/AttachmentMatchConfig'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
 import { resolveImportType, resolveImportStatus, resolveImportImportance, DEFAULT_TYPE_OPTIONS } from '../lib/taxonomy'
-import { matchFileToCompany } from '../lib/importAttachmentResolver'
+import { matchFileToCompany, DEFAULT_MATCH_CONFIG } from '../lib/importAttachmentResolver'
+import type { AttachedFile } from '../lib/types'
 import { statusChoices, selectOptionsFor } from '../lib/customFields'
 
 type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
@@ -221,7 +222,7 @@ export function ImportExport() {
           }
         }
       } catch { /* invalid storage */ }
-      return import('../lib/importAttachmentResolver').DEFAULT_MATCH_CONFIG
+      return DEFAULT_MATCH_CONFIG
     },
   )
   useEffect(() => {
@@ -783,9 +784,7 @@ export function ImportExport() {
               config={matchConfig}
               onChange={setMatchConfig}
               customFields={fieldDefs.filter((d) => d.target === 'custom')}
-              onReset={() => setMatchConfig(
-                import('../lib/importAttachmentResolver').DEFAULT_MATCH_CONFIG
-              )}
+              onReset={() => setMatchConfig(DEFAULT_MATCH_CONFIG)}
             />
 
             {stage !== 'idle' && source && (
