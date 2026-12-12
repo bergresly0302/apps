@@ -34,6 +34,7 @@ import { AttachmentMatchConfig } from '../components/AttachmentMatchConfig'
 import { translate, LANGS, currentLang, type Lang } from '../lib/i18n'
 import { statuses as seedStatuses, categories as seedCategories } from '../lib/seed'
 import { resolveImportType, resolveImportStatus, resolveImportImportance, DEFAULT_TYPE_OPTIONS } from '../lib/taxonomy'
+import { matchFileToCompany } from '../lib/importAttachmentResolver'
 import { statusChoices, selectOptionsFor } from '../lib/customFields'
 
 type Stage = 'idle' | 'mapping' | 'validating' | 'review' | 'done'
@@ -481,6 +482,24 @@ export function ImportExport() {
       let photos = bundle.photos
       const logoFromArchive = bundle.logo
       const documents = bundle.documents.map((d) => ({ ...d, kind: 'document' as const }))
+
+      /* Match any additional files using the configured attachment matching criteria */
+      if (photos.length === 0 && source?.files) {
+        for (const [path, fileData] of Object.entries(source.files)) {
+          const companyId = matchFileToCompany(path, companies, matchConfig)
+          if (companyId) {
+            const matchedPhoto: AttachedFile = {
+              id: `matched-${companyId}-${path}`,
+              name: path.split('/').pop() ?? 'photo.jpg',
+              src: fileData.src,
+              kind: 'photo',
+              caption: fileData.name,
+            }
+            photos = [matchedPhoto]
+            break // Only match one photo per record
+          }
+        }
+      }
       for (const [key, list] of Object.entries(bundle.fields)) {
         const def = fieldDefs.find((d) => d.target === 'custom' && d.key === key)
         if (def?.private || !list.length) continue
