@@ -554,8 +554,8 @@ export const requestPersistentStorage = async (): Promise<boolean> => {
   }
 }
 
-/** Target allocation for large offline maps (500 GB). */
-export const ALLOCATE_TARGET_GB = 500
+/** Desired browser storage target for large offline maps (the browser controls the actual quota). */
+export const ALLOCATE_TARGET_GB = 100
 const GB = 1024 * 1024 * 1024
 
 export interface AllocateResult {
@@ -572,19 +572,12 @@ export interface AllocateResult {
 }
 
 /**
- * Allocate storage space within the browser for large offline maps.
- *
- * The browser caps ephemeral storage aggressively; requesting persistent
- * storage via the Storage API is the standard mechanism for granting an
- * origin a larger, reserved quota. This targets a 500 GB allocation: it
- * requests persistent storage, then reports the quota/headroom the browser
- * actually granted, so the user can see what was reserved before adding a
- * large map. The map is then stored in this browser storage (IndexedDB) —
- * no file picker, no device-file access, nothing stored outside the browser.
- *
- * Returns the resulting estimate. If the browser grants less than the
- * target, the actual granted amount is reported so the user can free space
- * or proceed with what is available.
+ * Request persistent browser storage for large offline maps, using 100 GB as
+ * the desired planning target. The Storage API cannot set or reserve a quota:
+ * the browser decides the actual amount from device capacity and policy.
+ * This requests persistence and reports the resulting estimate; it does not
+ * allocate RAM or guarantee 100 GB. Maps are still stored in browser storage
+ * (IndexedDB), unless the user chooses the device-disk option.
  */
 export const allocateStorage = async (targetGB: number = ALLOCATE_TARGET_GB): Promise<AllocateResult> => {
   const target = Math.max(0, Math.floor(targetGB)) * GB

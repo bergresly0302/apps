@@ -18,6 +18,22 @@ const store = new Map<string, string>()
   setItem: (k: string, v: string) => void store.set(k, String(v)),
   removeItem: (k: string) => void store.delete(k),
 }
+/* Exercise the same BMP downsample/re-encode path a browser provides. */
+;(globalThis as Record<string, unknown>).createImageBitmap = async () => ({ width: 2, height: 2, close() {} })
+;(globalThis as Record<string, unknown>).OffscreenCanvas = class {
+  constructor(public width: number, public height: number) {}
+  getContext() { return { drawImage() {} } }
+  async convertToBlob() { return new Blob(['compressed bmp'], { type: 'image/webp' }) }
+}
+;(globalThis as Record<string, unknown>).FileReader = class {
+  result: string | ArrayBuffer | null = null
+  onload: (() => void) | null = null
+  onerror: (() => void) | null = null
+  readAsDataURL(blob: Blob) {
+    this.result = `data:${blob.type};base64,Y29tcHJlc3NlZA==`
+    this.onload?.()
+  }
+}
 
 const {
   buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportedType, resolveImportExisting, normKey, importStatusAlias,
@@ -474,7 +490,7 @@ console.log('6f. BMP images are discovered and kept as images in folder and ZIP 
   const folderBundle = bundleForRow(folderImport, folderRecord, 0)
   await ok('folder import discovers and attaches BMP by selected IP', () => {
     assert.equal(folderBundle.photos.length, 1)
-    assert.ok(folderBundle.photos[0].src.startsWith('data:image/bmp;base64,'))
+    assert.ok(folderBundle.photos[0].src.startsWith('data:image/webp;base64,'), 'BMP is downsampled/re-encoded for lower memory use')
   })
 
   const archive = createZip([
@@ -485,9 +501,9 @@ console.log('6f. BMP images are discovered and kept as images in folder and ZIP 
   const zipMapping = autoMapColumns(zipImport.columns, defs)
   const zipRecord = Object.fromEntries(Object.entries(zipMapping).filter(([, target]) => target).map(([column, target]) => [target, zipImport.rows[0][column] ?? '']))
   const zipBundle = bundleForRow(zipImport, zipRecord, 0)
-  await ok('ZIP import discovers BMP and assigns the correct image MIME type', () => {
+  await ok('ZIP import discovers BMP, transcodes it, and retains raw BMP MIME support', () => {
     assert.equal(zipBundle.photos.length, 1)
-    assert.ok(zipBundle.photos[0].src.startsWith('data:image/bmp;base64,'))
+    assert.ok(zipBundle.photos[0].src.startsWith('data:image/webp;base64,'), 'BMP is downsampled/re-encoded for lower memory use')
     assert.ok(entryToDataUrl({ name: 'attachment.bmp', data: bytes }).startsWith('data:image/bmp;base64,'))
   })
 }

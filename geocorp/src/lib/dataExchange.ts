@@ -801,6 +801,58 @@ const fileDataUrl = (entry: { name: string; data: Uint8Array }): string => {
   for (let i = 0; i < entry.data.length; i += 0x8000) binary += String.fromCharCode(...entry.data.subarray(i, i + 0x8000))
   return `data:${MIME[ext] ?? 'application/octet-stream'};base64,${btoa(binary)}`
 }
+
+/** BMP is usually uncompressed and can be much larger than its rendered image.
+ *  Downsample very large bitmaps and encode as WebP before keeping them in the
+ *  import preview/record, rather than retaining the raw BMP as base64. */
+const importedImageDataUrl = async (entry: { name: string; data?: Uint8Array; blob?: Blob }): Promise<string> => {
+  const fallback = async () => fileDataUrl({ name: entry.name, data: entry.data ?? new Uint8Array(await entry.blob!.arrayBuffer()) })
+  if (!/\.bmp$/i.test(entry.name) || typeof createImageBitmap !== 'function') return fallback()
+  let bitmap: ImageBitmap | null = null
+  try {
+    const blob = entry.blob ?? new Blob([entry.data as BlobPart], { type: 'image/bmp' })
+    const bmpBytes = entry.data ?? new Uint8Array(await blob.slice(0, 32).arrayBuffer())
+    const view = new DataView(bmpBytes.buffer, bmpBytes.byteOffset, bmpBytes.byteLength)
+    const width = bmpBytes.length >= 26 ? Math.abs(view.getInt32(18, true)) : 0
+    const height = bmpBytes.length >= 26 ? Math.abs(view.getInt32(22, true)) : 0
+    const scale = width > 0 && height > 0
+      ? Math.min(1, 4096 / Math.max(width, height), Math.sqrt(16_000_000 / (width * height)))
+      : 1
+    const resizeWidth = Math.max(1, Math.round(width * scale))
+    const resizeHeight = Math.max(1, Math.round(height * scale))
+    bitmap = await createImageBitmap(blob, width && height && scale < 1
+      ? { resizeWidth, resizeHeight, resizeQuality: 'high' }
+      : undefined)
+    const outWidth = Math.max(1, Math.round(bitmap.width * Math.min(1, 4096 / bitmap.width, Math.sqrt(16_000_000 / (bitmap.width * bitmap.height)))))
+    const outHeight = Math.max(1, Math.round(bitmap.height * outWidth / bitmap.width))
+    let encoded: Blob
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const canvas = new OffscreenCanvas(outWidth, outHeight)
+      const context = canvas.getContext('2d')
+      if (!context) return fallback()
+      context.drawImage(bitmap, 0, 0, outWidth, outHeight)
+      encoded = await canvas.convertToBlob({ type: 'image/webp', quality: 0.88 })
+    } else if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas')
+      canvas.width = outWidth
+      canvas.height = outHeight
+      const context = canvas.getContext('2d')
+      if (!context) return fallback()
+      context.drawImage(bitmap, 0, 0, outWidth, outHeight)
+      encoded = await new Promise<Blob>((resolve, reject) => canvas.toBlob((result) => result ? resolve(result) : reject(new Error('encode')), 'image/webp', 0.88))
+    } else return fallback()
+    const reader = new FileReader()
+    return await new Promise<string>((resolve, reject) => {
+      reader.onerror = () => reject(new Error('read'))
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : fallback())
+      reader.readAsDataURL(encoded)
+    })
+  } catch {
+    return fallback()
+  } finally {
+    bitmap?.close()
+  }
+}
 const humanSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
 
 
@@ -1149,7 +1201,7 @@ export async function parseImportFile(file: File, onProgress?: (ratio: number) =
       files[e.name] = {
         id: `imp-${e.name}`,
         name: e.name.split('/').pop() ?? e.name,
-        src: fileDataUrl(e),
+        src: isImage ? await importedImageDataUrl(e) : fileDataUrl(e),
         path: e.name,
         kind: isImage && !e.name.startsWith('documents/') ? 'photo' : 'document',
         size: humanSize(e.data.length),
@@ -1550,19 +1602,20 @@ export async function parseImportFiles(
     const uniqueRows = [...new Map(matches.map((match) => [identityKey(match), match])).values()]
     const path = tail.join('/')
     const fullPath = relative
-    let bytes: Uint8Array
+    let src: string
     try {
-      bytes = new Uint8Array(await file.arrayBuffer())
+      src = /\.bmp$/i.test(file.name) && typeof createImageBitmap === 'function'
+        ? await importedImageDataUrl({ name: file.name, blob: file })
+        : await importedImageDataUrl({ name: file.name, data: new Uint8Array(await file.arrayBuffer()) })
     } catch {
       unmatchedPaths.add(fullPath)
       warnings.push(`Could not read image file: ${fullPath}`)
       continue
     }
-    const entry = { name: file.name, data: bytes }
     const attached: AttachedFile = {
       id: `folder-${path}`,
       name: file.name,
-      src: fileDataUrl(entry),
+      src,
       kind: 'photo',
       path: relative,
       size: humanSize(file.size),
@@ -1685,7 +1738,9 @@ export async function parseImportFiles(
       const attached: AttachedFile = {
         id: `email-attachment-${normKey(path)}`,
         name: attachment.name,
-        src: fileDataUrl({ name: attachment.name, data: attachment.data }),
+        src: isImage
+          ? await importedImageDataUrl({ name: attachment.name, data: attachment.data })
+          : fileDataUrl({ name: attachment.name, data: attachment.data }),
         path,
         kind: isImage ? 'photo' : 'document',
         size: humanSize(attachment.data.length),

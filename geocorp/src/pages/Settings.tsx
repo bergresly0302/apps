@@ -10,7 +10,7 @@ import { NavigationEditor } from '../components/inspector/NavigationEditor'
 import { SectionManager } from '../components/SectionManager'
 import { VerifyDataButton } from '../components/VerifyData'
 import { flushProfile, getProfileStatus, onProfileStatus, PROFILE_KEYS } from '../lib/profileFile'
-import { requestPersistentStorage, storageInfo, deviceDiskInfo } from '../lib/rasterLayers'
+import { allocateStorage, ALLOCATE_TARGET_GB, storageInfo, deviceDiskInfo } from '../lib/rasterLayers'
 import { useDevicePrefs, setDevicePrefs } from '../lib/devicePrefs'
 import { SessionsList } from '../components/SessionsList'
 import { buildDiagnostics, testConnection, type ConnectionReport } from '../lib/diagnostics'
@@ -643,10 +643,13 @@ export function Settings() {
                           variant="ghost"
                           icon="shield"
                           onClick={() => {
-                            void requestPersistentStorage().then((granted) => {
+                            void allocateStorage(ALLOCATE_TARGET_GB).then((result) => {
                               toast(
-                                granted ? t('settings.storageProtectedToast') : t('settings.storageProtectDenied'),
-                                granted ? 'success' : 'warning',
+                                result.granted
+                                  ? t('settings.storageTargetGranted', 'Persistent browser storage was requested with a 100.0 GB target. The browser reports {quota}; it controls the actual quota, and this does not increase RAM.')
+                                      .replace('{quota}', result.quota == null ? t('settings.storageUnknown', 'unavailable') : mbSize(result.quota))
+                                  : t('settings.storageTargetDenied', 'The browser did not grant persistent storage. The browser controls its quota based on device capacity; this website cannot force 100.0 GB.'),
+                                result.granted ? 'success' : 'warning',
                               )
                               void refreshStorageInfo()
                             })
