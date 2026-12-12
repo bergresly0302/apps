@@ -461,7 +461,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
       let file = ''
       if (namingOn) {
         /* One file per photo inside the record's folder; two-digit sequence. */
-        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
+        const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
         const bytes = await readImageBytes(photo.src)
         if (!bytes) continue
         file = `${recordDir}/${base}_${String(index + 1).padStart(2, '0')}.${extension}`
@@ -471,7 +471,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
         if (!file) {
           const bytes = await readImageBytes(photo.src)
           if (!bytes) continue
-          const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
+          const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(photo.name)?.[1]?.toLowerCase() ?? 'jpg'
           file = `${folder}/library/${(written.size + 1).toString().padStart(3, '0')}.${extension}`
           entries.push({ name: file, data: bytes })
           written.set(photo.src, file)
@@ -490,7 +490,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
     if (logo) {
       const bytes = await readImageBytes(logo.src)
       if (bytes) {
-        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(logo.name)?.[1]?.toLowerCase() ?? 'png'
+        const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(logo.name)?.[1]?.toLowerCase() ?? 'png'
         let file = ''
         if (namingOn) {
           const seq = String(c.photos.length + 1).padStart(2, '0')
@@ -512,7 +512,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
     for (const [n, { key, file: f }] of fieldFiles.entries()) {
       const bytes = await readImageBytes(f.src)
       if (!bytes) continue
-      const extension = /\.(png|jpe?g|webp|gif|avif|svg)$/i.exec(f.name ?? '')?.[1]?.toLowerCase() ?? 'png'
+      const extension = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.exec(f.name ?? '')?.[1]?.toLowerCase() ?? 'png'
       let file = ''
       if (namingOn) {
         file = `${recordDir}/${base}_${slugNamePart(key) || 'field'}${n ? `_${n + 1}` : ''}.${extension}`
@@ -534,7 +534,7 @@ async function planImages(companies: Company[], folder: string, naming?: ImageNa
     if (homeSource) {
       const bytes = await readImageBytes(homeSource.src)
       if (bytes) {
-        const extension = /\.(png|jpe?g|webp|gif|avif)$/i.exec(homeSource.name)?.[1]?.toLowerCase() ?? (logo ? 'png' : 'jpg')
+        const extension = /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(homeSource.name)?.[1]?.toLowerCase() ?? (logo ? 'png' : 'jpg')
         const flatBase = base || slugNamePart(c.name) || slugNamePart(c.id)
         let path = `images/${flatBase}.${extension}`
         let n = 2
@@ -787,7 +787,7 @@ export function resolveImportExisting(
 }
 
 const MIME: Record<string, string> = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', avif: 'image/avif',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', avif: 'image/avif', bmp: 'image/bmp',
   pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', json: 'application/json',
   doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -796,7 +796,7 @@ const MIME: Record<string, string> = {
 }
 const fileDataUrl = (entry: { name: string; data: Uint8Array }): string => {
   const ext = /\.([a-z0-9]+)$/i.exec(entry.name)?.[1]?.toLowerCase() ?? ''
-  if (/^(png|jpe?g|webp|gif|svg)$/.test(ext)) return entryToDataUrl(entry as never)
+  if (/^(png|jpe?g|webp|gif|bmp|svg)$/.test(ext)) return entryToDataUrl(entry as never)
   let binary = ''
   for (let i = 0; i < entry.data.length; i += 0x8000) binary += String.fromCharCode(...entry.data.subarray(i, i + 0x8000))
   return `data:${MIME[ext] ?? 'application/octet-stream'};base64,${btoa(binary)}`
@@ -1140,7 +1140,7 @@ export async function parseImportFile(file: File, onProgress?: (ratio: number) =
     const emails: { path: string; data: Uint8Array }[] = []
     for (const e of entries.values()) {
       if (e.name.endsWith('/') || e.name.startsWith('__MACOSX') || e === dataEntry) continue
-      const isImage = /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(e.name)
+      const isImage = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(e.name)
       const isEmail = /\.(eml|mime)$/i.test(e.name)
       const isDocument = /\.(pdf|txt|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i.test(e.name)
       if (isEmail) { emails.push({ path: e.name, data: e.data }); continue }
@@ -1262,7 +1262,7 @@ export async function parseImportFiles(
     ?? candidates.find((file) => /\.(zip|kmz)$/i.test(file.name))
   if (!dataFile) throw new Error('Select a CSV/XLSX/JSON file together with its images/ and All_images/ folders, or choose a GeoCorp ZIP export.')
   const parsed = await parseImportFile(dataFile, onProgress)
-  const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name))
+  const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(file.name))
   const documentExtensions = /\.(pdf|txt|csv|json|doc|docx|xls|xlsx|ppt|pptx|zip|kml|dwg|odt|ods|odp)$/i
   const emailFiles = files.filter((file) => /\.(eml|mime)$/i.test(file.name))
   const documentFiles = files.filter((file) => {
@@ -1681,7 +1681,7 @@ export async function parseImportFiles(
     const ownerKey = identityKey(matched)
     for (const attachment of message.attachments) {
       const path = `${relative}#attachment=${encodeURIComponent(attachment.name)}`
-      const isImage = /^image\//i.test(attachment.contentType) || /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(attachment.name)
+      const isImage = /^image\//i.test(attachment.contentType) || /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(attachment.name)
       const attached: AttachedFile = {
         id: `email-attachment-${normKey(path)}`,
         name: attachment.name,

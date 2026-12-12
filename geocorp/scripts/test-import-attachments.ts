@@ -26,7 +26,7 @@ const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
 const { normalizeCompany } = await import('../src/lib/normalize')
 const { loadLanguage } = await import('../src/lib/i18n')
 const { toXlsx, parseCsvAsync, parseCsv } = await import('../src/lib/spreadsheet')
-const { readZip } = await import('../src/lib/zip')
+const { readZip, createZip, entryToDataUrl } = await import('../src/lib/zip')
 /* The app loads the Arabic dictionary before importing (parseImportFile / Import page). */
 await loadLanguage('ar')
 type Company = import('../src/lib/types').Company
@@ -458,7 +458,41 @@ console.log('\n6e. Company-name folders still link images when selected credenti
   })
 }
 
-console.log('6f. Unreadable attachment files are reported without aborting company import')
+console.log('6f. BMP images are discovered and kept as images in folder and ZIP imports')
+{
+  const csv = 'Company name,City,IP address\nAcme Corp,New York,192.168.1.101\n'
+  const bytes = new Uint8Array([0x42, 0x4d, 1, 2, 3, 4])
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const table = withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv')
+  const bmp = withPath(new File([bytes], '192.168.1.101_photo.bmp', { type: 'image/bmp' }), 'All_images/192.168.1.101_photo.bmp')
+  const folderImport = await parseImportFiles([table, bmp], defs, undefined, ['ipAddress'])
+  const folderMapping = autoMapColumns(folderImport.columns, defs)
+  const folderRecord = Object.fromEntries(Object.entries(folderMapping).filter(([, target]) => target).map(([column, target]) => [target, folderImport.rows[0][column] ?? '']))
+  const folderBundle = bundleForRow(folderImport, folderRecord, 0)
+  await ok('folder import discovers and attaches BMP by selected IP', () => {
+    assert.equal(folderBundle.photos.length, 1)
+    assert.ok(folderBundle.photos[0].src.startsWith('data:image/bmp;base64,'))
+  })
+
+  const archive = createZip([
+    { name: 'companies.csv', data: new TextEncoder().encode(csv) },
+    { name: 'All_images/192.168.1.101_photo.bmp', data: bytes },
+  ])
+  const zipImport = await parseImportFiles([new File([archive], 'companies.zip')], defs, undefined, ['ipAddress'])
+  const zipMapping = autoMapColumns(zipImport.columns, defs)
+  const zipRecord = Object.fromEntries(Object.entries(zipMapping).filter(([, target]) => target).map(([column, target]) => [target, zipImport.rows[0][column] ?? '']))
+  const zipBundle = bundleForRow(zipImport, zipRecord, 0)
+  await ok('ZIP import discovers BMP and assigns the correct image MIME type', () => {
+    assert.equal(zipBundle.photos.length, 1)
+    assert.ok(zipBundle.photos[0].src.startsWith('data:image/bmp;base64,'))
+    assert.ok(entryToDataUrl({ name: 'attachment.bmp', data: bytes }).startsWith('data:image/bmp;base64,'))
+  })
+}
+
+console.log('6g. Unreadable attachment files are reported without aborting company import')
 {
   const csv = 'Company name,City,IP address\nAcme Corp,New York,192.168.1.101\n'
   const withPath = (file: File, path: string) => {

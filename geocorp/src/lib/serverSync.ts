@@ -17,6 +17,7 @@
  */
 import type { Company } from './types'
 import type { PulledRecord, SyncConflict } from './recordSync'
+import { sessionHeaders } from './auth'
 import { advanceSyncRevAfterWrite, getSyncRev, setSyncRev } from './profileFile'
 
 async function fetchTimed(url: string, init: RequestInit = {}, timeoutMs = 20_000): Promise<Response> {
@@ -46,7 +47,7 @@ async function fetchSyncPages(since: number, timeoutMs = 30_000): Promise<SyncPa
     const params = new URLSearchParams({ since: String(since), limit: '100' })
     if (after) params.set('after', after)
     if (through !== null) params.set('through', String(through))
-    const res = await fetchTimed(`/api/sync?${params}`, { credentials: 'same-origin', headers: { accept: 'application/json' } }, timeoutMs)
+    const res = await fetchTimed(`/api/sync?${params}`, { credentials: 'same-origin', headers: { accept: 'application/json', ...sessionHeaders() } }, timeoutMs)
     if (!res.ok) return null
     const body = await res.json() as {
       ok?: boolean; rev?: number; companies?: SyncEntry[]; meta?: PullMeta[]; conflicts?: SyncConflict[]
@@ -121,7 +122,7 @@ export async function pushServerChanges(companies: Company[]): Promise<number | 
     const res = await fetchTimed('/api/sync', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
       body: JSON.stringify({
         companies: companies.map((c) => ({ id: c.id, data: c, updatedAt: c.updatedAt })),
       }),
@@ -168,7 +169,7 @@ export async function pushTombstones(): Promise<boolean> {
     const res = await fetchTimed('/api/sync', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
       body: JSON.stringify({ companies: list.map((t) => ({ id: t.id, data: { id: t.id, deleted: true, updatedAt: t.updatedAt }, updatedAt: t.updatedAt })) }),
     })
     if (!res.ok) return false

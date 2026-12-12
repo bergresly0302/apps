@@ -65,10 +65,10 @@ export class RangeUnsupportedError extends Error {
  * one-byte ranged GET; servers that ignore Range raise
  * {@link RangeUnsupportedError} so the caller can fall back.
  */
-export const openHttpRangeSource = async (url: string): Promise<ByteSource> => {
+export const openHttpRangeSource = async (url: string, headers: Record<string, string> = {}): Promise<ByteSource> => {
   let probe: Response
   try {
-    probe = await fetch(url, { headers: { Range: 'bytes=0-0' }, credentials: 'omit' })
+    probe = await fetch(url, { headers: { ...headers, Range: 'bytes=0-0' }, credentials: 'omit' })
   } catch {
     throw new Error(`Could not read ${url} (network error)`)
   }
@@ -86,7 +86,7 @@ export const openHttpRangeSource = async (url: string): Promise<ByteSource> => {
         const end = Math.min(total, offset + length) - 1
         let res: Response
         try {
-          res = await fetch(url, { headers: { Range: `bytes=${offset}-${end}` }, credentials: 'omit' })
+          res = await fetch(url, { headers: { ...headers, Range: `bytes=${offset}-${end}` }, credentials: 'omit' })
         } catch {
           throw new Error(`Could not read ${url} (network error)`)
         }
@@ -125,16 +125,16 @@ export const RANGE_FALLBACK_MAX = 256 * 1024 * 1024
  * them, otherwise a full buffer — but only for small files, so a big archive
  * on a Range-less server fails with a clear message instead of an OOM.
  */
-export const openUrlSource = async (url: string): Promise<ByteSource> => {
+export const openUrlSource = async (url: string, headers: Record<string, string> = {}): Promise<ByteSource> => {
   try {
-    return await openHttpRangeSource(url)
+    return await openHttpRangeSource(url, headers)
   } catch (error) {
     if (!(error instanceof RangeUnsupportedError)) throw error
     let blob: Blob
     if (error.response) {
       blob = await error.response.blob()
     } else {
-      const res = await fetch(url, { credentials: 'omit' })
+      const res = await fetch(url, { headers, credentials: 'omit' })
       if (!res.ok) throw new Error(`Could not read ${url} (HTTP ${res.status})`)
       blob = await res.blob()
     }

@@ -66,12 +66,9 @@ const nodeFetch = globalThis.fetch
 const routed = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
   const { signal: _signal, ...rest } = init ?? {}
-  const headers = new Headers(rest.headers)
-  try {
-    const saved = JSON.parse(localStorage.getItem('geocorp.session.v1') ?? '{}') as { token?: string }
-    if (saved.token) headers.set('x-geocorp-session', saved.token)
-  } catch { /* fresh installation */ }
-  return nodeFetch(url.startsWith('/') ? base + url : url.replace('http://localhost', base), { ...rest, headers })
+  /* Do not inject a session for the app: authenticated client calls must carry
+     their own token header or the real API returns 401 after reload. */
+  return nodeFetch(url.startsWith('/') ? base + url : url.replace('http://localhost', base), rest)
 }) as typeof fetch
 g.fetch = routed
 w.fetch = routed
@@ -240,6 +237,33 @@ if (moved) {
   check('…which serves the original bytes', fileRes.ok && Buffer.from(await fileRes.arrayBuffer()).toString().startsWith('PNG-legacy-photo-'))
 }
 
+/* Simulate a page refresh: no record cache or sync cursor is available, so the
+   new provider must authenticate and rebuild its full working set from SQLite. */
+await act(async () => { reactRoot.unmount() })
+localStorage.removeItem('geocorp.sync.rev.v1')
+localStorage.removeItem('geocorp.sync.reconciled.v2')
+let freshStore: ReturnType<typeof useStore> | null = null
+function FreshProbe() { freshStore = useStore(); return null }
+const freshRoot = createRoot(container)
+await act(async () => {
+  freshRoot.render(
+    <MemoryRouter initialEntries={['/']}>
+      <I18nProvider><ToastProvider><StoreProvider><FreshProbe /><App /></StoreProvider></ToastProvider></I18nProvider>
+    </MemoryRouter>,
+  )
+})
+const restoredAfterRefresh = await waitFor(() => {
+  const restoredTarget = freshStore?.companies.find((company) => company.id === target.id)
+  const restoredPhoto = freshStore?.companies.find((company) => company.id === photoTarget.id)
+  return Boolean(restoredTarget?.name === 'Renamed On Phone'
+    && restoredTarget.phone === '+20 2 5555 0101'
+    && restoredTarget.description === 'saved while Internet is offline'
+    && /^\/api\/files\//.test(restoredPhoto?.photos[0]?.src ?? '')
+    && freshStore!.companies.length === localCount)
+}, 8000)
+check('page refresh reloads every saved company and its edits/attachments from SQLite', restoredAfterRefresh,
+  `count=${freshStore?.companies.length ?? 0}; target=${freshStore?.companies.find((company) => company.id === target.id)?.name ?? 'missing'}`)
+
 /* Signed out from another device. */
 const token = getSession()!.token!
 await nodeFetch(base + '/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json', 'x-geocorp-session': token }, body: '{}' })
@@ -247,7 +271,7 @@ await act(async () => { window.dispatchEvent(new (w.Event as typeof Event)('focu
 const out = await waitFor(() => getSession() === null, 6000)
 check('a device signed out elsewhere is signed out here too', out && (assigned === '/login' || assigned === ''), `assigned=${assigned}`)
 
-await act(async () => { reactRoot.unmount() })
+await act(async () => { freshRoot.unmount() })
 await new Promise<void>((r) => server.close(() => r()))
 fs.rmSync(root, { recursive: true, force: true })
 if (failures) { console.log(`\nFAIL app boot: ${failures} check(s)`); process.exit(1) }

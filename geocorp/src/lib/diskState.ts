@@ -1,4 +1,5 @@
 import { replaceVolatileStorage, snapshotVolatileStorage, subscribeVolatileStorage } from './volatileStorage'
+import { sessionHeaders } from './auth'
 
 const PROFILE_KEYS = new Set([
   'geocorp.records.v1', 'geocorp.fields.v1', 'geocorp.categories.v1', 'geocorp.prefs.v1',
@@ -80,7 +81,7 @@ export async function flushDiskState(): Promise<void> {
         method: 'PUT',
         credentials: 'same-origin',
         signal: controller?.signal,
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
         body: JSON.stringify({ changes: Object.fromEntries(batch) }),
         cache: 'no-store',
       })
@@ -116,7 +117,7 @@ export function hydrateDiskState(): Promise<boolean> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
   const requestTimer = controller ? setTimeout(() => controller.abort(), 5_000) : null
   try {
-    const response = await fetch('/api/device-state', { credentials: 'same-origin', signal: controller?.signal, cache: 'no-store', headers: { accept: 'application/json' } })
+    const response = await fetch('/api/device-state', { credentials: 'same-origin', signal: controller?.signal, cache: 'no-store', headers: { accept: 'application/json', ...sessionHeaders() } })
     if (!response.ok) {
       /* A missing session is normal on the sign-in screen. Other failures
          must be visible and subsequent edits must remain queued for retry. */

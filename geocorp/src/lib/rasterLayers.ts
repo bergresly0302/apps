@@ -34,6 +34,7 @@ import {
 } from './sqliteFile'
 import { isPmtilesBytes, openPmtiles, type PmtilesArchive } from './pmtiles'
 import { RASTER_EVENT } from './events'
+import { sessionHeaders } from './auth'
 import { scheduleProfileSave, readStringPref } from './profileFile'
 
 /* ------------------------------- Types -------------------------------- */
@@ -707,7 +708,7 @@ export const getLayer = async (id: string): Promise<RasterLayer | null> =>
 
 export const removeLayer = async (id: string) => {
   if (isServerId(id)) {
-    const res = await fetch(`/api/maps/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null)
+    const res = await fetch(`/api/maps/${encodeURIComponent(id)}`, { method: 'DELETE', headers: sessionHeaders() }).catch(() => null)
     if (!res?.ok) throw new Error('The map could not be removed from the device disk — is the GeoCorp server running?')
     openedFiles.delete(id)
     pmtilesUrlOpen.delete(id)
@@ -1444,7 +1445,7 @@ let serverListCache: { at: number; layers: RasterLayer[] } | null = null
 /** Disk + map-store figures from the local server; null when there is none. */
 export const deviceDiskInfo = async (): Promise<{ total: number; free: number; mapBytes: number; mapCount: number } | null> => {
   try {
-    const res = await fetch('/api/storage', { headers: { accept: 'application/json' } })
+    const res = await fetch('/api/storage', { headers: { accept: 'application/json', ...sessionHeaders() } })
     if (!res.ok) return null
     const body = (await res.json()) as { ok?: boolean; disk?: { total: number; free: number } | null; maps?: { bytes: number; count: number } }
     if (!body.ok || !body.disk) return null
@@ -1457,7 +1458,7 @@ export const deviceDiskInfo = async (): Promise<{ total: number; free: number; m
 const listServerLayers = async (): Promise<RasterLayer[]> => {
   if (serverListCache && Date.now() - serverListCache.at < 1500) return serverListCache.layers
   try {
-    const res = await fetch('/api/maps', { headers: { accept: 'application/json' } })
+    const res = await fetch('/api/maps', { headers: { accept: 'application/json', ...sessionHeaders() } })
     if (!res.ok) return []
     const body = (await res.json()) as { ok?: boolean; maps?: Record<string, unknown>[] }
     const layers = (body.maps ?? [])
@@ -1473,7 +1474,7 @@ const listServerLayers = async (): Promise<RasterLayer[]> => {
 const serverArchiveFor = (layer: RasterLayer): Promise<OpenedArchive | null> =>
   cacheOpened(layer.id, async () => {
     try {
-      const reader = await SqliteReader.open(await openUrlSource(serverFileUrl(layer.id)))
+      const reader = await SqliteReader.open(await openUrlSource(serverFileUrl(layer.id), sessionHeaders()))
       const opened = await openTilesTable(reader)
       return {
         file: new Blob(),
@@ -1490,7 +1491,7 @@ const pmtilesUrlOpen = new Map<string, Promise<PmtilesArchive>>()
 const pmtilesForUrl = (id: string): Promise<PmtilesArchive> => {
   let p = pmtilesUrlOpen.get(id)
   if (!p) {
-    p = openUrlSource(serverFileUrl(id)).then((src) => openPmtiles(src))
+    p = openUrlSource(serverFileUrl(id), sessionHeaders()).then((src) => openPmtiles(src))
     p.catch(() => pmtilesUrlOpen.delete(id))
     pmtilesUrlOpen.set(id, p)
   }
@@ -1546,10 +1547,10 @@ export const importToDeviceDisk = async (file: File, onProgress?: ImportProgress
   const id = `${SERVER_PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
   await uploadWithProgress(serverFileUrl(id), file, (sent) => onProgress?.(sent, file.size, sent, file.size))
   const meta = { ...fields, container, scheme, tileCount, fileName: file.name, createdAt: new Date().toISOString() }
-  const res = await fetch(`/api/maps/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(meta) })
+  const res = await fetch(`/api/maps/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json', ...sessionHeaders() }, body: JSON.stringify(meta) })
   const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
   if (!res.ok || !body.ok) {
-    await fetch(`/api/maps/${id}`, { method: 'DELETE' }).catch(() => {})
+    await fetch(`/api/maps/${id}`, { method: 'DELETE', headers: sessionHeaders() }).catch(() => {})
     throw new Error(body.error ?? `The server could not save the map (HTTP ${res.status})`)
   }
   serverListCache = null
@@ -1584,6 +1585,8 @@ const uploadWithProgress = (url: string, file: File, onSent: (bytes: number) => 
     const xhr = new XMLHttpRequest()
     xhr.open('PUT', url)
     xhr.setRequestHeader('content-type', 'application/octet-stream')
+    const session = sessionHeaders()['x-geocorp-session']
+    if (session) xhr.setRequestHeader('x-geocorp-session', session)
     xhr.upload.onprogress = (e) => onSent(e.loaded)
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) { onSent(file.size); resolve(); return }

@@ -16,6 +16,7 @@
  *    storage is not treated as an alternate database.
  */
 import { PROFILE_FLUSHED_EVENT } from './events'
+import { sessionHeaders } from './auth'
 
 export const PROFILE_KEYS = {
   records: 'geocorp.records.v1',
@@ -151,8 +152,13 @@ const applyBundle = (data: Record<string, unknown>, when: string | null) => {
 const beaconFlush = () => {
   try {
     const payload = JSON.stringify({ data: bundleFromLocal(), since: getSyncRev() })
-    const ok = navigator.sendBeacon?.('/api/profile', new Blob([payload], { type: 'application/json' }))
-    if (ok) dirty = false
+    void fetch('/api/profile', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', ...sessionHeaders() },
+      body: payload,
+      keepalive: true,
+    }).then((res) => { if (res.ok) dirty = false }).catch(() => undefined)
   } catch {
     /* best effort only — the next boot's file still holds the last good save */
   }
@@ -167,7 +173,7 @@ export async function prepareProfileStorage(opts?: { apply?: boolean }): Promise
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
   const timeout = controller ? setTimeout(() => controller.abort(), 4_000) : null
   try {
-    const res = await fetch('/api/profile?summary=1', { credentials: 'same-origin', headers: { accept: 'application/json' }, signal: controller?.signal, cache: 'no-store' })
+    const res = await fetch('/api/profile?summary=1', { credentials: 'same-origin', headers: { accept: 'application/json', ...sessionHeaders() }, signal: controller?.signal, cache: 'no-store' })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const body = (await res.json()) as {
       ok?: boolean
@@ -247,7 +253,7 @@ export async function flushProfile(opts?: { force?: boolean }): Promise<void> {
         method: 'POST',
         credentials: 'same-origin',
         signal: controller?.signal,
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        headers: { 'content-type': 'application/json', accept: 'application/json', ...sessionHeaders() },
         cache: 'no-store',
         /* `since` is the revision we have seen — the server only applies
            envelope (non-company) keys when it is not stale, so a late boot
