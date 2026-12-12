@@ -24,7 +24,31 @@ export const clusterZoom = (zoom: number) => Math.round(zoom * 4) / 4
 
 export function clusterWorld(points: WorldPoint[], zoom: number, opts: { cellPx?: number; enabled?: boolean } = {}): WorldCluster[] {
   const { cellPx = 56, enabled = true } = opts
-  if (!enabled) return points.map((p) => ({ key: p.id, x: p.x, y: p.y, members: [p] }))
+  if (!enabled || zoom >= 14) {
+    /* At close zooms show individual companies, never a cluster button. Fan
+       exact-coordinate duplicates apart by a small screen-space radius so
+       each remains independently clickable. */
+    const groups = new Map<string, WorldPoint[]>()
+    for (const point of points) {
+      const key = `${point.lat.toFixed(6)},${point.lng.toFixed(6)}`
+      const group = groups.get(key)
+      if (group) group.push(point); else groups.set(key, [point])
+    }
+    const out: WorldCluster[] = []
+    const offset = 22 / 2 ** zoom
+    for (const group of groups.values()) {
+      group.forEach((point, index) => {
+        const angle = (index / group.length) * Math.PI * 2 - Math.PI / 2
+        out.push({
+          key: point.id,
+          x: point.x + (group.length > 1 ? Math.cos(angle) * offset : 0),
+          y: point.y + (group.length > 1 ? Math.sin(angle) * offset : 0),
+          members: [point],
+        })
+      })
+    }
+    return out
+  }
   const cell = cellPx / 2 ** zoom
   const grid = new Map<string, { sx: number; sy: number; members: WorldPoint[] }>()
   for (const p of points) {

@@ -141,8 +141,10 @@ export function clusterPoints(
     sy: (p.y * view.k + view.y) * scaleX,
   }))
 
-  if (view.k >= MAX_K - 0.001) {
-    // Spiderfy: fan out markers that would land on top of each other.
+  if (view.k >= 28) {
+    // At street-level zoom, always expose individual companies instead of
+    // requiring another click to drill into a cluster. Spiderfy co-located
+    // records so every company still has its own one-click target.
     const groups = new Map<string, Placed[]>()
     for (const { p } of screen) {
       /* Coordinates are numbers by the time they reach here (the store normalises
