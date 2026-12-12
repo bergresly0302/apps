@@ -2641,6 +2641,7 @@ const ar: Record<string, string> = {
   'sync.hist.conflict': 'حُفظت تعديلات متعارضة',
   'sync.hist.error': 'تعذر الإرسال',
   'sync.hist.resolved': 'تم حل التعارض',
+  'sync.toastOfflineCopyFailed': 'فشلت المزامنة وتعذر حفظ نسخة الاسترداد دون اتصال. تحقق من مساحة تخزين المتصفح ثم أعد المحاولة.',
   'sync.toastDone': 'تمت مزامنة جميع التغييرات',
   'sync.toastFailed': 'فشلت المزامنة — تبقى التغييرات على هذا الجهاز وتُعاد المحاولة تلقائيًا.',
   'sync.toastLocalOnly': 'تعمل هذه النسخة بدون خادم — يُحفظ كل شيء في هذا المتصفح.',

@@ -12,6 +12,8 @@
  *   bundle + run: see package.json "test" (test-app-boot)
  */
 import './test-dom-env'
+import 'fake-indexeddb/auto'
+;(globalThis as unknown as { indexedDB?: IDBFactory }).indexedDB = (globalThis as unknown as { window: Window }).window.indexedDB
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -264,6 +266,56 @@ const restoredAfterRefresh = await waitFor(() => {
 check('page refresh reloads every saved company and its edits/attachments from SQLite', restoredAfterRefresh,
   `count=${freshStore?.companies.length ?? 0}; target=${freshStore?.companies.find((company) => company.id === target.id)?.name ?? 'missing'}`)
 
+/* Import while the API is unreachable, refresh from IndexedDB, then reconnect
+   and prove the queued import and subsequent edit reach the authoritative DB. */
+let importedId = ''
+const importSnapshot = await import('../src/lib/offlineRecords')
+const { setDevicePrefs: setPrefsForImport } = await import('../src/lib/devicePrefs')
+setPrefsForImport({ autoSync: false })
+Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: false })
+const onlineFetch = g.fetch as typeof fetch
+const unavailableFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+  if (url.startsWith('/api/')) throw new Error('simulated server outage')
+  return onlineFetch(input, init)
+}) as typeof fetch
+g.fetch = unavailableFetch
+w.fetch = unavailableFetch
+await act(async () => { importedId = freshStore!.createCompanies([{ name: 'Offline imported registry', city: 'New York', phone: '+1 212 555 0199' }])[0].id })
+await act(async () => { freshStore!.updateCompany(importedId, { description: 'Edited while offline' }) })
+let offlineImportConfirmed = false
+await act(async () => { offlineImportConfirmed = await freshStore!.syncNow() })
+const offlineSnapshot = await importSnapshot.hydrateOfflineRecords()
+const recoveredImport = offlineSnapshot?.find((record) => record.id === importedId)
+check('offline import reports local retention only after IndexedDB confirms the snapshot', !offlineImportConfirmed && Boolean(recoveredImport), `sync=${offlineImportConfirmed}; live=${Boolean(freshStore!.companies.find((record) => record.id === importedId))}; snapshot=${offlineSnapshot?.length ?? 0}; restored=${Boolean(recoveredImport)}; idbError=${importSnapshot.getOfflineRecordsError() ?? 'none'}`)
+check('IndexedDB hydration preserves the imported record and offline edit', recoveredImport?.description === 'Edited while offline', `description=${recoveredImport?.description ?? 'missing'}`)
+
+/* A real provider remount models a page refresh while the app server is down. */
+await act(async () => { freshRoot.unmount() })
+let offlineRefreshStore: ReturnType<typeof useStore> | null = null
+function OfflineRefreshProbe() { offlineRefreshStore = useStore(); return null }
+const offlineRefreshRoot = createRoot(container)
+await act(async () => {
+  offlineRefreshRoot.render(
+    <MemoryRouter initialEntries={['/']}>
+      <I18nProvider><ToastProvider><StoreProvider><OfflineRefreshProbe /></StoreProvider></ToastProvider></I18nProvider>
+    </MemoryRouter>,
+  )
+})
+const visibleOfflineImport = await waitFor(() => offlineRefreshStore?.companies.find((record) => record.id === importedId)?.description === 'Edited while offline')
+check('a refreshed app provider restores the import and edit while offline', visibleOfflineImport)
+
+g.fetch = onlineFetch
+w.fetch = onlineFetch
+Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: true })
+await act(async () => { await offlineRefreshStore!.syncNow() })
+const importedOnServer = await waitFor(async () => {
+  const record = (await serverCompanies()).find((company) => company.id === importedId)?.data
+  return record?.name === 'Offline imported registry' && record?.description === 'Edited while offline'
+}, 8000)
+check('reconnected server sync commits the imported record and its offline edit', importedOnServer)
+setPrefsForImport({ autoSync: true })
+
 /* Signed out from another device. */
 const token = getSession()!.token!
 await nodeFetch(base + '/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json', 'x-geocorp-session': token }, body: '{}' })
@@ -271,7 +323,7 @@ await act(async () => { window.dispatchEvent(new (w.Event as typeof Event)('focu
 const out = await waitFor(() => getSession() === null, 6000)
 check('a device signed out elsewhere is signed out here too', out && (assigned === '/login' || assigned === ''), `assigned=${assigned}`)
 
-await act(async () => { freshRoot.unmount() })
+await act(async () => { offlineRefreshRoot.unmount() })
 await new Promise<void>((r) => server.close(() => r()))
 fs.rmSync(root, { recursive: true, force: true })
 if (failures) { console.log(`\nFAIL app boot: ${failures} check(s)`); process.exit(1) }

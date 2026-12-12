@@ -113,6 +113,7 @@ export async function clearWorkingSet(opts: { layers: boolean }): Promise<void> 
   }
   clearQueue() /* the in-memory send queue belonged to the old data folder */
   await deleteDb('geocorp-browser-store')
+  await deleteDb('geocorp-offline-records')
   if (opts.layers) {
     await clearStore('geocorp-raster', 'vectorLayers')
     await deleteDb('geocorp-maps')
@@ -135,7 +136,7 @@ export async function resetThisBrowser(): Promise<void> {
     for (const k of keys) localStorage.removeItem(k)
   } catch { /* private mode */ }
   try { sessionStorage.clear() } catch { /* private mode */ }
-  for (const name of ['geocorp-browser-store', 'geocorp-raster', 'geocorp-maps', 'geocorp-profile']) await deleteDb(name)
+  for (const name of ['geocorp-browser-store', 'geocorp-offline-records', 'geocorp-raster', 'geocorp-maps', 'geocorp-profile']) await deleteDb(name)
   try {
     const regs = (await navigator.serviceWorker?.getRegistrations?.()) ?? []
     await Promise.all(regs.map((r) => r.unregister()))

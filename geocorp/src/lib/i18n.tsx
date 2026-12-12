@@ -2657,6 +2657,7 @@ const en: Record<string, string> = {
   'sync.hist.conflict': 'Conflicting edits kept',
   'sync.hist.error': 'Could not send',
   'sync.hist.resolved': 'Conflict resolved',
+  'sync.toastOfflineCopyFailed': 'Sync failed and the offline recovery copy could not be saved. Check browser storage and retry.',
   'sync.toastDone': 'All changes are synchronized',
   'sync.toastFailed': 'Synchronization failed — changes stay on this device and are retried automatically.',
   'sync.toastLocalOnly': 'This copy runs without a server — everything is saved in this browser.',

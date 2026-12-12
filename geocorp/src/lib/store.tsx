@@ -97,6 +97,7 @@ import { collectInline, offloadInline, replaceInline } from './fileStore'
 import { fetchReads, markReadOnServer, pullJournal, queueJournal, type JournalEntry } from './journal'
 import { browserStoreSet } from './browserStore'
 import { DEFAULT_SECTIONS, type FormSectionDef } from './customFields'
+import { getOfflineRecords, saveOfflineRecords, flushOfflineRecords } from './offlineRecords'
 
 const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
   translate(currentLang(), key, vars, fallback)
@@ -608,12 +609,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [companies, setCompanies] = useState<Company[]>(() => {
     /* A server-backed session starts blank and hydrates from paged sync. The
        seed registry is only for an offline/browser-only demo. */
-    if (getProfileStatus().mode === 'file') return []
+    /* Prefer the live server registry when reachable. If the browser reports
+       offline, use the durable local snapshot while the server reconnects. */
+    if (getProfileStatus().mode === 'file' && navigator.onLine) return []
+    const saved = getOfflineRecords()
+    if (saved) return saved.map((company, i) => normalizeCompany(company, company?.id ?? `c-offline-${i}`))
     return seedCompanies.map((company, i) => normalizeCompany(company, company?.id ?? `c-seed-${i}`))
   })
   const [form, setForm] = useState<FormDef>(() => getProfileForm(seedForm))
   const companiesRef = useRef<Company[]>(companies)
   useEffect(() => { companiesRef.current = companies }, [companies])
+  useEffect(() => { void saveOfflineRecords(companies) }, [companies])
   const schedulePushRef = useRef<(delay?: number) => void>(() => undefined)
   const [actor, setActor] = useState<Actor>(readActor)
   const actorRef = useRef(actor)
@@ -1489,6 +1495,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (syncInFlight.current) await new Promise<void>((resolve) => syncWaiters.current.push(resolve))
       const result = await runSync()
       if (!result.ok) {
+        /* An offline result is only described as retained after IndexedDB confirms it. */
+        const localSaved = await saveOfflineRecords(companiesRef.current)
+        if (!localSaved || !(await flushOfflineRecords())) {
+          toast(tx('sync.toastOfflineCopyFailed', 'Sync failed and the offline recovery copy could not be saved. Check browser storage and retry.'), 'error')
+          return false
+        }
         toast(syncEnabled()
           ? tx('sync.toastUnreachable', 'The GeoCorp server is not reachable — changes remain on this device and are not yet synchronized.')
           : tx('sync.toastLocalOnly', 'This copy runs without a server — changes remain only in this browser.'), 'warning')

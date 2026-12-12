@@ -118,6 +118,8 @@ already saved. The whole interface is English and Arabic with full RTL layout.
 
 ## Architecture
 
+The proposed technology decisions, persistence/import requirements, SSE behavior, operational requirements, acceptance tests, and phased migration gates are documented in [`docs/ARCHITECTURE_SPEC_AND_MIGRATION_PLAN.md`](docs/ARCHITECTURE_SPEC_AND_MIGRATION_PLAN.md). This plan retains the current stack while prioritizing durable saves and recovery; PostgreSQL and framework changes remain conditional on measured needs.
+
 ```
 src/
   main.tsx                 providers: Router → Toasts → Store
@@ -126,7 +128,8 @@ src/
     types.ts               domain model (Company, FormDef, FieldType, …)
     seed.ts                40 companies with real coordinates, categories, queue, form definition
     store.tsx              context store: prefs, connectivity, records, forms, notifications
-                           (localStorage persistence, graceful fallback to memory)
+    offlineRecords.ts      IndexedDB recovery snapshot for records during offline/fallback use
+                           (server SQLite remains authoritative when available)
     format.ts              number / currency / relative-time / initials helpers
     fieldTypes.ts          field-type registry that drives the builder
     customFields.ts        field definitions + create-form engine (add / remove / reorder /

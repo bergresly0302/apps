@@ -1,9 +1,8 @@
 /**
- * The browser is a runtime view, not a data store. localStorage remains an
- * in-memory compatibility surface for synchronous legacy call sites; the
- * diskState module commits eligible values to the local GeoCorp server's
- * SQLite database. The original native storage is captured for a one-time
- * verified migration and is cleared only after the server has accepted it.
+ * localStorage is wrapped as a synchronous compatibility surface. Eligible
+ * changes are committed to the GeoCorp server's SQLite database by diskState;
+ * the original native storage is also kept as a durable offline safety copy
+ * so edits made while the server is unavailable survive a page refresh.
  */
 let installed = false
 let nativeStorage: Storage | null = null
@@ -15,6 +14,7 @@ const storage: Storage = {
   clear() {
     const keys = [...values.keys()]
     values.clear()
+    try { nativeStorage?.clear() } catch { /* storage can be disabled or quota-limited */ }
     for (const key of keys) listeners.forEach((listener) => listener(key, null))
   },
   getItem(key: string) { return values.get(String(key)) ?? null },
@@ -23,6 +23,7 @@ const storage: Storage = {
     const name = String(key)
     if (!values.has(name)) return
     values.delete(name)
+    try { nativeStorage?.removeItem(name) } catch { /* storage can be disabled */ }
     listeners.forEach((listener) => listener(name, null))
   },
   setItem(key: string, value: string) {
@@ -30,6 +31,10 @@ const storage: Storage = {
     const text = String(value)
     if (values.get(name) === text) return
     values.set(name, text)
+    /* Keep a durable browser copy as an offline safety net. The app server
+       remains authoritative when available; these bytes let fallback/offline
+       sessions survive refresh instead of disappearing with this runtime map. */
+    try { nativeStorage?.setItem(name, text) } catch { /* quota/private mode: keep runtime copy */ }
     listeners.forEach((listener) => listener(name, text))
   },
 }
