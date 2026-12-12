@@ -6,7 +6,16 @@ const PROFILE_KEYS = new Set([
   'geocorp.raster.hidden.v1', 'geocorp.raster.hiddenStreaming.v1', 'geocorp.raster.kindOverrides.v1',
   'geocorp.roles.v1', 'geocorp.organization.v1',
 ])
-const forbiddenKey = (key: string) => !key.startsWith('geocorp.') || PROFILE_KEYS.has(key) ||
+/* These cursors describe this browser's local snapshot. Replicating them to
+   server device-state can make a cleared browser believe it already loaded
+   rows it no longer has, causing boot to skip its required full reconciliation. */
+const DEVICE_LOCAL_KEYS = new Set([
+  'geocorp.sync.rev.v1',
+  'geocorp.sync.reconciled.v2',
+  'geocorp.server.instance.v1',
+  'geocorp.sync.lastAt.v1',
+])
+const forbiddenKey = (key: string) => !key.startsWith('geocorp.') || PROFILE_KEYS.has(key) || DEVICE_LOCAL_KEYS.has(key) ||
   /^geocorp\.(?:accounts|session|resets|auth)(?:\.|$)/i.test(key) ||
   /(?:^|\.)(?:pass(?:word|hash)?|credential|secret|token)(?:\.|$)/i.test(key)
 const mergeDirtyQueue = (localRaw: string, serverRaw: string): string => {

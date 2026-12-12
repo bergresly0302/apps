@@ -1356,13 +1356,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * made before this build) are queued for sending; server records and
    * deletions are merged in. Afterwards only deltas travel.
    */
+  const reconciledInThisMount = useRef(false)
   const reconcileOnce = useCallback(async () => {
     const KEY = 'geocorp.sync.reconciled.v2'
+    if (reconciledInThisMount.current) return
     const instance = await fetchServerInstance()
     if (!instance) return
-    try { if (localStorage.getItem(KEY) === instance.id) return } catch { return }
+    /* A local cursor/marker cannot prove this runtime has the corresponding
+       rows. In particular, a cleared browser can retain account-level device
+       state while its record snapshot is empty. Rebuild from SQLite once per
+       StoreProvider lifetime, then use bounded delta sync for the session. */
     const listing = await listServerRecords()
     if (!listing) return
+    reconciledInThisMount.current = true
     const known = new Set(listing.records.map((r) => r.data?.id))
     applyMerged(listing.records)
     /* The bundled sample registry is only a first-run fallback. Once the

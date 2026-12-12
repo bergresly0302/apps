@@ -347,14 +347,43 @@ check('reconnected server sync commits the imported record and its edit', import
 check('reconnected profile save commits the offline category change', categorySavedToServer)
 setPrefsForImport({ autoSync: true })
 
-/* Signed out from another device. */
+/* Clearing browser caches must not clear committed server data. Model the
+   Settings reset, then sign back in and bootstrap from the server database. */
+const tokenBeforeReset = getSession()!.token!
+await act(async () => { offlineRefreshRoot.unmount() })
+const { resetThisBrowser } = await import('../src/lib/browserReset')
+await resetThisBrowser()
+const afterClear = await nodeFetch(base + '/api/sync?since=0', { headers: { 'x-geocorp-session': tokenBeforeReset } }).then((response) => response.json()) as { companies: { id: string }[] }
+check('clearing browser storage leaves server-committed companies intact', afterClear.companies.some((company) => company.id === importedId))
+const { authenticate } = await import('../src/lib/auth')
+const reauthenticated = await authenticate('ada@example.org', 'Admin#2026')
+check('user can reauthenticate after browser-cache reset', reauthenticated.ok)
+let resetStore: ReturnType<typeof useStore> | null = null
+function ResetProbe() { resetStore = useStore(); return null }
+const resetRoot = createRoot(container)
+await act(async () => {
+  resetRoot.render(
+    <MemoryRouter initialEntries={['/']}>
+      <I18nProvider><ToastProvider><StoreProvider><ResetProbe /></StoreProvider></ToastProvider></I18nProvider>
+    </MemoryRouter>,
+  )
+})
+let resetSyncResult = false
+await act(async () => { resetSyncResult = await resetStore!.syncNow() })
+const syncProbe = await nodeFetch(base + '/api/sync?since=0', { headers: { 'x-geocorp-session': getSession()?.token ?? '' } }).then((response) => response.json()) as { companies?: unknown[]; error?: string }
+const { getSyncRev } = await import('../src/lib/profileFile')
+const serverReloaded = await waitFor(() => Boolean(resetStore?.companies.some((company) => company.id === importedId)
+  && resetStore.companies.find((company) => company.id === target.id)?.phone === '+20 2 5555 0101'))
+check('fresh browser store reloads the latest committed rows from SQLite', serverReloaded, `count=${resetStore?.companies.length ?? 0}; imported=${Boolean(resetStore?.companies.find((company) => company.id === importedId))}; phone=${resetStore?.companies.find((company) => company.id === target.id)?.phone ?? 'missing'}; status=${resetStore?.syncStatus.state}/${resetStore?.syncStatus.error ?? 'no error'}; mode=${getProfileStatus().mode}; serverRows=${syncProbe.companies?.length ?? -1}; apiError=${syncProbe.error ?? 'none'}; syncResult=${resetSyncResult}; cursor=${getSyncRev()}`)
+
+/* A remote sign-out is observed through the server on focus. */
 const token = getSession()!.token!
 await nodeFetch(base + '/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json', 'x-geocorp-session': token }, body: '{}' })
 await act(async () => { window.dispatchEvent(new (w.Event as typeof Event)('focus')) })
 const out = await waitFor(() => getSession() === null, 6000)
 check('a device signed out elsewhere is signed out here too', out && (assigned === '/login' || assigned === ''), `assigned=${assigned}`)
 
-await act(async () => { offlineRefreshRoot.unmount() })
+await act(async () => { resetRoot.unmount() })
 await new Promise<void>((r) => server.close(() => r()))
 fs.rmSync(root, { recursive: true, force: true })
 if (failures) { console.log(`\nFAIL app boot: ${failures} check(s)`); process.exit(1) }
