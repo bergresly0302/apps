@@ -20,7 +20,7 @@ const store = new Map<string, string>()
 }
 
 const {
-  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportExisting, normKey, importStatusAlias,
+  buildExport, parseImportFile, parseImportFiles, autoMapColumns, bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportedType, resolveImportExisting, normKey, importStatusAlias,
 } = await import('../src/lib/dataExchange')
 const { SEED_FIELD_DEFS } = await import('../src/lib/customFields')
 const { normalizeCompany } = await import('../src/lib/normalize')
@@ -377,10 +377,10 @@ console.log('\n6b. Selected-field matching scores full identity without dropping
   const strict = await parseImportFiles(files, defs, undefined, ['ipAddress', 'port', 'username', 'password'])
   const strictMapping = autoMapColumns(strict.columns, defs)
   const strictRows = strict.rows.map((row) => Object.fromEntries(Object.entries(strictMapping).filter(([, target]) => target).map(([column, target]) => [target, row[column] ?? ''])))
-  await ok('combined attachment criteria require every selected value to match the same path', () => {
+  await ok('any unique selected identifier can link photos; conflicts still remain unattached', () => {
     const strictBundle = bundleForRow(strict, strictRows[0])
-    assert.equal(strictBundle.logo, null, 'the primary capture without the selected password token stays unattached')
-    assert.equal(strictBundle.photos.length, 2, 'the All_images folder carries all selected criteria in its path')
+    assert.ok(strictBundle.logo?.path?.includes('192.168.1.101_80_admin_01.png'), 'the unique IP links the primary capture even without the selected password token')
+    assert.equal(strictBundle.photos.length, 2, 'the All_images folder carries the full image set')
     assert.ok(strictBundle.photos.every((photo) => photo.path?.includes('All_images/')))
     assert.ok(strictBundle.photos.some((photo) => photo.path?.includes('192.168.1.101_80_admin_12345_02.png')))
   })
@@ -436,7 +436,29 @@ console.log('\n6d. Contradictory IP and company-field evidence is flagged, not c
   })
 }
 
-console.log('\n6e. Unreadable attachment files are reported without aborting company import')
+console.log('\n6e. Company-name folders still link images when selected credential tokens are absent')
+{
+  const csv = 'Company name,City,IP address,Username\nAcme Corp,New York,192.168.1.101,admin\n'
+  const withPath = (file: File, path: string) => {
+    Object.defineProperty(file, 'webkitRelativePath', { value: `Dataset/${path}` })
+    return file
+  }
+  const files = [
+    withPath(new File([csv], 'companies.csv', { type: 'text/csv' }), 'companies.csv'),
+    withPath(new File([Buffer.from(png(215).split(',')[1], 'base64')], 'Acme_Corp_01.png', { type: 'image/png' }), 'All_images/Acme_Corp/Acme_Corp_01.png'),
+  ]
+  const parsed = await parseImportFiles(files, defs, undefined, ['name', 'ipAddress', 'username'])
+  const mapping = autoMapColumns(parsed.columns, defs)
+  const record = Object.fromEntries(Object.entries(mapping).filter(([, target]) => target).map(([column, target]) => [target, parsed.rows[0][column] ?? '']))
+  await ok('unique company folder fallback attaches the image without requiring every credential in its filename', () => {
+    const bundle = bundleForRow(parsed, record, 0)
+    assert.equal(bundle.photos.length, 1)
+    assert.equal(bundle.photos[0].path, 'Dataset/All_images/Acme_Corp/Acme_Corp_01.png')
+    assert.ok(!parsed.warnings?.some((warning) => warning.includes('not matched to a company')))
+  })
+}
+
+console.log('6f. Unreadable attachment files are reported without aborting company import')
 {
   const csv = 'Company name,City,IP address\nAcme Corp,New York,192.168.1.101\n'
   const withPath = (file: File, path: string) => {
@@ -594,7 +616,10 @@ console.log('\n10. Value coercion')
     }
     const type = SEED_FIELD_DEFS.find((f) => f.key === 'type')!
     assert.equal(resolveOptionValue(type, 'Supplier'), type.optionValues?.Supplier ?? 'Supplier')
-    assert.equal(resolveOptionValue(type, 'Custom type'), 'Custom type')
+    assert.equal(resolveImportedType(type, 'Custom type'), 'Custom type')
+    assert.equal(resolveImportedType(type, '  New imported classification  '), 'New imported classification')
+    assert.equal(resolveImportedType(type, '  '), '')
+    assert.equal(resolveImportedType(undefined, 'Imported without a field definition'), 'Imported without a field definition')
   })
   await ok('Arabic option labels resolve to the stored option', () => {
     const asset = SEED_FIELD_DEFS.find((f) => f.key === 'asset_class')!

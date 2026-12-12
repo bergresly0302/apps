@@ -949,6 +949,12 @@ export function resolveOptionValue(def: CustomFieldDef, raw: string, strict = fa
   return strict ? '' : raw.trim()
 }
 
+/** Keep imported Type values even when they are not yet in the configured list. */
+export function resolveImportedType(def: CustomFieldDef | undefined, raw: string | undefined): string {
+  const value = raw?.trim() ?? ''
+  return value ? (def ? resolveOptionValue(def, value) : value) : ''
+}
+
 /** Raw imported value → what the field stores (numbers, booleans, lists, option ids). */
 export function coerceImportValue(def: CustomFieldDef, raw: unknown): unknown {
   if (raw === null || raw === undefined) return raw
@@ -1421,6 +1427,7 @@ export async function parseImportFiles(
   const rowsForPathPart = (part: string): ImportRowIdentity[] => {
     const tokens = part.split(/[\s_\/-]+/).filter(Boolean)
     const fieldHits = new Map<string, { identity: ImportRowIdentity; fields: Set<string> }>()
+    const uniqueFieldHits = new Map<string, ImportRowIdentity>()
     const addSelectedAlias = (alias: string) => {
       const owners = selectedAliasIndex.get(normKey(alias))
       if (!owners) return
@@ -1428,6 +1435,11 @@ export async function parseImportFiles(
         const entry = fieldHits.get(key) ?? { identity: match.identity, fields: new Set<string>() }
         for (const field of match.fields) entry.fields.add(field)
         fieldHits.set(key, entry)
+      }
+      /* One selected value is sufficient when it uniquely identifies a row. */
+      if (owners.size === 1) {
+        const [key, match] = [...owners.entries()][0]
+        uniqueFieldHits.set(key, match.identity)
       }
     }
 
@@ -1463,19 +1475,28 @@ export async function parseImportFiles(
       }
     }
 
-    /* The selected controls are conjunctive: every selected field that has a
-       value on this row must be evidenced in the same folder/file path. A
-       unique IP alone may not bypass a selected port or username. This avoids
-       accidental links when identifiers are reused across companies. */
-    const selectedMatches = [...fieldHits.values()].filter((entry) => {
-      const required = selectedFields.filter((field) => String(entry.identity.row[field] ?? '').trim().length > 0)
-      return required.length > 0 && required.every((field) => entry.fields.has(field))
-    }).map((entry) => entry.identity)
+    /* Any one selected value may identify the company. If different unique
+       values point to different rows, keep all candidates so the file is
+       reported as ambiguous rather than choosing the first match. Shared
+       values alone are not strong enough to auto-link an image. */
+    const selectedMatches = [...uniqueFieldHits.values()]
     if (!selectedMatches.length) {
-      /* Company ID/name fallbacks are retained only when the user has not
-         selected any field criteria. Once criteria are enabled, partial hits
-         must remain unmatched instead of silently weakening AND matching. */
-      return selectedFields.length ? [] : [...fallbackHits.values()]
+      /* A unique record ID or company/name+city path can still link an image
+         when its filename does not contain every selected credential. Accept
+         that fallback only when any partial selected-field evidence points to
+         the same row; conflicting evidence remains ambiguous and unattached. */
+      if (!selectedFields.length) return [...fallbackHits.values()]
+      const fallbackKeys = new Set(uniqueFallbackHits.keys())
+      const partialKeys = new Set(fieldHits.keys())
+      if (fallbackKeys.size === 1 && [...partialKeys].every((key) => fallbackKeys.has(key))) {
+        return [...uniqueFallbackHits.values()]
+      }
+      if (fallbackKeys.size && partialKeys.size) {
+        const candidates = new Map(uniqueFallbackHits)
+        for (const [key, entry] of fieldHits) candidates.set(key, entry.identity)
+        return [...candidates.values()]
+      }
+      return []
     }
 
     const selectedKeys = new Set(selectedMatches.map(identityKey))

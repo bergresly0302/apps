@@ -935,7 +935,7 @@ const en: Record<string, string> = {
   'io.fieldMapping': 'Field mapping',
   'io.fieldMappingDesc': 'Choose which registry field each source column fills.',
   'io.matchFieldsTitle': 'Match attachments using these fields',
-  'io.matchFieldsHint': 'All selected criteria must match the same company. Company ID, name and city are used only as fallback when no matching fields are selected. Ambiguous files are left unattached and reported.',
+  'io.matchFieldsHint': 'Any selected field can match a company. A unique company ID or name/company path can also match; conflicting or ambiguous matches are left unattached and reported.',
   'io.matchDefaults': 'to defaults',
   'io.matchFieldCount': '{n} field(s) selected',
   'io.rescanAttachments': 'Re-scan attachments',

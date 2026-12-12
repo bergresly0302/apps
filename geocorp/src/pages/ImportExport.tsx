@@ -24,7 +24,7 @@ import {
   type ExportOptions,
   EXPORT_SELECTION_KEY,
   type ParsedImport,
-  bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue,
+  bundleForRow, coerceImportValue, parseCustomFieldsCell, resolveOptionValue, resolveImportedType,
 } from '../lib/dataExchange'
 import { categoryLabel } from '../lib/categoryLabels'
 import { createSafetyBackup } from '../lib/backup'
@@ -482,14 +482,12 @@ export function ImportExport() {
       id: item.id, name: item.label, labels: statusField?.optionLabels?.[item.id],
     })))
     const importanceField = fieldDefs.find((def) => def.key === 'importance')
-    const typeField = fieldDefs.find((def) => def.key === 'type')
     for (const { index, record } of mapped) {
       if (!record.name) out.push({ row: index, field: 'name', message: nameEmpty, tone: 'warning' })
       if (!record.city) out.push({ row: index, field: 'city', message: cityEmpty, tone: 'warning' })
       if (record.categoryId?.trim() && !categoryResolver(record.categoryId)) out.push({ row: index, field: 'categoryId', message: t('io.issueUnknownCategory', 'Unrecognized category “{value}” — left empty').replace('{value}', record.categoryId), tone: 'warning' })
       if (record.statusId?.trim() && !statusResolver(record.statusId)) out.push({ row: index, field: 'statusId', message: t('io.issueUnknownStatus', 'Unrecognized status “{value}” — left empty').replace('{value}', record.statusId), tone: 'warning' })
       if (record.importance?.trim() && (!importanceField || !resolveOptionValue(importanceField, record.importance, true))) out.push({ row: index, field: 'importance', message: t('io.issueUnknownImportance', 'Unrecognized importance “{value}” — left empty').replace('{value}', record.importance), tone: 'warning' })
-      if (record.type?.trim() && (!typeField || !resolveOptionValue(typeField, record.type, true))) out.push({ row: index, field: 'type', message: t('io.issueUnknownType', 'Type “{value}” is not in your configured options — left empty').replace('{value}', record.type), tone: 'warning' })
       if (record.name && record.city) {
         const fileKey = `${record.name.trim().toLowerCase()}|${record.city.trim().toLowerCase()}`
         const first = fileSeen.get(fileKey)
@@ -656,7 +654,7 @@ export function ImportExport() {
       const importedCategory = record.categoryId?.trim() ? resolveCategory(record.categoryId) : ''
       const importedStatus = record.statusId?.trim() ? resolveStatus(record.statusId) : ''
       const importedImportance = record.importance?.trim() && importanceDef ? resolveOptionValue(importanceDef, record.importance, true) : ''
-      const importedType = record.type?.trim() && typeDef ? resolveOptionValue(typeDef, record.type, true) : ''
+      const importedType = resolveImportedType(typeDef, record.type)
       const latNum = toNumberLoose(record.lat)
       const lngNum = toNumberLoose(record.lng)
       const tags = (record.tags ?? '')
@@ -1025,7 +1023,7 @@ export function ImportExport() {
                 <div className="stack-3 p-4" style={{ borderTop: '1px solid var(--line-subtle)', background: 'var(--bg-inset)' }}>
                   <div>
                     <div className="t-sm fw-550">{t('io.matchFieldsTitle', 'Match attachments using these fields')}</div>
-                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'All selected criteria must match the same company. Company ID, name and city are fallback matches only when no fields are selected; ambiguous files are left unattached and reported.')}</p>
+                    <p className="t-xs t-subtle mt-1">{t('io.matchFieldsHint', 'Any selected field can match a company. A unique company ID or name/company path can also match; conflicting or ambiguous matches are left unattached and reported.')}</p>
                   </div>
                   <div className="row gap-2 flex-wrap">
                     {matchableTargets.map((field) => (
