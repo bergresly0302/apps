@@ -751,41 +751,11 @@
 .registry-detail__item { min-width: 0; }
 .registry-detail__item dt {
   font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase;
-  color: var(--accent); font-weight: 700; margin-bottom: 3px;
+  color: var(--fg-subtle); font-weight: 600; margin-bottom: 1px;
 }
 .registry-detail__item dd {
-  margin: 0; font-size: var(--fs-xs); color: var(--fg-strong, var(--fg)); font-weight: 600;
+  margin: 0; font-size: var(--fs-2xs); color: var(--fg);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.registry-detail__item {
-  padding: 8px 10px;
-  border: 1px solid color-mix(in oklab, var(--accent) 14%, var(--line));
-  border-radius: var(--r-sm);
-  background: color-mix(in oklab, var(--accent) 3%, var(--bg-surface));
-}
-.registry-detail__head > span { color: var(--accent); font-weight: 700; }
-/* A clear modern hierarchy for registry actions without changing their behavior. */
-.companies-page .registry-expand {
-  color: var(--accent);
-  background: color-mix(in oklab, var(--accent) 10%, var(--bg-surface));
-  border: 1px solid color-mix(in oklab, var(--accent) 24%, var(--line));
-}
-.companies-page .registry-expand:hover,
-.companies-page .registry-expand[data-open] {
-  color: var(--fg-on-accent);
-  background: var(--accent);
-  border-color: var(--accent);
-}
-.companies-page td.cell-actions > .icon-btn {
-  color: var(--accent);
-  background: color-mix(in oklab, var(--accent) 9%, var(--bg-surface));
-  border: 1px solid color-mix(in oklab, var(--accent) 22%, var(--line));
-}
-.companies-page td.cell-actions > .icon-btn:hover,
-.companies-page td.cell-actions > .icon-btn[aria-expanded="true"] {
-  color: var(--fg-on-accent);
-  background: var(--accent);
-  border-color: var(--accent);
 }
 @media (max-width: 768px) {
   .registry-detail__grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
