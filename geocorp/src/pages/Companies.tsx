@@ -1,5 +1,5 @@
 import { permissionLabel } from '../lib/permissions'
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
@@ -440,8 +440,34 @@ export function Companies() {
     </th>
   )
 
+  /* Fixed bar for the corporate section: the page actions (Import / New
+     company) and the filter toolbar stay pinned under the app header while
+     the registry scrolls. The header wraps to two rows on phones and the
+     title can re-flow, so both heights are measured live and published to
+     CSS as custom properties for the sticky offsets. */
+  const mainRef = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const main = mainRef.current
+    const header = document.querySelector<HTMLElement>('.header')
+    const head = main?.querySelector<HTMLElement>('.page-head')
+    if (!main || !header) return
+    const apply = () => {
+      main.style.setProperty('--bar-top', `${header.offsetHeight}px`)
+      if (head) main.style.setProperty('--page-head-h', `${head.offsetHeight}px`)
+    }
+    apply()
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(apply)
+      ro.observe(header)
+      if (head) ro.observe(head)
+      return () => ro.disconnect()
+    }
+    window.addEventListener('resize', apply)
+    return () => window.removeEventListener('resize', apply)
+  }, [])
+
   return (
-    <main className="page">
+    <main className="page companies-page" ref={mainRef}>
       <PageHeader
         eyebrow={t('nav.companies')}
         title={t('list.title')}
@@ -639,7 +665,7 @@ export function Companies() {
                     /* Every remaining column (password included) sorts by its title. */
                     return <SortHead key={key} field={key}>{colLabel(key)}</SortHead>
                   })}
-                  <th style={{ width: 76 }} />
+                  <th className="cell-actions" style={{ width: 76 }} />
                 </tr>
               </thead>
               <tbody ref={tableWin.containerRef}>

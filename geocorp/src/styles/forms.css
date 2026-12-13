@@ -184,6 +184,43 @@
   border-radius: 0 0 var(--r-lg) var(--r-lg);
 }
 .companies-registry-card { overflow: visible; }
+/* ------------------------- Fixed corporate bar -------------------------
+   The registry keeps its page actions (Import / New company) and the filter
+   toolbar fixed under the app header while the table scrolls. Companies.tsx
+   measures the live header and page-head heights into --bar-top and
+   --page-head-h; the fallbacks cover first paint and non-shell renders. */
+.companies-page .page-head {
+  position: sticky;
+  top: var(--bar-top, var(--shell-header));
+  z-index: var(--z-sticky);
+  background: var(--bg-app);
+  /* Was margin-bottom: the gap must be painted by the bar itself, or table
+     content shows through between the title row and the toolbar. */
+  margin-bottom: 0;
+  padding-bottom: var(--sp-6);
+}
+.companies-page .toolbar {
+  position: sticky;
+  top: calc(var(--bar-top, var(--shell-header)) + var(--page-head-h, 96px));
+  z-index: var(--z-sticky);
+  background: var(--bg-surface);
+}
+/* With many company columns displayed the row actions would scroll out of
+   reach — the expand/select buttons stay pinned to the inline end. Phones
+   stack the table into cards, where responsive.css repositions the cell. */
+@media (min-width: 769px) {
+  .table .cell-actions {
+    position: sticky;
+    inset-inline-end: 0;
+    z-index: 3;
+    background: var(--bg-surface);
+    box-shadow: 0 0 10px -4px rgb(0 0 0 / 0.28);
+  }
+  .table thead .cell-actions { z-index: 4; }
+  .table tbody tr:hover .cell-actions { background: var(--bg-hover); }
+  .table tbody tr.is-selected .cell-actions,
+  .table tbody tr[data-selected="true"] .cell-actions { background: color-mix(in oklab, var(--accent) 9%, var(--bg-surface)); }
+}
 .companies-registry-card .table-foot {
   position: sticky;
   /* Keep the fixed Customize UI control clear of the paging actions. */
