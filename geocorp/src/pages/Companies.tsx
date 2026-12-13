@@ -450,16 +450,19 @@ export function Companies() {
     const main = mainRef.current
     const header = document.querySelector<HTMLElement>('.header')
     const head = main?.querySelector<HTMLElement>('.page-head')
+    const toolbar = main?.querySelector<HTMLElement>('.toolbar')
     if (!main || !header) return
     const apply = () => {
       main.style.setProperty('--bar-top', `${header.offsetHeight}px`)
       if (head) main.style.setProperty('--page-head-h', `${head.offsetHeight}px`)
+      if (toolbar) main.style.setProperty('--toolbar-h', `${toolbar.offsetHeight}px`)
     }
     apply()
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(apply)
       ro.observe(header)
       if (head) ro.observe(head)
+      if (toolbar) ro.observe(toolbar)
       return () => ro.disconnect()
     }
     window.addEventListener('resize', apply)

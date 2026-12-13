@@ -205,6 +205,15 @@
   z-index: var(--z-sticky);
   background: var(--bg-surface);
 }
+/* Column labels stay visible beneath the two-level corporate action bar. */
+.companies-page .table thead th {
+  position: sticky;
+  top: calc(var(--bar-top, var(--shell-header)) + var(--page-head-h, 96px) + var(--toolbar-h, 64px));
+  z-index: 5;
+  background: var(--bg-surface);
+  box-shadow: 0 1px 0 var(--line);
+}
+.companies-page .table thead th.cell-actions { z-index: 6; }
 /* With many company columns displayed the row actions would scroll out of
    reach — the expand/select buttons stay pinned to the inline end. Phones
    stack the table into cards, where responsive.css repositions the cell. */
