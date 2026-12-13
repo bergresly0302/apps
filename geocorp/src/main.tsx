@@ -20,6 +20,7 @@ import '@fontsource/ibm-plex-mono/latin-400.css'
 import '@fontsource/ibm-plex-mono/latin-500.css'
 import './styles/index.css'
 import { initAccounts } from './lib/auth'
+import { hydrateOfflineRecords } from './lib/offlineRecords'
 
 function DiskSaveNotice() {
   const status = useSyncExternalStore(subscribeDiskState, getDiskStateStatus, getDiskStateStatus)
@@ -66,6 +67,8 @@ void (async () => {
   await prepareProfileStorage({ apply: mode !== 'offline' })
   await initAccounts().catch(() => undefined)
   await hydrateDiskState()
+  /* Offline browser snapshot is ready before StoreProvider initializes. */
+  await hydrateOfflineRecords()
   /* Language preference is loaded after SQLite-backed state hydration. */
   await loadLanguage(preferredLang()).catch(() => undefined)
   void import('./lib/drafts').then((m) => m.pruneDrafts()).catch(() => undefined)

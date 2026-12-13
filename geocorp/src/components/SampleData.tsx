@@ -12,7 +12,7 @@ import { createSafetyBackup } from '../lib/backup'
 export function SampleDataCard({ compact }: { compact?: boolean }) {
   const t = useT()
   const toast = useToast()
-  const { hasSampleData, deleteSampleData, reinstateCompanies, companies, can } = useStore()
+  const { hasSampleData, deleteSampleData, reinstateCompanies, companies, can, syncNow } = useStore()
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   if (!hasSampleData) return null
@@ -23,8 +23,23 @@ export function SampleDataCard({ compact }: { compact?: boolean }) {
     setConfirm(false)
     setBusy(true)
     const safety = await createSafetyBackup()
-    const removed = deleteSampleData()
+    let removed
+    try {
+      removed = await deleteSampleData()
+    } catch (error) {
+      setBusy(false)
+      toast(error instanceof Error ? error.message : t('sample.deleteFailed', 'Could not confirm sample-data removal in the server database. Nothing was removed; retry when connected.'), 'error')
+      return
+    }
+    /* Let React's central record tracker queue the delete, then require a
+       database-confirmed sync before claiming it disappeared on every device. */
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const serverSaved = await syncNow()
     setBusy(false)
+    if (!serverSaved) {
+      toast(t('sample.deletePending', '{n} sample companies are removed from this view, but server deletion is still pending. They remain queued for retry.').replace('{n}', String(removed.length)), 'warning')
+      return
+    }
     toast(
       (safety
         ? t('sample.deletedSafe', '{n} sample companies deleted. Safety backup: {name}').replace('{name}', safety)

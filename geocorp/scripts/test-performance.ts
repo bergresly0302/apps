@@ -64,6 +64,13 @@ import { clusterPoints, project, defaultView } from '../src/components/map/geo'
     console.log(`       zoom ${zoom}: ${clusters.length} clusters, ${nodes.length} on screen`)
     assert.equal(clusters.reduce((a, c) => a + c.members.length, 0), list.length, 'every marker belongs to one cluster')
   }
+  /* Close zooms reveal individual companies and spiderfy exact overlaps. */
+  const duplicates = [pts[0], { ...pts[0], id: `${pts[0].id}-duplicate` }]
+  const closeZoom = clusterWorld(duplicates, 14)
+  assert.equal(closeZoom.length, 2, 'tile map has no cluster buttons at close zoom')
+  assert.ok(closeZoom.every((node) => node.members.length === 1), 'each close-zoom marker is an individual company')
+  assert.ok(Math.hypot(closeZoom[0].x - closeZoom[1].x, closeZoom[0].y - closeZoom[1].y) > 0, 'co-located companies are fanned apart for one-click selection')
+
   /* Keys are stable while panning (DOM nodes reused). */
   const c1 = clusterWorld(pts, 6)
   const v1 = screenNodes(c1, { zoom: 6, camX: pts[0].x * 64, camY: pts[0].y * 64 }, { w: 1280, h: 800 }).map((n) => n.key)
@@ -72,6 +79,11 @@ import { clusterPoints, project, defaultView } from '../src/components/map/geo'
 
   const placed = list.map((c) => { const [x, y] = project(c.lat, c.lng); return { id: c.id, lat: c.lat, lng: c.lng, x, y } })
   report('world map · cluster 5000 per frame (world view)', time(() => { clusterPoints(placed, defaultView(), 1) }, 9), 12)
+  const duplicatesPlaced = [placed[0], { ...placed[0], id: `${placed[0].id}-duplicate` }]
+  const closeWorld = clusterPoints(duplicatesPlaced, { ...defaultView(), k: 32 }, 1)
+  assert.equal(closeWorld.length, 2, 'world map disables cluster buttons at close zoom')
+  assert.ok(closeWorld.every((node) => node.members.length === 1), 'world map shows individual companies at close zoom')
+  assert.ok(Math.hypot(closeWorld[0].x - closeWorld[1].x, closeWorld[0].y - closeWorld[1].y) > 0, 'world map fans apart co-located companies')
 }
 
 /* ---- D5: memory over a long session ---- */

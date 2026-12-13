@@ -13,7 +13,8 @@ export interface NamingState {
 
 /* Per the product spec the default naming tokens are name, city, username,
    password — the same pattern the export diagrams use. */
-const DEFAULT_STATE: NamingState = { enabled: false, fields: ['name', 'city', 'username', 'password'] }
+const DEFAULT_STATE: NamingState = { enabled: false, fields: ['ipAddress', 'port', 'username', 'password'] }
+const LEGACY_DEFAULT_FIELDS = ['name', 'city', 'username', 'password']
 
 export function readNaming(): NamingState {
   try {
@@ -22,7 +23,9 @@ export function readNaming(): NamingState {
       const parsed = JSON.parse(raw) as Partial<NamingState>
       return {
         enabled: Boolean(parsed.enabled),
-        fields: Array.isArray(parsed.fields) ? parsed.fields.filter((f) => EXPORT_FIELDS.some((d) => d.key === f)) : DEFAULT_STATE.fields,
+        fields: Array.isArray(parsed.fields)
+          ? JSON.stringify(parsed.fields) === JSON.stringify(LEGACY_DEFAULT_FIELDS) ? DEFAULT_STATE.fields : parsed.fields.filter((f) => EXPORT_FIELDS.some((d) => d.key === f))
+          : DEFAULT_STATE.fields,
       }
     }
   } catch {
@@ -55,7 +58,9 @@ const GROUPS = ['Identity', 'Classification', 'Address', 'Geolocation', 'Contact
 
 /** The live example basename built from a real record when one is provided. */
 function useExample(preview: Partial<Company> | undefined, fields: string[]): string {
-  return useMemo(() => imageNameBase(preview ?? { id: 'example', name: 'Acme Holding', city: 'Sofia', username: 'sofia' }, fields), [preview, fields])
+  return useMemo(() => imageNameBase(preview ?? {
+    id: 'example', name: 'Acme Holding', city: 'Sofia', ipAddress: '192.168.0.1', port: '443', username: 'username', password: 'password',
+  }, fields), [preview, fields])
 }
 
 /**

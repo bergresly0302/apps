@@ -203,6 +203,25 @@ export function queueWhole(companies: Company[]): number {
   return n
 }
 
+/**
+ * Reconstruct unsent records from the offline snapshot after a reload. Unlike
+ * queueWhole(), this may include ids that already exist on the server; the
+ * ordinary conflict-aware sync path decides which fields can be applied.
+ */
+export function adoptCachedPending(companies: Company[]): number {
+  const base = getSyncRev()
+  let added = 0
+  for (const company of companies) {
+    if (company.syncState !== 'pending' || dirty[company.id]) continue
+    const fields: Record<string, number> = {}
+    for (const key of Object.keys(company)) if (!LOCAL_ONLY_FIELDS.has(key)) fields[key] = stamp++
+    dirty[company.id] = { base, fields, created: true }
+    added++
+  }
+  if (added) { saveDirty(); setStatus({}) }
+  return added
+}
+
 export function deviceId(): string {
   try {
     let id = localStorage.getItem(DEVICE_KEY)

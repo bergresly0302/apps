@@ -63,12 +63,13 @@ import { mergeAudit, recordAudit, readAudit, subscribeAudit, type AuditEntry } f
 import { currentLang, translate } from './i18n'
 import { applyUiOverrides, pruneOverrides, type UiOverrides, type ElementStyleOverride } from './uiOverrides'
 import { PROFILE_KEYS, getProfileForm, getProfileStatus, markProfileOnline, scheduleProfileSave, setProfileForm } from './profileFile'
-import { listServerRecords, pullChanges, pushTombstones } from './serverSync'
+import { listServerRecords, pullChanges, pushTombstones, queueTombstones } from './serverSync'
 import { fetchServerInstance } from './browserReset'
 import { getSyncRev } from './profileFile'
 import { JOURNAL_PULL_EVENT, RASTER_EVENT, SESSION_CHECK_EVENT } from './events'
 import {
   adoptLegacyPending,
+  adoptCachedPending,
   applyServerConflicts,
   beaconQueued,
   clearQueue,
@@ -97,6 +98,8 @@ import { collectInline, offloadInline, replaceInline } from './fileStore'
 import { fetchReads, markReadOnServer, pullJournal, queueJournal, type JournalEntry } from './journal'
 import { browserStoreSet } from './browserStore'
 import { DEFAULT_SECTIONS, type FormSectionDef } from './customFields'
+import { getOfflineRecords, saveOfflineRecords, flushOfflineRecords } from './offlineRecords'
+import { flushDiskState, getDiskStateStatus, hydrateDiskState } from './diskState'
 
 const tx = (key: string, fallback: string, vars?: Record<string, string | number>) =>
   translate(currentLang(), key, vars, fallback)
@@ -393,7 +396,7 @@ interface Store {
   /** True while any shipped sample company is still in the registry. */
   hasSampleData: boolean
   /** Remove every shipped sample company (archived ones too). Returns what was removed, for Undo. */
-  deleteSampleData: () => Company[]
+  deleteSampleData: () => Promise<Company[]>
   categories: Category[]
   addCategory: (draft: { name: string; description?: string; color: string; icon: Category['icon']; labels?: Category['labels'] }) => Category
   updateCategory: (id: string, patch: Partial<Pick<Category, 'name' | 'description' | 'color' | 'icon' | 'labels'>>) => void
@@ -581,6 +584,10 @@ const readRoles = (): RoleDef[] => {
 
 /** Ids of the companies that ship with the app (sample data until real data is imported). */
 export const SAMPLE_IDS: ReadonlySet<string> = new Set(seedCompanies.map((c) => c.id))
+const SAMPLE_DISMISSED_KEY = 'geocorp.samples.dismissed.v1'
+const samplesDismissed = (): boolean => {
+  try { return localStorage.getItem(SAMPLE_DISMISSED_KEY) === '1' } catch { return false }
+}
 
 const StoreCtx = createContext<Store | null>(null)
 
@@ -608,12 +615,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [companies, setCompanies] = useState<Company[]>(() => {
     /* A server-backed session starts blank and hydrates from paged sync. The
        seed registry is only for an offline/browser-only demo. */
-    if (getProfileStatus().mode === 'file') return []
-    return seedCompanies.map((company, i) => normalizeCompany(company, company?.id ?? `c-seed-${i}`))
+    /* The server is authoritative for synced rows. Still seed unconfirmed rows
+       from IndexedDB so an acknowledged-looking browser refresh cannot drop
+       edits that failed to reach SQLite during the previous session. */
+    const saved = getOfflineRecords()
+    const recoverable = getProfileStatus().mode === 'file'
+      ? saved?.filter((company) => company.syncState === 'pending')
+      : saved
+    if (recoverable) return recoverable.filter((company) => !samplesDismissed() || !SAMPLE_IDS.has(company.id)).map((company, i) => normalizeCompany(company, company?.id ?? `c-offline-${i}`))
+    return seedCompanies.filter((company) => !samplesDismissed()).map((company, i) => normalizeCompany(company, company?.id ?? `c-seed-${i}`))
   })
   const [form, setForm] = useState<FormDef>(() => getProfileForm(seedForm))
   const companiesRef = useRef<Company[]>(companies)
   useEffect(() => { companiesRef.current = companies }, [companies])
+  useEffect(() => { void saveOfflineRecords(companies) }, [companies])
   const schedulePushRef = useRef<(delay?: number) => void>(() => undefined)
   const [actor, setActor] = useState<Actor>(readActor)
   const actorRef = useRef(actor)
@@ -730,7 +745,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!legacyAdopted.current) {
       legacyAdopted.current = true
-      if (syncEnabled()) adoptLegacyPending(companies)
+      if (syncEnabled()) {
+        adoptLegacyPending(companies)
+        adoptCachedPending(companies)
+      }
     }
     const prev = trackedRef.current
     trackedRef.current = companies
@@ -1050,6 +1068,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const reinstateCompanies = useCallback((records: Company[]) => {
     if (!records.length) return
+    if (records.some((record) => SAMPLE_IDS.has(record.id))) {
+      try { localStorage.removeItem(SAMPLE_DISMISSED_KEY) } catch { /* local state sync will retry */ }
+    }
     const now = new Date().toISOString()
     setCompanies((prev) => {
       const present = new Set(prev.map((c) => c.id))
@@ -1059,12 +1080,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const hasSampleData = useMemo(() => companies.some((c) => SAMPLE_IDS.has(c.id)), [companies])
-  const deleteSampleData = useCallback(() => {
+  const deleteSampleData = useCallback(async () => {
     const removed = companiesRef.current.filter((c) => SAMPLE_IDS.has(c.id))
-    if (removed.length) {
-      setCompanies((prev) => prev.filter((c) => !SAMPLE_IDS.has(c.id)))
-      recordAudit({ actor: actorRef.current.name, action: 'Deleted sample data', target: `${removed.length} records`, kind: 'data', tone: 'warning' })
+    if (!removed.length) return removed
+    /* Persist the account-wide opt-out before removing the bundled records.
+       A browser refresh/update or another device can then never seed them back. */
+    if (!getDiskStateStatus().ready) await hydrateDiskState()
+    if (!getDiskStateStatus().ready) throw new Error('Could not load the server database before removing sample data')
+    try { localStorage.setItem(SAMPLE_DISMISSED_KEY, '1') }
+    catch { throw new Error('Could not save the sample-data removal preference') }
+    /* Tombstone the whole bundled id set, even ids never uploaded before, so
+       other devices cannot re-seed stale bundled records after this delete. */
+    queueTombstones([...SAMPLE_IDS])
+    let disk = getDiskStateStatus()
+    for (let attempt = 0; attempt < 10 && disk.ready && (disk.pending > 0 || disk.error); attempt++) {
+      await flushDiskState()
+      disk = getDiskStateStatus()
+      if (disk.pending > 0 && !disk.error) await new Promise((resolve) => setTimeout(resolve, 25))
     }
+    if (!disk.ready || disk.pending > 0 || disk.error) {
+      throw new Error(disk.error ?? `Sample-data removal is not yet confirmed by the server database (ready=${disk.ready}, pending=${disk.pending})`)
+    }
+    setCompanies((prev) => prev.filter((c) => !SAMPLE_IDS.has(c.id)))
+    recordAudit({ actor: actorRef.current.name, action: 'Deleted sample data', target: `${removed.length} records`, kind: 'data', tone: 'warning' })
     return removed
   }, [])
 
@@ -1343,27 +1381,43 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * made before this build) are queued for sending; server records and
    * deletions are merged in. Afterwards only deltas travel.
    */
+  const reconciledInThisMount = useRef(false)
   const reconcileOnce = useCallback(async () => {
     const KEY = 'geocorp.sync.reconciled.v2'
+    if (reconciledInThisMount.current) return
     const instance = await fetchServerInstance()
     if (!instance) return
-    try { if (localStorage.getItem(KEY) === instance.id) return } catch { return }
+    /* A local cursor/marker cannot prove this runtime has the corresponding
+       rows. In particular, a cleared browser can retain account-level device
+       state while its record snapshot is empty. Rebuild from SQLite once per
+       StoreProvider lifetime, then use bounded delta sync for the session. */
     const listing = await listServerRecords()
     if (!listing) return
+    reconciledInThisMount.current = true
+    const dismissed = samplesDismissed()
+    if (dismissed) queueTombstones([...SAMPLE_IDS])
+    const liveServerSamples = dismissed
+      ? listing.records.filter((record) => !record.deleted && record.data?.id && SAMPLE_IDS.has(record.data.id))
+      : []
+    if (liveServerSamples.length) queueTombstones(liveServerSamples.map((record) => record.data!.id))
     const known = new Set(listing.records.map((r) => r.data?.id))
-    applyMerged(listing.records)
+    const serverRecords = dismissed
+      ? listing.records.filter((record) => !record.data || !SAMPLE_IDS.has(record.data.id) || record.deleted)
+      : listing.records
+    applyMerged(serverRecords)
     /* The bundled sample registry is only a first-run fallback. Once the
        server has records, remove unpersisted samples instead of re-uploading
        them into the user's database. */
-    if (listing.records.length) {
-      const serverOnly = companiesRef.current.filter((company) => known.has(company.id) || !SAMPLE_IDS.has(company.id))
+    if (listing.records.length || dismissed) {
+      const serverOnly = companiesRef.current.filter((company) =>
+        SAMPLE_IDS.has(company.id) ? !dismissed && (known.has(company.id) || listing.records.length === 0) : true)
       if (serverOnly.length !== companiesRef.current.length) {
         companiesRef.current = relabel(serverOnly)
         setCompanies(companiesRef.current)
       }
     }
     const missing = companiesRef.current.filter((company) => !known.has(company.id)
-      && (!SAMPLE_IDS.has(company.id) || listing.records.length === 0))
+      && (!SAMPLE_IDS.has(company.id) || (!dismissed && listing.records.length === 0)))
     if (missing.length) {
       queueWhole(missing)
       setCompanies((list) => relabel(list))
@@ -1468,7 +1522,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         case 'backups': window.dispatchEvent(new Event(BACKUP_EVENT)); return
         default: break
       }
-      if (msg.type !== 'records' && msg.type !== 'hello' && msg.type !== 'restored') return
+      if (msg.type !== 'records' && msg.type !== 'hello' && msg.type !== 'reset' && msg.type !== 'restored') return
       if (!readDevicePrefs().autoSync && msg.type !== 'restored') return
       if (msg.type === 'records' && typeof msg.rev === 'number' && msg.rev <= getSyncRev()) return
       window.clearTimeout(timer)
@@ -1489,6 +1543,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (syncInFlight.current) await new Promise<void>((resolve) => syncWaiters.current.push(resolve))
       const result = await runSync()
       if (!result.ok) {
+        /* An offline result is only described as retained after IndexedDB confirms it. */
+        const localSaved = await saveOfflineRecords(companiesRef.current)
+        if (!localSaved || !(await flushOfflineRecords())) {
+          toast(tx('sync.toastOfflineCopyFailed', 'Sync failed and the offline recovery copy could not be saved. Check browser storage and retry.'), 'error')
+          return false
+        }
         toast(syncEnabled()
           ? tx('sync.toastUnreachable', 'The GeoCorp server is not reachable — changes remain on this device and are not yet synchronized.')
           : tx('sync.toastLocalOnly', 'This copy runs without a server — changes remain only in this browser.'), 'warning')

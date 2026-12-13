@@ -59,7 +59,7 @@ async function main() {
     realFetch(typeof input === 'string' && input.startsWith('/') ? base + input : input, init)) as typeof fetch
 
   console.log('\n1. live events')
-  const events: { type: string; rev?: number }[] = []
+  const events: { type: string; rev?: number; cursor?: string }[] = []
   const controller = new AbortController()
   const sse = await realFetch(`${base}/api/events`, { signal: controller.signal })
   await ok('stream opens as text/event-stream', () => {
@@ -79,8 +79,10 @@ async function main() {
         while ((at = buf.indexOf('\n\n')) >= 0) {
           const frame = buf.slice(0, at)
           buf = buf.slice(at + 2)
-          const line = frame.split('\n').find((l) => l.startsWith('data: '))
-          if (line) events.push(JSON.parse(line.slice(6)))
+          const lines = frame.split('\n')
+          const line = lines.find((l) => l.startsWith('data: '))
+          const cursor = lines.find((l) => l.startsWith('id: '))?.slice(4)
+          if (line) events.push({ ...JSON.parse(line.slice(6)), ...(cursor ? { cursor } : {}) })
         }
       }
     } catch { /* aborted at the end */ }
@@ -106,6 +108,66 @@ async function main() {
   await new Promise((r) => setTimeout(r, 100))
   await ok('empty pushes do not spam the other devices', () => assert.equal(events.length, before))
 
+  console.log('  checking reconnect replay')
+  const lastCursor = events.find((event) => event.type === 'records')?.cursor
+  assert.ok(lastCursor, 'record notification has an SSE cursor')
+  controller.abort()
+  const replayPush = await realFetch(`${base}/api/sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ companies: [{ id: 'c-replayed', data: { id: 'c-replayed', name: 'Saved during disconnect', updatedAt: '2026-12-03T10:00:01.000Z' } }] }),
+  }).then((r) => r.json()) as { rev: number }
+  const resumed = await realFetch(`${base}/api/events`, { headers: { 'Last-Event-ID': lastCursor } })
+  const resumedReader = resumed.body!.getReader()
+  let resumedText = ''
+  let replayed = false
+  const replayDeadline = Date.now() + 2_000
+  while (!replayed && Date.now() < replayDeadline) {
+    const read = await Promise.race([
+      resumedReader.read(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timed out waiting for SSE replay')), Math.max(1, replayDeadline - Date.now()))),
+    ])
+    if (read.done) break
+    resumedText += new TextDecoder().decode(read.value)
+    const frames = resumedText.split('\n\n')
+    resumedText = frames.pop() ?? ''
+    replayed = frames.some((frame) => {
+      const data = frame.split('\n').find((line) => line.startsWith('data: '))
+      if (!data) return false
+      const event = JSON.parse(data.slice(6)) as { type?: string; rev?: number }
+      return event.type === 'records' && event.rev === replayPush.rev
+    })
+  }
+  await resumedReader.cancel().catch(() => undefined)
+  await ok('Last-Event-ID reconnect replays missed notifications', () => assert.equal(replayed, true))
+  const expired = await realFetch(`${base}/api/events`, { headers: { 'Last-Event-ID': 'stale-process-999999' } })
+  const expiredText = await expired.body!.getReader().read().then((chunk) => new TextDecoder().decode(chunk.value))
+  await ok('unknown/expired cursor requests authoritative resynchronization', () => assert.match(expiredText, /"type":"reset"/))
+  await expired.body!.cancel().catch(() => undefined)
+  const liveAgainAbort = new AbortController()
+  const liveAgain = await realFetch(`${base}/api/events`, { signal: liveAgainAbort.signal })
+  const liveAgainReader = liveAgain.body!.getReader()
+  void (async () => {
+    const dec = new TextDecoder()
+    let buf = ''
+    try {
+      for (;;) {
+        const { value, done } = await liveAgainReader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        let at: number
+        while ((at = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, at)
+          buf = buf.slice(at + 2)
+          const lines = chunk.split('\n')
+          const line = lines.find((part) => part.startsWith('data: '))
+          const cursor = lines.find((part) => part.startsWith('id: '))?.slice(4)
+          if (line) events.push({ ...JSON.parse(line.slice(6)), ...(cursor ? { cursor } : {}) })
+        }
+      }
+    } catch { /* stream aborted at test end */ }
+  })()
+
   console.log('\n2. deletions propagate')
   setSyncRev(0)
   const first = await pullServerChanges()
@@ -114,7 +176,6 @@ async function main() {
   assert.equal(pendingTombstones().length, 1)
   assert.equal(await pushTombstones(), true)
   await ok('tombstone queue clears once the server has it', () => assert.equal(pendingTombstones().length, 0))
-  await waitFor(() => events.filter((e) => e.type === 'records').length >= 2)
   setSyncRev(first!.rev)
   const second = await pullServerChanges()
   await ok('the deletion arrives as a tombstone, not as a company', () => {
@@ -213,6 +274,7 @@ async function main() {
   })
 
   controller.abort()
+  liveAgainAbort.abort()
   globalThis.fetch = realFetch
   server.closeAllConnections()
   server.close()

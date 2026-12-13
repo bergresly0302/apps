@@ -12,6 +12,8 @@
  *   bundle + run: see package.json "test" (test-app-boot)
  */
 import './test-dom-env'
+import 'fake-indexeddb/auto'
+;(globalThis as unknown as { indexedDB?: IDBFactory }).indexedDB = (globalThis as unknown as { window: Window }).window.indexedDB
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -264,14 +266,135 @@ const restoredAfterRefresh = await waitFor(() => {
 check('page refresh reloads every saved company and its edits/attachments from SQLite', restoredAfterRefresh,
   `count=${freshStore?.companies.length ?? 0}; target=${freshStore?.companies.find((company) => company.id === target.id)?.name ?? 'missing'}`)
 
-/* Signed out from another device. */
+/* Import while the API is unreachable, refresh from IndexedDB, then reconnect
+   and prove the queued import and subsequent edit reach the authoritative DB. */
+let importedId = ''
+const importSnapshot = await import('../src/lib/offlineRecords')
+const { setDevicePrefs: setPrefsForImport } = await import('../src/lib/devicePrefs')
+setPrefsForImport({ autoSync: false })
+Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: true })
+const onlineFetch = g.fetch as typeof fetch
+const unavailableFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+  if (url.startsWith('/api/')) throw new Error('simulated server outage')
+  return onlineFetch(input, init)
+}) as typeof fetch
+g.fetch = unavailableFetch
+w.fetch = unavailableFetch
+await act(async () => { importedId = freshStore!.createCompanies([{ name: 'Offline imported registry', city: 'New York', phone: '+1 212 555 0199' }])[0].id })
+await act(async () => { freshStore!.updateCompany(importedId, { description: 'Edited while offline' }) })
+let offlineCategoryId = ''
+await act(async () => { offlineCategoryId = freshStore!.addCategory({ name: 'Offline taxonomy', description: 'Survives reload', color: '#345678', icon: 'building' }).id })
+let offlineImportConfirmed = false
+await act(async () => { offlineImportConfirmed = await freshStore!.syncNow() })
+const { getProfileStatus, restorePendingProfile } = await import('../src/lib/profileFile')
+const profileSaveFailed = await waitFor(() => Boolean(getProfileStatus().error), 5000)
+const savedOutbox = await new Promise<[string, string | null][] | null>((resolve) => {
+  const open = indexedDB.open('geocorp-device-outbox', 1)
+  open.onsuccess = () => {
+    const db = open.result
+    if (!db.objectStoreNames.contains('pending')) { db.close(); resolve(null); return }
+    const req = db.transaction('pending', 'readonly').objectStore('pending').get('pending')
+    req.onsuccess = () => { db.close(); resolve(Array.isArray(req.result) ? req.result as [string, string | null][] : null) }
+    req.onerror = () => { db.close(); resolve(null) }
+  }
+  open.onerror = () => resolve(null)
+})
+const outboxDirtyQueue = savedOutbox?.find(([key]) => key === 'geocorp.sync.dirty.v2')?.[1] ?? ''
+check('unconfirmed record-sync queue is durable in IndexedDB across reloads', outboxDirtyQueue.includes(importedId))
+localStorage.removeItem('geocorp.categories.v1') /* simulate a fresh JS heap before IndexedDB restoration */
+const profileRestored = await restorePendingProfile()
+const offlineCategories = JSON.parse(localStorage.getItem('geocorp.categories.v1') ?? '[]') as { id: string }[]
+const offlineSnapshot = await importSnapshot.hydrateOfflineRecords()
+const recoveredImport = offlineSnapshot?.find((record) => record.id === importedId)
+check('offline import reports local retention only after IndexedDB confirms the snapshot', !offlineImportConfirmed && Boolean(recoveredImport), `sync=${offlineImportConfirmed}; live=${Boolean(freshStore!.companies.find((record) => record.id === importedId))}; snapshot=${offlineSnapshot?.length ?? 0}; restored=${Boolean(recoveredImport)}; idbError=${importSnapshot.getOfflineRecordsError() ?? 'none'}`)
+check('IndexedDB hydration preserves the imported record and offline edit', recoveredImport?.description === 'Edited while offline', `description=${recoveredImport?.description ?? 'missing'}`)
+check('profile metadata outbox restores a category change after local cache loss', profileSaveFailed && profileRestored && offlineCategories.some((category) => category.id === offlineCategoryId))
+
+/* A real provider remount models a page refresh while the app server is down. */
+await act(async () => { freshRoot.unmount() })
+let offlineRefreshStore: ReturnType<typeof useStore> | null = null
+function OfflineRefreshProbe() { offlineRefreshStore = useStore(); return null }
+const offlineRefreshRoot = createRoot(container)
+await act(async () => {
+  offlineRefreshRoot.render(
+    <MemoryRouter initialEntries={['/']}>
+      <I18nProvider><ToastProvider><StoreProvider><OfflineRefreshProbe /></StoreProvider></ToastProvider></I18nProvider>
+    </MemoryRouter>,
+  )
+})
+const visibleOfflineImport = await waitFor(() => offlineRefreshStore?.companies.find((record) => record.id === importedId)?.description === 'Edited while offline'
+  && offlineRefreshStore.categories.some((category) => category.id === offlineCategoryId))
+check('a refreshed app provider restores the failed record and category writes before server reconciliation', visibleOfflineImport)
+
+g.fetch = onlineFetch
+w.fetch = onlineFetch
+Object.defineProperty(w.navigator, 'onLine', { configurable: true, value: true })
+const { hydrateDiskState } = await import('../src/lib/diskState')
+await hydrateDiskState() /* same reload order as main.tsx: recover the saved outbox */
+const { flushProfile } = await import('../src/lib/profileFile')
+await flushProfile()
+const persistedProfile = await nodeFetch(base + '/api/profile', { headers: stateHeaders }).then((response) => response.json()) as { profile?: { data?: Record<string, unknown> } }
+const categorySavedToServer = Array.isArray(persistedProfile.profile?.data?.['geocorp.categories.v1'])
+  && (persistedProfile.profile!.data!['geocorp.categories.v1'] as { id: string }[]).some((category) => category.id === offlineCategoryId)
+let importSyncedAfterRefresh = false
+await act(async () => { importSyncedAfterRefresh = await offlineRefreshStore!.syncNow() })
+const importedOnServer = await waitFor(async () => {
+  const record = (await serverCompanies()).find((company) => company.id === importedId)?.data
+  return record?.name === 'Offline imported registry' && record?.description === 'Edited while offline'
+}, 8000)
+check('reconnected server sync commits the imported record and its edit', importSyncedAfterRefresh && importedOnServer)
+check('reconnected profile save commits the offline category change', categorySavedToServer)
+setPrefsForImport({ autoSync: true })
+
+/* Clearing browser caches must not clear committed server data. Model the
+   Settings reset, then sign back in and bootstrap from the server database. */
+const tokenBeforeReset = getSession()!.token!
+await act(async () => { offlineRefreshRoot.unmount() })
+const { resetThisBrowser } = await import('../src/lib/browserReset')
+await resetThisBrowser()
+const afterClear = await nodeFetch(base + '/api/sync?since=0', { headers: { 'x-geocorp-session': tokenBeforeReset } }).then((response) => response.json()) as { companies: { id: string }[] }
+check('clearing browser storage leaves server-committed companies intact', afterClear.companies.some((company) => company.id === importedId))
+const { authenticate } = await import('../src/lib/auth')
+const reauthenticated = await authenticate('ada@example.org', 'Admin#2026')
+check('user can reauthenticate after browser-cache reset', reauthenticated.ok)
+let resetStore: ReturnType<typeof useStore> | null = null
+function ResetProbe() { resetStore = useStore(); return null }
+const resetRoot = createRoot(container)
+await act(async () => {
+  resetRoot.render(
+    <MemoryRouter initialEntries={['/']}>
+      <I18nProvider><ToastProvider><StoreProvider><ResetProbe /></StoreProvider></ToastProvider></I18nProvider>
+    </MemoryRouter>,
+  )
+})
+let resetSyncResult = false
+await act(async () => { resetSyncResult = await resetStore!.syncNow() })
+const syncProbe = await nodeFetch(base + '/api/sync?since=0', { headers: { 'x-geocorp-session': getSession()?.token ?? '' } }).then((response) => response.json()) as { companies?: unknown[]; error?: string }
+const { getSyncRev } = await import('../src/lib/profileFile')
+const serverReloaded = await waitFor(() => Boolean(resetStore?.companies.some((company) => company.id === importedId)
+  && resetStore.companies.find((company) => company.id === target.id)?.phone === '+20 2 5555 0101'))
+check('fresh browser store reloads the latest committed rows from SQLite', serverReloaded, `count=${resetStore?.companies.length ?? 0}; imported=${Boolean(resetStore?.companies.find((company) => company.id === importedId))}; phone=${resetStore?.companies.find((company) => company.id === target.id)?.phone ?? 'missing'}; status=${resetStore?.syncStatus.state}/${resetStore?.syncStatus.error ?? 'no error'}; mode=${getProfileStatus().mode}; serverRows=${syncProbe.companies?.length ?? -1}; apiError=${syncProbe.error ?? 'none'}; syncResult=${resetSyncResult}; cursor=${getSyncRev()}`)
+
+/* Sample-company removal is account-wide and survives an app/browser update. */
+const { SAMPLE_IDS } = await import('../src/lib/store')
+const samplesBeforeDelete = resetStore!.companies.filter((company) => SAMPLE_IDS.has(company.id)).length
+let removedSamples = [] as Awaited<ReturnType<typeof resetStore.deleteSampleData>>
+await act(async () => { removedSamples = await resetStore!.deleteSampleData() })
+check('sample removal requires and records server confirmation', samplesBeforeDelete > 0 && removedSamples.length === samplesBeforeDelete)
+const deviceState = await nodeFetch(base + '/api/device-state', { headers: { 'x-geocorp-session': getSession()?.token ?? '' } }).then((response) => response.json()) as { state?: Record<string, string> }
+check('sample removal preference is stored in the account database', deviceState.state?.['geocorp.samples.dismissed.v1'] === '1')
+await act(async () => { await resetStore!.syncNow() })
+const afterSampleDelete = await nodeFetch(base + '/api/sync?since=0', { headers: { 'x-geocorp-session': getSession()?.token ?? '' } }).then((response) => response.json()) as { companies?: { id: string; deleted?: boolean }[] }
+check('sample companies are deleted from the shared server record set', !(afterSampleDelete.companies ?? []).some((company) => SAMPLE_IDS.has(company.id) && !company.deleted))
+/* A remote sign-out is observed through the server on focus. */
 const token = getSession()!.token!
 await nodeFetch(base + '/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json', 'x-geocorp-session': token }, body: '{}' })
 await act(async () => { window.dispatchEvent(new (w.Event as typeof Event)('focus')) })
 const out = await waitFor(() => getSession() === null, 6000)
 check('a device signed out elsewhere is signed out here too', out && (assigned === '/login' || assigned === ''), `assigned=${assigned}`)
 
-await act(async () => { freshRoot.unmount() })
+await act(async () => { resetRoot.unmount() })
 await new Promise<void>((r) => server.close(() => r()))
 fs.rmSync(root, { recursive: true, force: true })
 if (failures) { console.log(`\nFAIL app boot: ${failures} check(s)`); process.exit(1) }
