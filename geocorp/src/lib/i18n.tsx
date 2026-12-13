@@ -291,7 +291,7 @@ const en: Record<string, string> = {
   'help.logo': 'Upload an image, or promote one of the photos below',
   'help.lat': 'Coordinates are optional. Enter both values to specify a location.',
   'help.lng': 'WGS84, −180 to 180',
-  'help.password': 'Stored with this record on this device — never sent anywhere.',
+  'help.password': 'Stored with this record — shown in record views and included in exports.',
 
   /* sections */
   'section.identity': 'Identity',

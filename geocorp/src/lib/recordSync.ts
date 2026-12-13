@@ -400,6 +400,11 @@ export function mergePulled(local: Company[], incoming: PulledRecord[]): { merge
     }
     if (entry?.deleted) continue /* our deletion is queued */
     let next: Company = { ...(inc.data as Company) }
+    /* The server sync API redacts the company password from every pull and
+       push echo (the value never persists server-side). A redacted copy must
+       never wipe what this device already holds — the registry, record and map
+       views display the password from the local value. */
+    if (current && !next.password && current.password) next.password = current.password
     if (current && entry) {
       for (const field of Object.keys(entry.fields)) {
         ;(next as unknown as Record<string, unknown>)[field] = (current as unknown as Record<string, unknown>)[field]

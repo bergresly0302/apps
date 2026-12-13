@@ -622,7 +622,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const recoverable = getProfileStatus().mode === 'file'
       ? saved?.filter((company) => company.syncState === 'pending')
       : saved
-    if (recoverable) return recoverable.filter((company) => !samplesDismissed() || !SAMPLE_IDS.has(company.id)).map((company, i) => normalizeCompany(company, company?.id ?? `c-offline-${i}`))
+    /* Sample records keep the bundled credential: an older browser snapshot (or
+       a redacted server copy) must not blank out the demo passwords the
+       registry, record views and map display. */
+    const seedPassword = (company: Company): Company => {
+      if (company.password || !SAMPLE_IDS.has(company.id)) return company
+      const seed = seedCompanies.find((s) => s.id === company.id)
+      return seed?.password ? { ...company, password: seed.password } : company
+    }
+    if (recoverable) return recoverable.filter((company) => !samplesDismissed() || !SAMPLE_IDS.has(company.id)).map((company, i) => normalizeCompany(seedPassword(company), company?.id ?? `c-offline-${i}`))
     return seedCompanies.filter((company) => !samplesDismissed()).map((company, i) => normalizeCompany(company, company?.id ?? `c-seed-${i}`))
   })
   const [form, setForm] = useState<FormDef>(() => getProfileForm(seedForm))

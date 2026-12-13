@@ -144,12 +144,11 @@ export const EXPORT_FIELDS: FieldDef[] = [
   { key: 'email', label: 'Email', group: 'Contact', read: (c) => c.email },
   { key: 'phone', label: 'Telephone', group: 'Contact', read: (c) => c.phone },
   { key: 'website', label: 'Website', group: 'Contact', read: (c) => c.website },
-  /* `password` is deliberately absent: private fields never leave the device. */
   { key: 'ipAddress', label: 'IP address', group: 'Access', read: (c) => c.ipAddress },
   { key: 'username', label: 'Username', group: 'Access', read: (c) => c.username },
   { key: 'port', label: 'Port', group: 'Access', read: (c) => c.port },
-  /* Login password the field list asks for — excluded by default, but the export
-     must carry every field the user selected, so it is selectable. */
+  /* Company password: part of the export set — exports carry it verbatim, the
+     same value the record views display. */
   { key: 'password', label: 'Password', group: 'Access', read: (c) => c.password },
   { key: 'logo', label: 'Company logo', group: 'Record', read: (c) => (c.logo?.src ? (c.logo.caption || c.logo.name) : '') },
   { key: 'employees', label: 'Employees', group: 'Business', read: (c) => c.employees },
@@ -191,8 +190,9 @@ export const ZIP_PARTS: ExportFormat[] = ['csv', 'xlsx', 'json', 'geojson', 'kml
 
 /* ------------------------------- Building -------------------------------- */
 /**
- * Exportable custom fields, in the user's order. Private fields (the password)
- * are filtered out here, which is the single place that decides it.
+ * Exportable custom fields, in the user's order. Private custom fields are
+ * filtered out here; the built-in password travels as its own EXPORT_FIELDS
+ * column (see the Access group above), never as a custom field.
  */
 const isInternalDescription = (key: string, def?: CustomFieldDef) =>
   key.replace(/[^a-z0-9]/gi, '').toLowerCase() === 'internaldescription'
@@ -671,21 +671,27 @@ export async function buildExport(
 
   if (options.includeDocuments) {
     /* The files themselves travel (documents/<record>/<name>) so an import
-       restores them; the manifest ties each file to its record. */
+       restores them; the manifest ties each file to its record. In naming mode
+       both the folder and the file carry the record values — password included,
+       e.g. documents/192.168.1.101_80_admin_12345/192.168.1.101_80_admin_12345_01.pdf. */
     const manifest: { companyId: string; company: string; city: string; name: string; size: string | null; src?: string; takenAt?: string }[] = []
     const usedDirs = new Map<string, number>()
+    const namingOn = Boolean(options.imageNaming?.enabled && options.imageNaming.fields.length)
+    const namingFields = options.imageNaming?.fields ?? []
     for (const c of companies) {
       if (!c.documents.length) continue
-      const slug = slugNamePart(c.name) || 'record'
+      const slug = (namingOn ? imageNameBase(c, namingFields) : slugNamePart(c.name)) || 'record'
       const seen = usedDirs.get(slug) ?? 0
       usedDirs.set(slug, seen + 1)
       const dir = `documents/${seen ? `${slug}-${seen + 1}` : slug}`
       const usedNames = new Set<string>()
-      for (const d of c.documents) {
+      for (const [docIndex, d] of c.documents.entries()) {
         const bytes = d.src ? await readImageBytes(d.src) : null
         let path: string | undefined
         if (bytes) {
-          const clean = (d.name || 'document').replace(/[\\/:*?"<>|]+/g, '_')
+          const clean = namingOn
+            ? `${slug}_${String(docIndex + 1).padStart(2, '0')}${/\.[A-Za-z0-9]{1,10}$/.exec(d.name)?.[0] ?? ''}`
+            : (d.name || 'document').replace(/[\\/:*?"<>|]+/g, '_')
           let candidate = `${dir}/${clean}`
           let n = 2
           while (usedNames.has(candidate)) candidate = `${dir}/${n++}-${clean}`

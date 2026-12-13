@@ -3,7 +3,9 @@ import { useT } from '../lib/i18n'
 import { EXPORT_FIELDS, imageNameBase } from '../lib/dataExchange'
 import type { Company } from '../lib/types'
 
-export const NAMING_KEY = 'geocorp.imageNaming.v1'
+/* v2: naming ships enabled with IP/port/username/password — a fresh key so
+   browsers that persisted the old opt-in state pick up the new default. */
+export const NAMING_KEY = 'geocorp.imageNaming.v2'
 
 export interface NamingState {
   enabled: boolean
@@ -11,9 +13,10 @@ export interface NamingState {
   fields: string[]
 }
 
-/* Per the product spec the default naming tokens are name, city, username,
-   password — the same pattern the export diagrams use. */
-const DEFAULT_STATE: NamingState = { enabled: false, fields: ['ipAddress', 'port', 'username', 'password'] }
+/* Per the product spec the default naming tokens are IP, port, username and
+   password (192.168.1.101_80_admin_12345), and naming ships ENABLED so every
+   exported attachment — file and folder — carries the password by default. */
+const DEFAULT_STATE: NamingState = { enabled: true, fields: ['ipAddress', 'port', 'username', 'password'] }
 const LEGACY_DEFAULT_FIELDS = ['name', 'city', 'username', 'password']
 
 export function readNaming(): NamingState {

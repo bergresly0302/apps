@@ -71,7 +71,9 @@ const c = (
   port: String(8000 + (employees % 1200)),
   ipAddress: `10.${20 + (Number(id.slice(2)) % 40)}.${health % 250}.${(employees % 250) + 1}`,
   username: `ops-${name.toLowerCase().replace(/[^a-z]+/g, '').slice(0, 12)}`,
-  password: '',
+  /* Sample credential: the registry's Password column, the record views and the
+     ip_port_username_password attachment naming all demonstrate out of the box. */
+  password: `vault.${id.slice(2)}.2026`,
   importance: health >= 85 ? 'Critical' : health >= 70 ? 'High' : health >= 55 ? 'Medium' : 'Low',
   type: ['Customer', 'Partner', 'Supplier'][Number(id.slice(2)) % 3],
   note: Number(id.slice(2)) % 4 === 0 ? 'Quarterly review outstanding — see audit pack.' : '',

@@ -72,7 +72,7 @@ export function CompanyDetail() {
   const st = liveStatuses.find((s) => s.id === company.statusId)
   const contactFieldKeys = new Set(['email', 'phone', 'website', 'address', 'city', 'region', 'governorate', 'country'])
   const visibleCompanyFields = fieldDefs.filter((def) =>
-    !def.hidden && !def.private && !['name', 'categoryId', 'statusId', 'description', 'tags', 'photos', 'logo', 'lat', 'lng'].includes(def.key)
+    !def.hidden && (!def.private || def.key === 'password') && !['name', 'categoryId', 'statusId', 'description', 'tags', 'photos', 'logo', 'lat', 'lng'].includes(def.key)
       && hasDisplayValue(readField(company, def)),
   )
   const profileFields = visibleCompanyFields.filter((def) => !contactFieldKeys.has(def.key))
@@ -92,7 +92,7 @@ export function CompanyDetail() {
     const lang = currentLang()
     const locale = lang === 'ar' ? 'ar-EG' : 'en-GB'
     const rows: [string, string][] = fieldDefs
-      .filter((d) => !d.hidden && !d.private && d.type !== 'password' && d.key !== 'photos' && d.key !== 'logo' && d.key !== 'name')
+      .filter((d) => !d.hidden && (!d.private || d.key === 'password') && d.key !== 'photos' && d.key !== 'logo' && d.key !== 'name')
       .map((d) => {
         const v = readField(company, d)
         const text = formatFieldValue(d, v as never, (k, f) => t(k, f), locale)

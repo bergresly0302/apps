@@ -306,7 +306,10 @@ function PasswordControl({
   onChange: (next: string) => void
   t: (key: string, fallback: string) => string
 }) {
-  const [show, setShow] = useState(false)
+  /* Company record passwords appear as text while the record is being viewed
+     or modified — the same visibility every other record field has. The Hide
+     toggle is still there for anyone who prefers dots on screen. */
+  const [show, setShow] = useState(true)
   return (
     <div className="control-with-add">
       <input

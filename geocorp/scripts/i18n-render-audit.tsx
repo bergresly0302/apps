@@ -80,7 +80,8 @@ const { categories: seedCats } = await import('../src/lib/seed')
 const dataWords = new Set<string>()
 const addWords = (v: unknown) => { for (const m of String(v ?? '').matchAll(/[A-Za-z][A-Za-z'’]+/g)) dataWords.add(m[0]) }
 for (const c of companies) {
-  for (const k of ['name', 'city', 'country', 'region', 'address', 'governorate', 'email', 'website', 'createdBy', 'description', 'summary', 'note', 'username', 'number', 'serialNumber', 'registerCode', 'type']) addWords((c as unknown as Record<string, unknown>)[k])
+  /* Password is record data exactly like username/serial — shown verbatim in the record views, never UI prose to translate. */
+  for (const k of ['name', 'city', 'country', 'region', 'address', 'governorate', 'email', 'website', 'createdBy', 'description', 'summary', 'note', 'username', 'password', 'number', 'serialNumber', 'registerCode', 'type']) addWords((c as unknown as Record<string, unknown>)[k])
   for (const tag of c.tags ?? []) addWords(tag)
   for (const p of c.photos ?? []) { addWords(p.caption); addWords(p.name) }
   for (const d of c.documents ?? []) addWords(d.name)

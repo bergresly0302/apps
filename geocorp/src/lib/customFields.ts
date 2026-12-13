@@ -53,7 +53,7 @@ export const CUSTOM_FIELD_TYPES: CustomFieldTypeMeta[] = [
   { type: 'phone', label: 'Phone', hint: 'Contact number' },
   { type: 'url', label: 'Website', hint: 'Validated URL' },
   { type: 'ip', label: 'IP address', hint: 'IPv4 or IPv6' },
-  { type: 'password', label: 'Password', hint: 'Masked in the UI; selectable for export' },
+  { type: 'password', label: 'Password', hint: 'Shown in record views; included in exports' },
   { type: 'tags', label: 'Tags', hint: 'Comma-separated labels' },
   { type: 'logo', label: 'Logo / image', hint: 'One picture, shown on records' },
 ]
@@ -148,7 +148,7 @@ export const CORE_FIELDS: CustomFieldDef[] = [
   // Access
   { id: 'cf-ipAddress', key: 'ipAddress', label: 'IP address', type: 'ip', target: 'ipAddress', builtin: true, placeholder: 'e.g. 192.0.2.1' },
   { id: 'cf-username', key: 'username', label: 'Username', type: 'short_text', target: 'username', builtin: true, placeholder: 'Enter username' },
-  { id: 'cf-password', key: 'password', label: 'Password', type: 'password', target: 'password', help: 'Stored with this record on this device — never sent anywhere.', private: true, builtin: true, placeholder: 'Enter password' },
+  { id: 'cf-password', key: 'password', label: 'Password', type: 'password', target: 'password', help: 'Stored with this record — shown in record views and included in exports.', private: true, builtin: true, placeholder: 'Enter password' },
 
   // Classification
   { id: 'cf-importance', key: 'importance', label: 'Importance', type: 'select', target: 'importance', options: ['Critical', 'High', 'Low', 'Medium'], builtin: true, placeholder: 'Select importance' },
@@ -476,7 +476,8 @@ export function formatFieldValue(
     const file = value as AttachedFile
     return file.src ? (file.caption || file.name || t('field.imageAttached', 'Image attached')) : '—'
   }
-  if (def.type === 'password') return '••••••••'
+  /* Passwords are shown verbatim in record views — the product requirement is
+     that every company data view displays the stored value. */
   if (Array.isArray(value)) return value.map((v) => optionDisplayLabel(t, def, String(v), String(v))).join(', ')
   /* Stored ids are shown as the option label the user picked. */
   const labelled = optionPairs(def).find((p) => p.value === String(value))

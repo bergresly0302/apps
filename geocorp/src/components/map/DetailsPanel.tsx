@@ -66,7 +66,7 @@ export function DetailsPanel({
   const descriptionVisible = fieldDefs.some((def) => def.key === 'description' && !def.hidden && !def.private) && hasDisplayValue(company.description)
   const fieldGroups = useMemo(() => groupFields(
     fieldDefs,
-    (d) => !d.hidden && !d.private && d.key !== 'photos' && d.key !== 'description' && !locationKeys.has(d.key) && hasDisplayValue(readField(company, d)),
+    (d) => !d.hidden && (!d.private || d.key === 'password') && d.key !== 'photos' && d.key !== 'description' && !locationKeys.has(d.key) && hasDisplayValue(readField(company, d)),
     formSections,
   ), [fieldDefs, formSections, company])
 

@@ -99,7 +99,7 @@ export interface Company {
   /** Optional account details the field list asks for. */
   ipAddress: string;
   username: string;
-  /** Masked in the UI and excluded from every export. */
+  /** Shown verbatim in every record view and included in exports. */
   password: string;
   importance: string;
   type: string;

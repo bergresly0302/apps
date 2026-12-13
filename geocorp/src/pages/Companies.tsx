@@ -22,7 +22,9 @@ import type { Category, Company } from '../lib/types'
 import type { CustomFieldDef } from '../lib/customFields'
 import { useGuardedAction } from '../components/ui/PermissionGate'
 
-const COLUMNS_KEY = 'geocorp.companies.columns.v1'
+/* v2: the default column set now includes Password — a fresh key so browsers
+   that persisted the old seven-column selection pick up the new default. */
+const COLUMNS_KEY = 'geocorp.companies.columns.v2'
 const VIEW_KEY = 'geocorp.companies.view.v1'
 const PAGE_SIZE = 30
 
@@ -40,7 +42,9 @@ const EXPORT_FORMAT_CHOICES: { id: ExportFormat; label: string; icon: 'file' | '
   { id: 'zip', label: 'ZIP (archive)', icon: 'archive' },
 ]
 
-type SortKey = 'name' | 'revenue' | 'employees' | 'healthScore' | 'updatedAt'
+/** Any column can be sorted: the five originals keep their typed comparators,
+ *  every other catalogue column falls back to a numeric-aware text compare. */
+type SortKey = string
 type View = 'table' | 'cards'
 type ColumnKey = string
 const compareNullable = (a: number | null, b: number | null) => a === null ? (b === null ? 0 : 1) : b === null ? -1 : a - b
@@ -64,7 +68,7 @@ const COLUMN_GROUPS: { name: string; keys: string[] }[] = (() => {
   return out
 })()
 const ALL_COLUMNS: ColumnKey[] = COLUMN_GROUPS.flatMap((g) => g.keys)
-const DEFAULT_COLUMNS: ColumnKey[] = ['categoryId', 'location', 'statusId', 'revenue', 'employees', 'healthScore', 'updatedAt']
+const DEFAULT_COLUMNS: ColumnKey[] = ['categoryId', 'location', 'statusId', 'revenue', 'employees', 'healthScore', 'updatedAt', 'password']
 
 /** Old persisted keys → current keys (columns used to be a hand-maintained set of seven). */
 const LEGACY_KEY_MAP: Record<string, ColumnKey> = {
@@ -166,7 +170,8 @@ function detailValue(key: string, c: Company, defs: CustomFieldDef[] = [], categ
   }
   const def = EXPORT_FIELDS.find((f) => f.key === key)
   if (!def) return ''
-  if (key === 'password') return c.password ? '••••••••' : ''
+  /* Passwords display verbatim — every company data view shows the stored value. */
+  if (key === 'password') return c.password ?? ''
   switch (key) {
     case 'revenue': return c.revenue === null ? '' : fmtMoney(c.revenue)
     case 'employees': return c.employees === null ? '' : num(c.employees)
@@ -262,8 +267,8 @@ export function Companies() {
   const columnOn = (key: ColumnKey) => visibleSet.has(key)
   const colLabel = (key: ColumnKey) => columnLabel(t as (k: string, f?: string) => string, key, fieldDefs)
   /** One body cell per column — the seven originals keep their rich rendering;
-      every other catalogue field renders its export value, truncated, with the
-      password masked. */
+      every other catalogue field renders its export value, truncated; the
+      password column shows the stored value verbatim. */
   const renderCell = (key: ColumnKey, c: Company) => {
     switch (key) {
       case 'categoryId': {
@@ -379,7 +384,16 @@ export function Companies() {
         case 'revenue': return compareNullable(a.revenue, b.revenue) * factor
         case 'employees': return compareNullable(a.employees, b.employees) * factor
         case 'healthScore': return (a.healthScore - b.healthScore) * factor
-        default: return a.updatedAt.localeCompare(b.updatedAt) * factor
+        case 'updatedAt': return a.updatedAt.localeCompare(b.updatedAt) * factor
+        default: {
+          /* Every other displayed column sorts on its rendered value, so titles
+             and fields (password included) order exactly as they read. 'location'
+             is the one composite column (city + country), not a catalogue key. */
+          const sortValue = (c: Company) =>
+            sort === 'location' ? [c.city, c.country].filter(Boolean).join(', ')
+              : detailValue(sort, c, fieldDefs, categories, t)
+          return sortValue(a).localeCompare(sortValue(b), undefined, { numeric: true, sensitivity: 'base' }) * factor
+        }
       }
     })
     return out
@@ -622,8 +636,8 @@ export function Companies() {
                     if (key === 'revenue') return <SortHead key={key} field="revenue" className="num">{colLabel(key)}</SortHead>
                     if (key === 'employees') return <SortHead key={key} field="employees" className="num">{colLabel(key)}</SortHead>
                     if (key === 'healthScore') return <SortHead key={key} field="healthScore" className="num">{colLabel(key)}</SortHead>
-                    if (key === 'updatedAt') return <SortHead key={key} field="updatedAt">{colLabel(key)}</SortHead>
-                    return <th key={key}>{colLabel(key)}</th>
+                    /* Every remaining column (password included) sorts by its title. */
+                    return <SortHead key={key} field={key}>{colLabel(key)}</SortHead>
                   })}
                   <th style={{ width: 76 }} />
                 </tr>

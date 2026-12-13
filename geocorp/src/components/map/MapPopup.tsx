@@ -94,12 +94,12 @@ export function MapPopup({
     ? `${popupText.slice(0, 77).trimEnd()}…`
     : popupText
   const facts = fieldDefs
-    .filter((def) => !def.hidden && !def.private && ![
+    .filter((def) => !def.hidden && (!def.private || def.key === 'password') && ![
       'name', 'description', 'summary', 'photos', 'logo', 'lat', 'lng',
       'categoryId', 'statusId',
     ].includes(def.key))
     .map((def) => ({ def, value: readField(company, def) }))
-    .filter(({ def, value }) => def.type !== 'password' && hasDisplayValue(value))
+    .filter(({ value }) => hasDisplayValue(value))
   const coordinatesVisible = ['lat', 'lng'].every((key) => {
     const def = fieldDefs.find((field) => field.key === key && !field.hidden && !field.private)
     return Boolean(def && hasDisplayValue(readField(company, def)))

@@ -201,7 +201,7 @@ async function legacyAndFields() {
   const company = normalizeCompany({ id: 'c-1', name: 'Acme Holding', password: 'S3cret!Pass' }, 'c-1')
   ok('normalize keeps the password', company.password === 'S3cret!Pass', String(company.password))
   ok('readField returns the password', readField(company, def) === 'S3cret!Pass')
-  ok('display masks the password', formatFieldValue(def, 'S3cret!Pass') === '••••••••')
+  ok('display shows the password verbatim', formatFieldValue(def, 'S3cret!Pass') === 'S3cret!Pass')
 }
 
 async function main() {
